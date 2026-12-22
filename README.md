@@ -28,7 +28,9 @@ An Android app and a small daemon for your PC. Every `agy` session on that PC sh
 
 I love working with Antigravity. After the way Anthropic has acted over the last few months, I moved over to it completely.
 
-There was one thing from the Claude side that I kept missing: how seamlessly my phone and my computer worked together. Start something at the desk, get up, carry on from the phone. Antigravity could not do that, so I built it myself.
+There was one thing from the Claude side that I kept missing: how seamlessly my phone and my computer worked together. Start something at the desk, get up, carry on from the phone. Back then, Antigravity on a phone meant its web app, added to the home screen. It was not the same, so I built it myself.
+
+Google has since released [Antigravity Mobile](https://antigravity.google/docs/remote-control/), a native app. Grawd remains the open source one: the phone connects straight to your PC, needs no Google sign-in, and works from Android 9 on.
 
 If Grawd reminds you of Claude, that is on purpose. The interface follows the app I missed, the arch is a nod to Antigravity, and Grawd himself is a nod to Clawd.
 
