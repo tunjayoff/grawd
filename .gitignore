@@ -1,0 +1,12 @@
+.worktrees/
+.DS_Store
+node_modules/
+daemon/bin/
+scripts/__pycache__/
+android/.gradle/
+android/.kotlin/
+android/build/
+android/app/build/
+android/local.properties
+*.apk
+*.log

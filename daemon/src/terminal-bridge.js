@@ -1,0 +1,324 @@
+import fs from 'node:fs';
+import net from 'node:net';
+import path from 'node:path';
+import { TERMINALS_DIR } from './config.js';
+import { isPidAlive, isWindows } from './platform.js';
+import { loadWindowsNative, scanPresenceLocks } from './process-info.js';
+
+const MAX_REQUEST_BYTES = 8 * 1024 * 1024; // keep in sync with grawd-bridge.py
+// Bridges started before protocol 2 read at most 64 KB per request and silently dropped anything longer
+const LEGACY_BRIDGE_MAX_BYTES = 60_000;
+
+// Unix bridges expose <pid>.sock directly. Windows bridges publish <pid>.json, which names their pipe and
+// the token it expects (see windows/grawd-bridge.js).
+const ENDPOINT_FILE = isWindows ? /^(\d+)\.json$/ : /^(\d+)\.sock$/;
+
+function resolveEndpoint(endpointPath) {
+  if (!isWindows) return { path: endpointPath, auth: {} };
+  const { pipe, token } = JSON.parse(fs.readFileSync(endpointPath, 'utf8'));
+  return { path: pipe, auth: { token } };
+}
+
+function removeEndpoint(endpointPath) {
+  try {
+    fs.unlinkSync(endpointPath);
+  } catch {
+    // Already gone
+  }
+}
+
+async function querySocket(sockPath, payload, timeoutMs = 1500) {
+  const endpoint = resolveEndpoint(sockPath);
+  return new Promise((resolve, reject) => {
+    const client = net.createConnection({ path: endpoint.path });
+    client.setEncoding('utf8');
+    let buf = '';
+    const timer = setTimeout(() => {
+      client.destroy();
+      reject(new Error('Terminal bridge socket timeout'));
+    }, timeoutMs);
+
+    client.on('connect', () => {
+      client.write(JSON.stringify({ ...payload, ...endpoint.auth }) + '\n');
+    });
+    client.on('data', (chunk) => {
+      buf += chunk;
+      if (buf.includes('\n')) {
+        clearTimeout(timer);
+        client.end();
+        try {
+          resolve(JSON.parse(buf.trim()));
+        } catch (err) {
+          reject(err);
+        }
+      }
+    });
+    client.on('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+  });
+}
+
+export function detectModeFromCmdline(cmdline = '') {
+  if (!cmdline) return '';
+  if (cmdline.includes('--dangerously-skip-permissions')) return 'bypass';
+  const m = cmdline.match(/--mode(?:=|\s+)(auto|accept-edits|plan|default)\b/);
+  return m ? m[1] : '';
+}
+
+const KNOWN_FOR_MS = 10_000;
+
+export class TerminalBridge {
+  #stateMapCache = null;
+  #stateMapCachedAt = 0;
+  #stateMapInFlight = null;
+  #scanLocks;
+
+  constructor({ scanLocks = scanPresenceLocks } = {}) {
+    this.#scanLocks = scanLocks;
+  }
+
+  async listSyncedTerminals() {
+    if (!fs.existsSync(TERMINALS_DIR)) return [];
+    const files = fs.readdirSync(TERMINALS_DIR).filter((f) => ENDPOINT_FILE.test(f));
+    // Asked all at once, so one stuck terminal costs its own timeout and not everybody else's
+    const terminals = await Promise.all(files.map((file) => this.#queryTerminal(file)));
+    return terminals.filter(Boolean);
+  }
+
+  /** Null when the terminal is gone or does not answer. */
+  async #queryTerminal(file) {
+    const sockPath = path.join(TERMINALS_DIR, file);
+    const sockPid = Number(file.match(ENDPOINT_FILE)[1]);
+    // Never delete a socket belonging to a live process; only clean up genuinely dead PIDs
+    if (!isPidAlive(sockPid)) {
+      removeEndpoint(sockPath);
+      return null;
+    }
+    try {
+      const info = await querySocket(sockPath, { action: 'info' }, 1500);
+      if (!info?.ok) return null;
+      return {
+        sockPath,
+        pid: info.pid,
+        cwd: info.cwd || '',
+        conversationId: info.conversationId || '',
+        protocol: Number(info.protocol || 1),
+        args: Array.isArray(info.args) ? info.args : [],
+        queuedMessages: Array.isArray(info.queuedMessages) ? info.queuedMessages : [],
+        approvalOpen: Boolean(info.approvalOpen),
+        focused: Boolean(info.focused),
+        lastReadAt: Number(info.lastReadAt || 0),
+      };
+    } catch (err) {
+      // Only unlink on ECONNREFUSED/ENOENT when the owning PID is actually dead. Windows recycles PIDs
+      // quickly, but a missing pipe is proof enough there: it exists before its registration does.
+      if ((isWindows || !isPidAlive(sockPid)) && (err?.code === 'ECONNREFUSED' || err?.code === 'ENOENT')) {
+        removeEndpoint(sockPath);
+      }
+      return null;
+    }
+  }
+
+  async getTerminalStateMap({ fresh = false } = {}) {
+    if (fresh) return (await this.#buildStateMap(await this.listSyncedTerminals(), { fresh })).map;
+    if (this.#stateMapCache && Date.now() - this.#stateMapCachedAt < 800) {
+      return this.#stateMapCache;
+    }
+    this.#stateMapInFlight ??= this.listSyncedTerminals()
+      .then((syncedList) => this.#buildStateMap(syncedList))
+      .then(({ map }) => map)
+      .finally(() => {
+        this.#stateMapInFlight = null;
+      });
+    return this.#stateMapInFlight;
+  }
+
+  /** Whether a terminal has the conversation open, or null when nobody has looked lately. Never waits. */
+  isKnownOpen(conversationId) {
+    if (!this.#stateMapCache || Date.now() - this.#stateMapCachedAt > KNOWN_FOR_MS) return null;
+    return this.#stateMapCache.has(conversationId);
+  }
+
+  async #buildStateMap(syncedList, { fresh = false } = {}) {
+    const { locks, complete } = await this.#scanLocks({ fresh, syncedPids: syncedList.map((t) => t.pid) });
+    const map = new Map();
+
+    const syncedByPid = new Map();
+    for (const term of syncedList) {
+      syncedByPid.set(term.pid, term);
+      if (term.conversationId) {
+        map.set(term.conversationId, {
+          state: 'synced',
+          pid: term.pid,
+          cwd: term.cwd,
+          sockPath: term.sockPath,
+          protocol: term.protocol,
+          mode: detectModeFromCmdline(term.args.join(' ')),
+          queuedMessages: term.queuedMessages || [],
+          approvalOpen: term.approvalOpen,
+          focused: Boolean(term.focused),
+          lastReadAt: Number(term.lastReadAt || 0),
+        });
+      }
+    }
+
+    for (const [convId, lock] of locks) {
+      if (map.has(convId)) continue;
+      const matched = syncedByPid.get(lock.pid);
+      const mode = detectModeFromCmdline(lock.cmdline);
+      if (matched) {
+        map.set(convId, {
+          state: 'synced',
+          pid: lock.pid,
+          cwd: lock.cwd,
+          sockPath: matched.sockPath,
+          protocol: matched.protocol,
+          mode: mode || detectModeFromCmdline(matched.args.join(' ')),
+          queuedMessages: matched.queuedMessages || [],
+          approvalOpen: matched.approvalOpen,
+          focused: Boolean(matched.focused),
+          lastReadAt: Number(matched.lastReadAt || 0),
+        });
+      } else {
+        map.set(convId, {
+          state: 'unbridged',
+          pid: lock.pid,
+          cwd: lock.cwd,
+          sockPath: null,
+          mode,
+        });
+      }
+    }
+    this.#stateMapCache = map;
+    this.#stateMapCachedAt = Date.now();
+    return { map, complete };
+  }
+
+  /**
+   * Resolves to null when no terminal has the conversation open. Callers about to write to it must pass
+   * `fresh`: that skips cached scans and yields `{ state: 'unknown' }` when null could not be verified.
+   */
+  async findTerminalForSession(conversationId, { fresh = false } = {}) {
+    // Fast path: check live synced sockets directly (<1ms, avoids a full process scan!)
+    const syncedList = await this.listSyncedTerminals();
+    const direct = syncedList.find((t) => t.conversationId === conversationId);
+    if (direct) {
+      const term = {
+        state: 'synced',
+        pid: direct.pid,
+        cwd: direct.cwd,
+        sockPath: direct.sockPath,
+        protocol: direct.protocol,
+        mode: detectModeFromCmdline(direct.args.join(' ')),
+        queuedMessages: direct.queuedMessages || [],
+        approvalOpen: direct.approvalOpen,
+        focused: Boolean(direct.focused),
+        lastReadAt: Number(direct.lastReadAt || 0),
+      };
+      this.#stateMapCache?.set(conversationId, term); // It may have opened since the last scan
+      return term;
+    }
+    if (!fresh) return (await this.getTerminalStateMap()).get(conversationId) || null;
+    const { map, complete } = await this.#buildStateMap(syncedList, { fresh });
+    return map.get(conversationId) || (complete ? null : { state: 'unknown' });
+  }
+
+  /** Never throws: a prompt the terminal did not take is reported as { ok: false, reason } */
+  async injectPrompt(conversationId, text, attachments = []) {
+    try {
+      return await this.#injectPrompt(conversationId, text, attachments);
+    } catch (err) {
+      return { ok: false, state: 'synced', reason: 'unreachable', error: err?.message || String(err) };
+    }
+  }
+
+  async #injectPrompt(conversationId, text, attachments) {
+    const term = await this.findTerminalForSession(conversationId);
+    if (!term || term.state !== 'synced' || !term.sockPath) {
+      return { ok: false, state: term?.state || 'none' };
+    }
+    const cleanText = String(text || '').trim();
+    const files = Array.isArray(attachments) ? attachments.filter(Boolean) : [];
+    if (!cleanText && files.length === 0) {
+      return { ok: false, state: 'synced', reason: 'empty' };
+    }
+    if (term.approvalOpen) return { ok: false, state: 'synced', reason: 'approval_open' };
+    const promptRequest = { action: 'inject_prompt', text: cleanText };
+    // Checked before any attachment is pasted, so a refused prompt leaves nothing behind in the input box
+    if (term.protocol < 2 && Buffer.byteLength(cleanText) > LEGACY_BRIDGE_MAX_BYTES) {
+      return { ok: false, state: 'synced', reason: 'outdated_bridge' };
+    }
+    if (Buffer.byteLength(JSON.stringify(promptRequest)) + 1 > MAX_REQUEST_BYTES) {
+      return { ok: false, state: 'synced', reason: 'too_large' };
+    }
+    // Send each image path in its own standalone bracketed paste via send_keys (compatible with already-running bridges)
+    // so agy TUI detects each path as a native multimodal `media attached` item instead of literal path text.
+    for (const filePath of files) {
+      const pasted = await querySocket(term.sockPath, { action: 'send_keys', keys: `\x1b[200~${filePath}\x1b[201~` }, 2000);
+      if (!pasted?.ok) return { ok: false, state: 'synced', reason: 'rejected' };
+      await new Promise((r) => setTimeout(r, 180));
+    }
+    if (cleanText) {
+      const res = await querySocket(term.sockPath, promptRequest, 2000);
+      if (res?.ok) return { ok: true, state: 'synced', pid: term.pid };
+      // The bridge looks again right before typing
+      return { ok: false, state: 'synced', reason: res?.error === 'approval_open' ? 'approval_open' : 'rejected' };
+    }
+    await new Promise((r) => setTimeout(r, 120));
+    const res = await querySocket(term.sockPath, { action: 'send_keys', keys: '\r' }, 2000);
+    return { ok: Boolean(res?.ok), state: 'synced', pid: term.pid, reason: res?.ok ? undefined : 'rejected' };
+  }
+
+  async cancelTurn(conversationId) {
+    const term = await this.findTerminalForSession(conversationId);
+    if (!term || term.state !== 'synced' || !term.sockPath) {
+      return { ok: false };
+    }
+    const res = await querySocket(term.sockPath, { action: 'cancel' }, 1500);
+    return { ok: Boolean(res?.ok) };
+  }
+
+  async sendRawKeys(conversationId, keys) {
+    const term = await this.findTerminalForSession(conversationId);
+    if (!term || term.state !== 'synced' || !term.sockPath) {
+      return { ok: false };
+    }
+    return this.sendRawKeysToSocket(term.sockPath, keys);
+  }
+
+  async sendRawKeysToSocket(sockPath, keys) {
+    if (!sockPath) return { ok: false };
+    const res = await querySocket(sockPath, { action: 'send_keys', keys }, 2000);
+    return { ok: Boolean(res?.ok) };
+  }
+
+  async closeTerminal(conversationId) {
+    this.#stateMapCache = null;
+    const term = await this.findTerminalForSession(conversationId);
+    if (!term || !term.pid) {
+      return { ok: false };
+    }
+    try {
+      if (isWindows) await this.#closeOnWindows(term);
+      else process.kill(term.pid, 'SIGTERM');
+    } catch {
+      return { ok: false };
+    }
+    // Wait briefly for the process to exit and release its presence lock
+    const maxPolls = isWindows ? 50 : 12;
+    for (let i = 0; i < maxPolls && isPidAlive(term.pid); i++) {
+      await new Promise((r) => setTimeout(r, 60));
+    }
+    if (term.sockPath && !isPidAlive(term.pid)) removeEndpoint(term.sockPath);
+    return { ok: true, pid: term.pid };
+  }
+
+  /** Windows has no SIGTERM: a bridged agy is closed through its console, any other one is ended outright. */
+  async #closeOnWindows(term) {
+    const viaBridge = term.sockPath
+      && await querySocket(term.sockPath, { action: 'close' }, 2000).then((res) => res?.ok, () => false);
+    if (!viaBridge) (await loadWindowsNative()).killProcessTree(term.pid);
+  }
+}

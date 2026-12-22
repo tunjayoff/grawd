@@ -1,0 +1,116 @@
+name: Test
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  suite:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        node: [22, 24]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: "${{ matrix.node }}" }
+      - run: npm ci --prefix windows --ignore-scripts
+        if: runner.os == 'Windows'
+      - run: npm ci
+        working-directory: daemon
+      - run: npm test
+        working-directory: daemon
+
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: actions/setup-node@v4
+        with: { node-version: 24 }
+      - run: npm ci
+        working-directory: daemon
+      - run: ./gradlew testDebugUnitTest lintDebug assembleRelease --no-daemon
+        working-directory: android
+
+  install-macos:
+    runs-on: macos-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 24 }
+      - name: Fake agy
+        run: |
+          mkdir -p ~/fake/bin ~/smoke-session && cp daemon/test/fixtures/bin/agy ~/fake/bin/agy && chmod +x ~/fake/bin/agy
+          echo "$HOME/fake/bin" >> "$GITHUB_PATH"; sw_vers; launchctl managername
+      - run: ./scripts/install-daemon.sh
+      - run: node .github/smoke.mjs ~/smoke-session
+        if: always()
+      - name: Install again and restart
+        run: ./scripts/install-daemon.sh && launchctl print gui/$(id -u)/com.tunjayoff.grawd-daemon | grep -E 'state|pid'
+      - name: Shell wrapper
+        run: |
+          zsh -ic 'source scripts/grawd-shell.sh; type agy; agy models'
+          bash -c 'source scripts/grawd-shell.sh; type agy | head -1; agy models'
+      - run: ./scripts/install-daemon.sh --uninstall && ! curl -sk --max-time 3 https://127.0.0.1:7337/healthz
+      - run: tail -40 ~/Library/Logs/grawd-daemon.log
+        if: always()
+
+  install-windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run: { shell: powershell }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 24 }
+      - name: Fake agy and an old ANSI profile
+        run: |
+          $PSVersionTable.PSVersion.ToString(); [Environment]::OSVersion.VersionString; cmd /c "query user & exit 0"
+          $work = "$HOME\work " + [char]0xFC; "WORK=$work" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          $bin = "$env:LOCALAPPDATA\agy\bin"; New-Item -ItemType Directory -Force $bin, $work | Out-Null
+          Copy-Item (Get-Command node.exe).Source "$bin\agy.exe"
+          # "agy.exe acp" is node running the script "acp" of the session folder
+          $fixture = "file:///" + "$env:GITHUB_WORKSPACE\daemon\test\fixtures\bin\agy".Replace('\', '/')
+          "process.env.HOME = process.env.USERPROFILE; process.argv.splice(2, 0, 'acp'); import('$fixture');" | Set-Content -Encoding ascii "$work\acp"
+          $profileFile = Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'WindowsPowerShell\profile.ps1'
+          New-Item -ItemType Directory -Force (Split-Path $profileFile) | Out-Null
+          [IO.File]::WriteAllBytes($profileFile, [byte[]](0x23,0x20,0xD6,0x7A,0x67,0xFC,0x72,0x0D,0x0A))
+      - run: powershell -ExecutionPolicy Bypass -File scripts\install-daemon.ps1
+      - run: node .github\smoke.mjs $env:WORK
+        if: always()
+      - name: Installation state
+        if: always()
+        run: |
+          Get-ScheduledTask -TaskName 'Grawd Daemon' | Get-ScheduledTaskInfo | Format-List LastRunTime, LastTaskResult
+          (Get-ScheduledTask -TaskName 'Grawd Daemon').State
+          Get-NetFirewallRule -Name grawd-daemon | Format-List DisplayName, Enabled, Direction, Action
+          powershell -Command "Get-Command agy | Format-List CommandType, Name; Get-ExecutionPolicy"
+          pwsh -Command "Get-Command agy | Format-List CommandType, Name"
+      - name: The daemon comes back when it dies
+        run: |
+          $before = (Get-NetTCPConnection -LocalPort 7337 -State Listen)[0].OwningProcess; Stop-Process -Id $before -Force
+          node windows\wait-until-healthy.js 7337; if ($LASTEXITCODE) { throw 'not restarted' }
+          $after = (Get-NetTCPConnection -LocalPort 7337 -State Listen)[0].OwningProcess; "$before -> $after"
+      - name: Install again
+        run: powershell -ExecutionPolicy Bypass -File scripts\install-daemon.ps1
+      - name: Uninstall
+        run: |
+          powershell -ExecutionPolicy Bypass -File scripts\uninstall-daemon.ps1; if ($LASTEXITCODE) { throw 'uninstall failed' }
+          $profileFile = Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'WindowsPowerShell\profile.ps1'
+          $bytes = ([IO.File]::ReadAllBytes($profileFile) | ForEach-Object { $_.ToString('X2') }) -join ' '; "profile: $bytes"
+          if ($bytes -ne '23 20 D6 7A 67 FC 72 0D 0A') { throw 'the profile was changed' }
+          if (Get-ScheduledTask -TaskName 'Grawd Daemon' -ErrorAction SilentlyContinue) { throw 'the task is still there' }
+          if (Get-NetTCPConnection -LocalPort 7337 -State Listen -ErrorAction SilentlyContinue) { throw 'still listening' }
+      - name: Log
+        if: always()
+        run: Get-Content "$HOME\.config\grawd\logs\daemon.log" -Tail 40

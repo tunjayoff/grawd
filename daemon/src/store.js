@@ -1,0 +1,1113 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { BoundedMap } from './bounded-map.js';
+import { AGY_BRAIN_DIR, AGY_DB_PATH } from './config.js';
+import { ConversationDb } from './conversation-db.js';
+import { isDatabaseBusy } from './errors.js';
+import { JsonlFollower, JsonlTail, readTailLines } from './jsonl-reader.js';
+import { planFromToolCall } from './plan.js';
+import { fileUriToPath } from './platform.js';
+
+// SQLite waits synchronously, so this is also how long one locked query may stall the whole daemon
+const DB_BUSY_TIMEOUT_MS = 1000;
+const WATCHER_BUSY_TIMEOUT_MS = 100;
+
+const conversationDb = new ConversationDb(AGY_DB_PATH);
+
+/** Lets go of the database file; the next query opens it again. */
+export function closeConversationDb() {
+  conversationDb.close();
+}
+
+export function parseWorkspaceUri(rawUris, platform = process.platform) {
+  if (!rawUris) return '';
+  try {
+    const arr = JSON.parse(rawUris);
+    if (Array.isArray(arr) && arr.length > 0 && typeof arr[0] === 'string') {
+      return fileUriToPath(arr[0], platform);
+    }
+  } catch {
+    if (typeof rawUris === 'string' && rawUris.startsWith('file://')) {
+      return fileUriToPath(rawUris, platform);
+    }
+  }
+  return '';
+}
+
+let isAbandoned = () => false;
+
+/**
+ * Sets `check(conversationId, quietMs)`: whether nobody works on a conversation although agy's database says so,
+ * because agy was killed. `quietMs` is the time since it last changed.
+ */
+export function setAbandonedCheck(check) {
+  isAbandoned = check;
+}
+
+function quietMs(row) {
+  const modified = Date.parse(row.last_modified_time) || 0;
+  const written = fs.statSync(getTranscriptPath(row.conversation_id), { throwIfNoEntry: false })?.mtimeMs ?? 0;
+  return Date.now() - Math.max(modified, written);
+}
+
+function normalizeStatus(row, liveState) {
+  const notFullyIdle = Boolean(row.not_fully_idle);
+  if (liveState?.pendingPermission) return 'waiting_approval';
+  if (liveState?.running) return 'running';
+  // An attached agent knows its own state; the database still says "running" for a moment after a turn
+  if (liveState?.attached) return notFullyIdle ? 'active' : 'idle';
+  const isRunning = row.status === 'CASCADE_RUN_STATUS_RUNNING';
+  if (!isRunning && !notFullyIdle) return 'idle';
+  // A subagent lives in the process of its parent
+  if (isAbandoned(row.parent_conversation_id || row.conversation_id, quietMs(row))) return 'idle';
+  if (isRunning) return 'running';
+  if (notFullyIdle) return 'active';
+  return 'idle';
+}
+
+const lastStepErrorCache = new BoundedMap(256); // conversationId -> { sig, error }
+
+function readLastStepError(conversationId) {
+  const fp = getTranscriptPath(conversationId);
+  if (!fs.existsSync(fp)) return '';
+  try {
+    const st = fs.statSync(fp);
+    const sig = `${st.size}:${st.mtimeMs}`;
+    const cached = lastStepErrorCache.get(conversationId);
+    if (cached && cached.sig === sig) return cached.error;
+
+    const tailSize = Math.min(st.size, 8192);
+    const fd = fs.openSync(fp, 'r');
+    const buf = Buffer.alloc(tailSize);
+    const bytes = fs.readSync(fd, buf, 0, tailSize, Math.max(0, st.size - tailSize));
+    fs.closeSync(fd);
+
+    const lines = buf.toString('utf8', 0, bytes).split('\n');
+    let errText = '';
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const line = lines[i].trim();
+      if (!line) continue;
+      let step;
+      try {
+        step = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (step.type === 'ERROR_MESSAGE' || (step.source === 'SYSTEM' && step.error)) {
+        errText = String(step.error || step.content || 'Error').trim().slice(0, 180);
+      }
+      break;
+    }
+    lastStepErrorCache.set(conversationId, { sig, error: errText });
+    return errText;
+  } catch {
+    return '';
+  }
+}
+
+function formatSessionRow(row, liveMap, terminalMap, unarchivedSet = null, pendingQuestionSet = null) {
+  const cwd = parseWorkspaceUri(row.workspace_uris);
+  const live = liveMap?.get(row.conversation_id) || null;
+  const term = terminalMap?.get(row.conversation_id) || null;
+  const title = (row.title && row.title.trim())
+    || live?.title
+    || (row.preview && row.preview.trim().slice(0, 80))
+    || 'Untitled session';
+  const hasPendingQuestion = Boolean(live?.pendingQuestion || pendingQuestionSet?.has(row.conversation_id));
+  const status = normalizeStatus(row, live);
+  const terminalState = term?.state || 'none';
+  const isActive = status === 'running'
+    || status === 'waiting_approval'
+    || hasPendingQuestion
+    || terminalState === 'synced'
+    || terminalState === 'unbridged'
+    || Boolean(live?.userInitiated)
+    || Boolean(unarchivedSet?.has(row.conversation_id));
+  const lastError = status === 'running'
+    ? ''
+    : (live?.lastError || (isActive ? readLastStepError(row.conversation_id) : ''));
+  const hasError = Boolean(lastError);
+  return {
+    id: row.conversation_id,
+    title,
+    preview: (row.preview || '').trim().slice(0, 180),
+    cwd,
+    workspaceName: cwd ? path.basename(cwd) : '',
+    stepCount: Number(row.step_count || 0),
+    status,
+    updatedAt: row.last_modified_time || row.last_user_input_time || '',
+    hasPendingPermission: Boolean(live?.pendingPermission),
+    hasPendingQuestion,
+    hasError,
+    lastError,
+    model: live?.currentModelId || '',
+    mode: live?.currentModeId || '',
+    terminalState,
+    terminalFocused: Boolean(term?.focused),
+    terminalReadAt: Number(term?.lastReadAt || 0),
+    isActive,
+  };
+}
+
+// One character matches nearly every conversation, which costs a full-text scan and narrows nothing down
+const MIN_SEARCH_CHARS = 2;
+const FIRST_ROW_BATCH = 250;
+
+const LIST_SQL = `
+  SELECT conversation_id, title, preview, step_count, last_modified_time,
+         workspace_uris, status, not_fully_idle, last_user_input_time
+  FROM conversation_summaries
+  WHERE parent_conversation_id = ''
+  ORDER BY last_modified_time DESC
+  LIMIT ?
+`;
+const SEARCH_SQL = `
+  SELECT DISTINCT cs.conversation_id, cs.title, cs.preview, cs.step_count,
+         cs.last_modified_time, cs.workspace_uris, cs.status, cs.not_fully_idle,
+         cs.last_user_input_time
+  FROM conversations_fts fts
+  JOIN conversation_summaries cs ON cs.conversation_id = fts.conversation_id
+  WHERE conversations_fts MATCH ?
+    AND cs.parent_conversation_id = ''
+  ORDER BY cs.last_modified_time DESC
+  LIMIT ?
+`;
+
+/** Most pages need only the newest conversations, so older ones are fetched in growing batches on demand. */
+function* iterateConversationRows(query) {
+  const trimmed = query.trim();
+  const terms = trimmed.replace(/["'*]/g, ' ').split(/\s+/).filter(Boolean);
+  if (trimmed && terms.length === 0) return;
+  const searching = trimmed.length >= MIN_SEARCH_CHARS;
+  const sql = searching ? SEARCH_SQL : LIST_SQL;
+  const params = searching ? [terms.map((t) => `"${t}"*`).join(' ')] : [];
+  let sent = 0;
+  for (let limit = FIRST_ROW_BATCH; ; limit *= 4) {
+    const rows = conversationDb.all(sql, [...params, limit], DB_BUSY_TIMEOUT_MS) || [];
+    for (; sent < rows.length; sent++) yield rows[sent];
+    if (rows.length < limit) return;
+  }
+}
+
+export function listConversations(
+  { query = '', workspace = '', status = '', limit = 60, offset = 0 } = {},
+  liveMap = null,
+  terminalMap = null,
+  unarchivedSet = null,
+  pendingQuestionSet = null,
+) {
+  const safeLimit = Math.min(Math.max(Number(limit) || 60, 1), 200);
+  const safeOffset = Math.max(Number(offset) || 0, 0);
+
+  // Filters depend on live state and decoded paths, so they run here before the page is cut
+  const matches = (item) => {
+    if (workspace && item.cwd !== workspace && item.workspaceName !== workspace) return false;
+    if (status === 'running') return item.status === 'running' || item.status === 'waiting_approval';
+    if (status === 'active') return item.status !== 'idle';
+    return true;
+  };
+
+  const items = [];
+  let skipped = 0;
+  for (const row of iterateConversationRows(query)) {
+    const item = formatSessionRow(row, liveMap, terminalMap, unarchivedSet, pendingQuestionSet);
+    if (!matches(item)) continue;
+    if (skipped < safeOffset) {
+      skipped++;
+      continue;
+    }
+    items.push(item);
+    if (items.length === safeLimit) break;
+  }
+  return items;
+}
+
+const META_SQL = `
+  SELECT conversation_id, title, preview, step_count, last_modified_time,
+         workspace_uris, status, agent_name, parent_conversation_id, not_fully_idle, last_user_input_time
+  FROM conversation_summaries
+  WHERE conversation_id = ?
+`;
+
+export function getConversationMeta(
+  conversationId,
+  liveMap = null,
+  terminalMap = null,
+  unarchivedSet = null,
+  { busyTimeoutMs = DB_BUSY_TIMEOUT_MS } = {},
+) {
+  const row = conversationDb.all(META_SQL, [conversationId], busyTimeoutMs)?.[0];
+  if (!row) return null;
+  const formatted = formatSessionRow(row, liveMap, terminalMap, unarchivedSet);
+  if (!row.title?.trim() && row.parent_conversation_id) {
+    const roleMap = getTranscriptIndex(row.parent_conversation_id).subagentRoles;
+    const resolved = roleMap.get(conversationId) || row.agent_name || formatted.title;
+    return { ...formatted, title: resolved };
+  }
+  return formatted;
+}
+
+function readFirstPromptSnippet(conversationId) {
+  try {
+    const fp = getTranscriptPath(conversationId);
+    if (!fs.existsSync(fp)) return '';
+    const fd = fs.openSync(fp, 'r');
+    const buf = Buffer.alloc(4096);
+    const bytes = fs.readSync(fd, buf, 0, buf.length, 0);
+    fs.closeSync(fd);
+    const lines = buf.toString('utf8', 0, bytes).split('\n');
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      try {
+        const step = JSON.parse(line);
+        if (step.type === 'USER_INPUT' && step.content) {
+          const clean = stripUserRequestTags(step.content)
+            .split('\n')
+            .map((l) => l.trim())
+            .find((l) => l && !l.startsWith('#') && !l.startsWith('<'));
+          if (clean) return clean.slice(0, 96);
+        }
+      } catch {
+        // Ignore partial line
+      }
+    }
+  } catch {
+    // Ignore
+  }
+  return '';
+}
+
+export function parseTaskLogPath(content, platform = process.platform) {
+  if (platform === 'win32') {
+    // User profile folders often contain spaces, so take the rest of the line
+    const match = content.match(/Task logs are available at:[ \t]*(file:\/\/[^\r\n]+)/i);
+    return match ? fileUriToPath(match[1].trim(), platform) : '';
+  }
+  const match = content.match(/Task logs are available at:\s*file:\/\/([^\s]+)/i);
+  return match ? match[1] : '';
+}
+
+const transcriptIndexes = new BoundedMap(32); // conversationId -> TranscriptIndex
+
+/**
+ * Facts that need the whole transcript, not only its visible tail. Transcripts reach tens of megabytes,
+ * so each refresh parses only the lines appended since the previous one.
+ */
+class TranscriptIndex {
+  #follower;
+  #tasks = new Map();
+  #pendingTools = [];
+  #pendingRoles = [];
+
+  constructor(filePath) {
+    this.#follower = new JsonlFollower(filePath);
+    this.subagentRoles = new Map(); // conversationId -> role
+  }
+
+  refresh() {
+    try {
+      this.#follower.readNewLines({
+        onRestart: () => {
+          this.#tasks.clear();
+          this.#pendingTools = [];
+          this.#pendingRoles = [];
+          this.subagentRoles.clear();
+        },
+        onLine: (line) => {
+          let step;
+          try {
+            step = JSON.parse(line);
+          } catch {
+            return;
+          }
+          this.#recordTasks(step);
+          this.#recordSubagents(step);
+        },
+      });
+    } catch {
+      // A missing or unreadable transcript simply has nothing to report yet
+    }
+    return this;
+  }
+
+  listTasks() {
+    const list = [...this.#tasks.values()].reverse();
+    return [
+      ...list.filter((t) => t.status === 'running'),
+      ...list.filter((t) => t.status !== 'running').slice(0, 20),
+    ];
+  }
+
+  #recordSubagents(step) {
+    if (step.type === 'PLANNER_RESPONSE' && Array.isArray(step.tool_calls)) {
+      for (const tc of step.tool_calls) {
+        if (tc.name !== 'invoke_subagent') continue;
+        const role = String(parseArgString(tc.args?.Role) || '').trim();
+        const typeName = String(parseArgString(tc.args?.TypeName) || '').trim();
+        this.#pendingRoles.push(role || typeName);
+      }
+    } else if (step.type === 'GENERIC' && this.#pendingRoles.length > 0) {
+      const match = String(step.content || '')
+        .match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i);
+      if (!match) return;
+      const role = this.#pendingRoles.shift();
+      if (role) this.subagentRoles.set(match[1], role);
+    }
+  }
+
+  #recordTasks(step) {
+    if (step.type === 'PLANNER_RESPONSE' && Array.isArray(step.tool_calls)) {
+      this.#pendingTools = step.tool_calls.map((tc) => {
+        const args = tc.args || {};
+        return {
+          name: tc.name || '',
+          summary: String(parseArgString(args.toolSummary) || '').trim(),
+          command: String(parseArgString(args.CommandLine) || '').trim(),
+          action: String(parseArgString(args.Action) || '').trim(),
+          taskId: String(parseArgString(args.TaskId) || '').trim(),
+        };
+      });
+      for (const tc of this.#pendingTools) {
+        const task = tc.name === 'manage_task' && tc.action === 'kill' ? this.#tasks.get(tc.taskId) : null;
+        if (task) task.status = 'stopped';
+      }
+    } else if (step.type === 'GENERIC' && step.source === 'MODEL') {
+      this.#recordStartedTask(step, this.#pendingTools.shift());
+    } else if (step.type === 'SYSTEM_MESSAGE') {
+      this.#recordTaskEnd(String(step.content || ''));
+    }
+  }
+
+  #recordStartedTask(step, tool) {
+    if (tool && tool.name !== 'run_command' && tool.name !== 'schedule') return;
+    const content = String(step.content || '');
+    const idMatch = content.match(/Tool is running as a background task with task id:\s*([0-9a-f-]+\/task-\d+)/i);
+    if (!idMatch) return;
+    const id = idMatch[1];
+    const shortId = id.split('/').pop();
+    const command = tool?.command || '';
+    this.#tasks.set(id, {
+      id,
+      shortId,
+      title: tool?.summary || command.split('\n')[0].slice(0, 80) || shortId,
+      command: command.slice(0, 4000),
+      status: 'running',
+      exitCode: null,
+      createdAt: step.created_at || '',
+      logPath: parseTaskLogPath(content),
+    });
+  }
+
+  #recordTaskEnd(content) {
+    const finished = this.#tasks.get(content.match(/Task id "([^"]+)" finished with result:/)?.[1]);
+    if (finished) {
+      finished.exitCode = Number(content.match(/Command exited with code (\d+)/)?.[1] || 0);
+      finished.status = finished.exitCode === 0 ? 'completed' : 'failed';
+    } else if (content.includes('All your subagents and background tasks have been stopped')) {
+      for (const task of this.#tasks.values()) {
+        if (task.status === 'running') task.status = 'stopped';
+      }
+    }
+  }
+}
+
+function getTranscriptIndex(conversationId) {
+  const index = transcriptIndexes.get(conversationId) || new TranscriptIndex(getTranscriptPath(conversationId));
+  transcriptIndexes.set(conversationId, index);
+  return index.refresh();
+}
+
+const SUBAGENTS_SQL = `
+  SELECT conversation_id, title, preview, step_count, last_modified_time, parent_conversation_id,
+         workspace_uris, status, agent_name, not_fully_idle, killed, last_user_input_time
+  FROM conversation_summaries
+  WHERE parent_conversation_id = ?
+  ORDER BY killed ASC, last_modified_time DESC
+  LIMIT 40
+`;
+
+export function listSubagents(parentConversationId, liveMap = null) {
+  const rows = conversationDb.all(SUBAGENTS_SQL, [parentConversationId], DB_BUSY_TIMEOUT_MS) || [];
+  const roleMap = rows.length > 0 ? getTranscriptIndex(parentConversationId).subagentRoles : new Map();
+  return rows.map((row) => {
+    const formatted = formatSessionRow(row, liveMap, null);
+    const agentName = row.agent_name || 'subagent';
+    const mappedRole = roleMap.get(row.conversation_id) || '';
+    const resolvedTitle = mappedRole
+      || (row.title && row.title.trim())
+      || readFirstPromptSnippet(row.conversation_id)
+      || agentName;
+    return {
+      ...formatted,
+      title: resolvedTitle,
+      agentName,
+      killed: Boolean(row.killed),
+    };
+  });
+}
+
+export function listBackgroundTasks(conversationId) {
+  return getTranscriptIndex(conversationId).listTasks();
+}
+
+export function listSessionArtifacts(conversationId) {
+  const dir = path.join(AGY_BRAIN_DIR, conversationId);
+  if (!fs.existsSync(dir)) return [];
+  const out = [];
+  try {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (!entry.isFile() || entry.name.startsWith('.')) continue;
+      if (entry.name.endsWith('.metadata.json') || entry.name.endsWith('.resolved')) continue;
+      const fullPath = path.join(dir, entry.name);
+      const stat = fs.statSync(fullPath);
+      out.push({
+        name: entry.name,
+        path: fullPath,
+        size: stat.size,
+        updatedAt: stat.mtime.toISOString(),
+      });
+    }
+  } catch {
+    // Ignore unreadable brain dir
+  }
+  return out.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+}
+
+const WORKSPACES_SQL = `
+  SELECT workspace_uris, MAX(last_modified_time) AS last_used, COUNT(*) AS conv_count
+  FROM conversation_summaries
+  WHERE parent_conversation_id = '' AND workspace_uris != '' AND workspace_uris != '[]'
+  GROUP BY workspace_uris
+  ORDER BY last_used DESC
+  LIMIT ?
+`;
+
+export function listRecentWorkspaces(limit = 25) {
+  const rows = conversationDb.all(WORKSPACES_SQL, [limit * 2], DB_BUSY_TIMEOUT_MS) || [];
+
+  const home = os.homedir();
+  const seen = new Set();
+  const out = [];
+  for (const row of rows) {
+    const rawCwd = parseWorkspaceUri(row.workspace_uris);
+    if (!rawCwd) continue;
+    const cwd = path.resolve(rawCwd);
+    if (seen.has(cwd) || !fs.existsSync(cwd)) continue;
+    seen.add(cwd);
+    out.push({
+      path: cwd,
+      name: cwd === home ? '~' : path.basename(cwd),
+      lastUsed: row.last_used,
+      sessionCount: Number(row.conv_count || 0),
+    });
+    if (out.length >= limit) break;
+  }
+  // Disambiguate workspaces sharing the same folder name (e.g. Desktop/tunjayoff vs ~)
+  const nameCounts = new Map();
+  for (const ws of out) nameCounts.set(ws.name, (nameCounts.get(ws.name) || 0) + 1);
+  for (const ws of out) {
+    if ((nameCounts.get(ws.name) || 0) > 1 && ws.path !== home) {
+      const parentName = path.basename(path.dirname(ws.path));
+      if (parentName) ws.name = `${parentName}/${ws.name}`;
+    }
+  }
+  return out;
+}
+
+/** Background work asks this first: waiting for a locked database would stall everything else in the daemon. */
+export function isDatabaseReadable() {
+  try {
+    conversationDb.all('SELECT 1 FROM conversation_summaries LIMIT 1', [], 20);
+    return true;
+  } catch (err) {
+    if (isDatabaseBusy(err)) return false;
+    throw err;
+  }
+}
+
+/** The working folders of all sessions, subagents included. */
+export function listSessionFolders() {
+  const sql = "SELECT DISTINCT workspace_uris FROM conversation_summaries WHERE workspace_uris NOT IN ('', '[]')";
+  const rows = conversationDb.all(sql, [], DB_BUSY_TIMEOUT_MS) || [];
+  return rows.map((row) => parseWorkspaceUri(row.workspace_uris)).filter((folder) => path.isAbsolute(folder));
+}
+
+const MOBILE_UPLOAD_PATH_POSIX = /\/[^\s]+\/\.user_uploaded\/mobile_[^\s]+\.(?:png|jpe?g|webp|gif)/gi;
+const ATTACHMENT_BULLET_POSIX = /^\s*-\s+(\/[^\s]+\.(?:png|jpe?g|webp|gif|pdf|wav|mp3|mp4|mov|webm|txt|md|json))/gim;
+// Windows paths may contain spaces but never ':' after the drive, which bounds the match to one path
+const MOBILE_UPLOAD_PATH_WINDOWS = /[a-z]:[\\/][^:\r\n"<>|?*]*?[\\/]\.user_uploaded[\\/]mobile_[^\s]+\.(?:png|jpe?g|webp|gif)/gi;
+const ATTACHMENT_BULLET_WINDOWS = /^\s*-\s+([a-z]:[\\/][^:\r\n"<>|?*]+\.(?:png|jpe?g|webp|gif|pdf|wav|mp3|mp4|mov|webm|txt|md|json))/gim;
+
+export function stripUserRequestTags(text, platform = process.platform) {
+  if (!text) return '';
+  const match = text.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/);
+  let cleaned = match ? match[1].trim() : text.trim();
+  // Remove inline mobile bridge upload paths from visible message text (rendered as visual attachments instead)
+  const uploadPath = platform === 'win32' ? MOBILE_UPLOAD_PATH_WINDOWS : MOBILE_UPLOAD_PATH_POSIX;
+  cleaned = cleaned
+    .replace(new RegExp(`${uploadPath.source}\\s*`, 'gi'), '')
+    .trim();
+  return cleaned;
+}
+
+export function findAttachmentPaths(text, platform = process.platform) {
+  const patterns = platform === 'win32'
+    ? [ATTACHMENT_BULLET_WINDOWS, MOBILE_UPLOAD_PATH_WINDOWS]
+    : [ATTACHMENT_BULLET_POSIX, MOBILE_UPLOAD_PATH_POSIX];
+  const found = patterns.flatMap((re) => [...text.matchAll(re)].map((m) => m[1] ?? m[0]));
+  return [...new Set(found)];
+}
+
+function parseArgString(val) {
+  if (typeof val !== 'string') return val;
+  try {
+    return JSON.parse(val);
+  } catch {
+    return val;
+  }
+}
+
+function parseAskQuestionList(raw) {
+  let list = raw;
+  if (typeof list === 'string') {
+    try {
+      list = JSON.parse(list);
+    } catch {
+      return [];
+    }
+  }
+  if (!Array.isArray(list)) return [];
+  return list
+    .filter((q) => q && typeof q.question === 'string' && q.question.trim())
+    .map((q, idx) => ({
+      key: `q${idx}`,
+      question: String(q.question).trim(),
+      options: Array.isArray(q.options) ? q.options.map((o) => String(o || '').trim()).filter(Boolean) : [],
+      isMultiSelect: Boolean(q.is_multi_select ?? q.isMultiSelect),
+      allowOther: true,
+    }));
+}
+
+function parseAskQuestionAnswers(output = '') {
+  const answers = new Map();
+  if (!output) return answers;
+  const lines = String(output).split('\n');
+  let currentIdx = null;
+  let buf = [];
+  const flush = () => {
+    if (currentIdx !== null) {
+      const clean = buf.join('\n')
+        .split(/,\s*/)
+        .map((part) => part.replace(/^\(Recommended\)\s*/i, '').trim())
+        .filter(Boolean)
+        .join(', ');
+      answers.set(currentIdx, clean);
+    }
+    currentIdx = null;
+    buf = [];
+  };
+  for (const line of lines) {
+    const m = line.match(/^A(\d+):\s*(.*)$/);
+    if (m) {
+      flush();
+      currentIdx = Number(m[1]);
+      buf.push(m[2] || '');
+    } else if (currentIdx !== null) {
+      buf.push(line);
+    }
+  }
+  flush();
+  return answers;
+}
+
+function summarizeToolCall(name, rawArgs) {
+  const args = {};
+  if (rawArgs && typeof rawArgs === 'object') {
+    for (const [k, v] of Object.entries(rawArgs)) {
+      args[k] = parseArgString(v);
+    }
+  }
+  let title = name;
+  let kind = 'tool';
+  if (name === 'run_command') {
+    kind = 'execute';
+    title = args.toolSummary || args.CommandLine || 'Run command';
+  } else if (name === 'read_file') {
+    kind = 'read';
+    title = args.Path ? `Read ${path.basename(String(args.Path))}` : 'Read file';
+  } else if (name === 'edit_file' || name === 'write_file') {
+    kind = 'edit';
+    const verb = name === 'write_file' ? 'Write' : 'Edit';
+    title = args.Path ? `${verb} ${path.basename(String(args.Path))}` : verb;
+  } else if (name === 'search_web') {
+    kind = 'search';
+    title = args.query ? `Search: ${args.query}` : 'Web search';
+  } else if (name === 'invoke_subagent') {
+    kind = 'agent';
+    title = args.Role || args.TypeName || 'Subagent';
+  } else if (name === 'ask_question') {
+    kind = 'question';
+    const qs = parseAskQuestionList(args.questions);
+    if (qs.length === 1) {
+      const qText = qs[0].question;
+      title = qText.length > 68 ? `Asked: ${qText.slice(0, 68)}…` : `Asked: ${qText}`;
+    } else if (qs.length > 1) {
+      title = `Asked ${qs.length} questions`;
+    } else {
+      title = 'Asked a question';
+    }
+  }
+  return { name, kind, title, args };
+}
+
+export function getTranscriptPath(conversationId) {
+  return path.join(AGY_BRAIN_DIR, conversationId, '.system_generated', 'logs', 'transcript.jsonl');
+}
+
+function getFullTranscriptPath(conversationId) {
+  return path.join(AGY_BRAIN_DIR, conversationId, '.system_generated', 'logs', 'transcript_full.jsonl');
+}
+
+const FULL_TRANSCRIPT_TAIL_BYTES = 6 * 1024 * 1024;
+const TRANSCRIPT_TAIL_BYTES = 900_000;
+const TRANSCRIPT_TAIL_STEPS = 250;
+
+// Each entry holds up to TRANSCRIPT_TAIL_BYTES of text, so only the conversations being looked at are kept
+const transcriptTails = new BoundedMap(12); // conversationId -> JsonlTail of entries, see parseTranscriptLine
+
+function isTruncated(step) {
+  if (step.type !== 'PLANNER_RESPONSE' && step.type !== 'USER_INPUT') return false;
+  if (typeof step.step_index !== 'number') return false;
+  if (Array.isArray(step.truncated_fields) && step.truncated_fields.length > 0) return true;
+  return [step.content, step.thinking].some((v) => typeof v === 'string' && v.includes('<truncated '));
+}
+
+/** An entry keeps its raw step only while the untruncated text is still to be found. */
+function parseTranscriptLine(text, offset) {
+  let step;
+  try {
+    step = JSON.parse(text);
+  } catch {
+    return null; // Partial trailing line while being written
+  }
+  if (!step || typeof step !== 'object') return null;
+  // step_index repeats after a rewind; the position in the append-only file never changes or repeats
+  const uid = `step-${step.step_index}-${offset.toString(36)}`;
+  return isTruncated(step) ? { uid, truncatedStep: step, part: null } : { uid, truncatedStep: null, part: digestStep(step, uid) };
+}
+
+/** Replaces truncated text with the original from transcript_full.jsonl, reading that file only for new steps. */
+function hydrateTruncatedSteps(conversationId, entries) {
+  const truncated = entries.filter((entry) => entry.truncatedStep);
+  if (truncated.length === 0) return;
+  const found = loadFullSteps(conversationId, new Set(truncated.map((e) => e.truncatedStep.step_index)));
+  for (const entry of truncated) {
+    const step = entry.truncatedStep;
+    const full = found.get(step.step_index);
+    entry.part = digestStep({ ...step, ...full }, entry.uid);
+    // Without an answer yet the next refresh tries again
+    if (full !== undefined) entry.truncatedStep = null;
+  }
+}
+
+/** Maps a step index to its full text fields, or to null when they are out of reach for good. */
+function loadFullSteps(conversationId, wanted) {
+  const found = new Map();
+  let lines;
+  try {
+    lines = readTailLines(getFullTranscriptPath(conversationId), FULL_TRANSCRIPT_TAIL_BYTES);
+  } catch {
+    return found; // The full transcript is optional; the truncated text stays visible
+  }
+  let oldestSeen = Infinity;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const match = lines[i].text.match(/"step_index"\s*:\s*(\d+)/);
+    if (!match) continue;
+    const idx = Number(match[1]);
+    oldestSeen = Math.min(oldestSeen, idx);
+    if (!wanted.has(idx) || found.has(idx)) continue;
+    try {
+      const { content, thinking } = JSON.parse(lines[i].text);
+      found.set(idx, {
+        ...(typeof content === 'string' && { content }),
+        ...(typeof thinking === 'string' && { thinking }),
+      });
+    } catch {
+      // Still being written; the next refresh retries it
+    }
+  }
+  // Steps older than the tail will never be found, so do not reread megabytes for them on every update
+  for (const idx of wanted) {
+    if (!found.has(idx) && idx < oldestSeen) found.set(idx, null);
+  }
+  return found;
+}
+
+/** Everything about a step that does not depend on its neighbours, or null when it shows nothing. */
+function digestStep(step, uid) {
+  const createdAt = step.created_at || '';
+  const content = typeof step.content === 'string' ? step.content : '';
+  if (step.type === 'USER_INPUT' && step.source === 'USER_EXPLICIT') {
+    return { kind: 'user', createdAt, text: stripUserRequestTags(content), attachmentPaths: findAttachmentPaths(content) };
+  }
+  if (step.type === 'PLANNER_RESPONSE') {
+    const toolCalls = Array.isArray(step.tool_calls) ? step.tool_calls : [];
+    return {
+      kind: 'assistant',
+      createdAt,
+      text: content.trim(),
+      thinking: (step.thinking || '').trim(),
+      model: step.model || '',
+      toolCalls: toolCalls.map((tc, idx) => ({
+        id: `${uid}-tc-${idx}`,
+        ...summarizeToolCall(tc.name || 'tool', tc.args),
+      })),
+      usage: step.input_tokens || step.output_tokens ? {
+        inputTokens: Number(step.input_tokens || 0),
+        cacheReadTokens: Number(step.cache_read_tokens || 0),
+        outputTokens: Number(step.output_tokens || 0),
+      } : null,
+    };
+  }
+  if (step.type === 'GENERIC' && step.source === 'MODEL') return { kind: 'toolResult', ...digestToolResult(step, content) };
+  if (step.type === 'SYSTEM_MESSAGE') {
+    const taskId = content.match(/Task id "([^"]+)" finished with result:/)?.[1];
+    if (!taskId) return null;
+    return { kind: 'taskEnd', taskId, exitCode: Number(content.match(/Command exited with code (\d+)/)?.[1] || 0) };
+  }
+  if (step.type === 'CHECKPOINT') return { kind: 'checkpoint', createdAt };
+  return null;
+}
+
+function digestToolResult(step, content) {
+  const output = content.slice(0, 6000);
+  const exitCode = typeof step.exit_code === 'number' ? step.exit_code : null;
+  if (step.status === 'ERROR' || (exitCode !== null && exitCode !== 0)) return { output, exitCode, status: 'failed', taskId: '' };
+  if (step.status !== 'RUNNING') return { output, exitCode, status: 'completed', taskId: '' };
+  const task = output.match(/Tool is running as a background task with task id:\s*([0-9a-f-]+\/task-\d+)/i);
+  return { output, exitCode, status: 'in_progress', taskId: task?.[1] || '' };
+}
+
+function getTranscriptEntries(conversationId) {
+  let tail = transcriptTails.get(conversationId);
+  if (!tail) {
+    tail = new JsonlTail(getTranscriptPath(conversationId), {
+      parse: parseTranscriptLine, maxBytes: TRANSCRIPT_TAIL_BYTES, maxLines: TRANSCRIPT_TAIL_STEPS,
+    });
+    transcriptTails.set(conversationId, tail);
+  }
+  const entries = tail.refresh();
+  hydrateTruncatedSteps(conversationId, entries);
+  return entries;
+}
+
+function finishToolCalls(toolCalls) {
+  for (const tc of toolCalls) {
+    if (tc.status === 'in_progress') tc.status = 'completed';
+  }
+}
+
+function applyToolResult(target, { output, exitCode, status }) {
+  Object.assign(target, { output, exitCode, status });
+  if (target.name !== 'ask_question') return;
+  const answers = parseAskQuestionAnswers(output);
+  const questions = parseAskQuestionList(target.args?.questions);
+  if (questions.length > 0) {
+    target.qaPairs = questions.map((q, idx) => ({ question: q.question, answer: answers.get(idx + 1) || '' }));
+  }
+}
+
+/** Joins the already parsed steps into fresh message objects; only this cheap part runs on every update. */
+/** Whether the conversation began before the part of it that `readTranscriptMessages` returns. */
+export function hasEarlierMessages(conversationId) {
+  const [first] = getTranscriptEntries(conversationId);
+  return Boolean(first) && !first.uid.endsWith('-0'); // The line at the very beginning of the file
+}
+
+export function readTranscriptMessages(conversationId, { isRunning = null } = {}) {
+  const messages = [];
+  const allToolCalls = [];
+  let pendingToolCards = [];
+  const runningTaskCards = new Map(); // taskId -> toolCall ref
+
+  for (const { uid, part } of getTranscriptEntries(conversationId)) {
+    if (part?.kind === 'user') {
+      // Any earlier in-progress tool without a live task finishes when a new user turn starts
+      finishToolCalls(allToolCalls);
+      pendingToolCards = [];
+      const attachments = part.attachmentPaths.filter((filePath) => fs.existsSync(filePath));
+      if (part.text || attachments.length > 0) {
+        messages.push({
+          id: uid,
+          role: 'user',
+          text: part.text,
+          createdAt: part.createdAt,
+          attachments,
+          imageCount: attachments.length,
+        });
+      }
+    } else if (part?.kind === 'assistant') {
+      // Any earlier unmatched tool calls from a previous planner step are already done once the model moved on
+      finishToolCalls(pendingToolCards);
+      const { text, thinking, model, createdAt, usage } = part;
+      const toolCalls = part.toolCalls.map((tc) => ({ ...tc, status: 'in_progress', output: '', exitCode: null }));
+      messages.push({ id: uid, role: 'assistant', text, thinking, model, createdAt, toolCalls, usage });
+      pendingToolCards = [...toolCalls];
+      allToolCalls.push(...toolCalls);
+    } else if (part?.kind === 'toolResult') {
+      const target = pendingToolCards.shift();
+      if (!target) continue;
+      applyToolResult(target, part);
+      if (part.taskId) runningTaskCards.set(part.taskId, target);
+    } else if (part?.kind === 'taskEnd') {
+      const target = runningTaskCards.get(part.taskId);
+      if (!target) continue;
+      target.status = part.exitCode === 0 ? 'completed' : 'failed';
+      target.exitCode = part.exitCode;
+      runningTaskCards.delete(part.taskId);
+    } else if (part?.kind === 'checkpoint') {
+      messages.push({ id: uid, role: 'system', text: 'Conversation compacted', createdAt: part.createdAt });
+    }
+  }
+
+  // If the conversation itself is idle, no historical tool call can still be running
+  if (isRunning === false) finishToolCalls(allToolCalls);
+  return messages;
+}
+
+export function extractLastContextUsage(messages) {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const u = messages[i]?.usage;
+    if (u && (u.inputTokens > 0 || u.cacheReadTokens > 0)) {
+      return {
+        used: Number(u.inputTokens || 0) + Number(u.cacheReadTokens || 0),
+        size: 1_048_576,
+      };
+    }
+  }
+  return null;
+}
+
+export function extractLastModel(messages) {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]?.model;
+    if (m && typeof m === 'string') return m;
+  }
+  return '';
+}
+
+export function extractLatestPlan(messages) {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i];
+    if (!Array.isArray(msg?.toolCalls)) continue;
+    for (let j = msg.toolCalls.length - 1; j >= 0; j--) {
+      const plan = planFromToolCall(msg.toolCalls[j]);
+      if (plan) return plan;
+    }
+  }
+  return [];
+}
+
+function formatRunningToolLabel(tc) {
+  if (!tc) return 'Working...';
+  const name = tc.name || '';
+  const title = tc.title || name;
+  if (name === 'run_command') {
+    const summary = tc.args?.toolSummary ? String(tc.args.toolSummary).trim() : '';
+    return summary ? `Running command · ${summary}` : 'Running command...';
+  }
+  if (name === 'read_file') {
+    const base = tc.args?.Path ? path.basename(String(tc.args.Path)) : '';
+    return base ? `Reading ${base}...` : 'Reading file...';
+  }
+  if (name === 'edit_file' || name === 'write_file') {
+    const base = tc.args?.Path ? path.basename(String(tc.args.Path)) : '';
+    return base ? `Editing ${base}...` : 'Editing file...';
+  }
+  if (name === 'search_web') {
+    return tc.args?.query ? `Searching · ${tc.args.query}` : 'Searching web...';
+  }
+  if (name === 'invoke_subagent') {
+    const role = tc.args?.Role || tc.args?.TypeName || '';
+    return role ? `Running subagent · ${role}` : 'Running subagent...';
+  }
+  if (name === 'update_steps') {
+    return 'Updating plan...';
+  }
+  if (name === 'ask_question') {
+    return 'Waiting for your answer...';
+  }
+  return title ? `${title}...` : 'Working...';
+}
+
+export function extractPendingQuestion(messages, isRunning, sessionId = '') {
+  if (!isRunning || !Array.isArray(messages) || messages.length === 0) return null;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i];
+    if (msg.role === 'user') return null;
+    if (msg.role === 'assistant' && Array.isArray(msg.toolCalls) && msg.toolCalls.length > 0) {
+      for (let j = msg.toolCalls.length - 1; j >= 0; j--) {
+        const tc = msg.toolCalls[j];
+        if (tc.name === 'ask_question' && (tc.status === 'in_progress' || tc.status === 'pending') && !tc.output) {
+          const questions = parseAskQuestionList(tc.args?.questions);
+          if (questions.length > 0) {
+            return {
+              requestId: `term-q-${tc.id}`,
+              sessionId,
+              source: 'terminal',
+              questions,
+              createdAt: msg.createdAt || new Date().toISOString(),
+            };
+          }
+        }
+      }
+      return null;
+    }
+  }
+  return null;
+}
+
+export function extractLiveActivity(messages, isRunning) {
+  if (!isRunning) return '';
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i];
+    if (msg.role === 'user') return 'Thinking...';
+    if (msg.role === 'assistant') {
+      if (Array.isArray(msg.toolCalls) && msg.toolCalls.length > 0) {
+        const running = msg.toolCalls.find((tc) => tc.status === 'in_progress' || tc.status === 'pending');
+        if (running) return formatRunningToolLabel(running);
+        // All tool calls in the latest planner step already finished -> model is thinking about the next step
+        return 'Thinking...';
+      }
+      return 'Thinking...';
+    }
+  }
+  return 'Thinking...';
+}
+
+export function readAgyDefaultSettings() {
+  const settingsPath = path.join(path.dirname(AGY_DB_PATH), 'settings.json');
+  try {
+    if (!fs.existsSync(settingsPath)) return { defaultMode: 'default', defaultModel: '' };
+    const data = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+    const perm = data.toolPermission || '';
+    const defaultMode = perm === 'always-proceed'
+      ? 'auto'
+      : perm === 'proceed-in-sandbox'
+        ? 'accept-edits'
+        : 'default';
+    return {
+      defaultMode,
+      defaultModel: typeof data.model === 'string' ? data.model : '',
+    };
+  } catch {
+    return { defaultMode: 'default', defaultModel: '' };
+  }
+}
+
+const WATCH_INTERVAL_MS = 550;
+const UNUSED_WATCH_GRACE_MS = 60_000;
+
+export class TranscriptWatcher {
+  #watches = new Map(); // conversationId -> watch state
+
+  constructor({ onUpdate, onTurnEnd, onRunningTick, intervalMs = WATCH_INTERVAL_MS }) {
+    this.handlers = { onUpdate, onTurnEnd, onRunningTick };
+    this.intervalMs = intervalMs;
+  }
+
+  watch(conversationId) {
+    const existing = this.#watches.get(conversationId);
+    if (existing) {
+      existing.lastNeededAt = Date.now();
+      return;
+    }
+    const watch = {
+      conversationId,
+      fileSignature: fileSignature(getTranscriptPath(conversationId)),
+      running: null, // Unknown until the database has been read once
+      lastNeededAt: Date.now(),
+      failing: false,
+      busy: false,
+    };
+    watch.timer = setInterval(() => this.#tick(watch), this.intervalMs);
+    watch.timer.unref();
+    this.#watches.set(conversationId, watch);
+  }
+
+  /** One failing conversation must not take the daemon down or stop the other watches. */
+  async #tick(watch) {
+    if (watch.busy) return; // Updates must go out in order
+    watch.busy = true;
+    try {
+      await this.#check(watch);
+      watch.failing = false;
+    } catch (err) {
+      if (!watch.failing) console.error(`[grawd-daemon] watching ${watch.conversationId} failed: ${err.message}`);
+      watch.failing = true;
+    } finally {
+      watch.busy = false;
+    }
+  }
+
+  async #check(watch) {
+    const { conversationId } = watch;
+    // Read before any state changes: when the database is locked the next tick must see the same transition
+    const meta = getConversationMeta(conversationId, null, null, null, { busyTimeoutMs: WATCHER_BUSY_TIMEOUT_MS });
+    const running = meta?.status === 'running';
+    const signature = fileSignature(getTranscriptPath(conversationId));
+
+    const wasRunning = watch.running ?? running;
+    const changed = signature !== watch.fileSignature || running !== wasRunning;
+    watch.running = running;
+    watch.fileSignature = signature;
+
+    if (!changed) {
+      if (running) await this.handlers.onRunningTick?.(conversationId);
+      return;
+    }
+    const messages = readTranscriptMessages(conversationId, { isRunning: running });
+    await this.handlers.onUpdate(conversationId, messages, running);
+    if (wasRunning && !running) {
+      const lastReply = messages.findLast((m) => m.role === 'assistant' && m.text);
+      await this.handlers.onTurnEnd?.(conversationId, {
+        title: meta?.title || 'Antigravity',
+        finalText: lastReply?.text || '',
+      });
+    }
+  }
+
+  /** Drops watches nobody has asked for lately; a running turn is kept so its end is still announced. */
+  prune(graceMs = UNUSED_WATCH_GRACE_MS) {
+    const now = Date.now();
+    for (const [conversationId, watch] of this.#watches) {
+      if (!watch.running && now - watch.lastNeededAt > graceMs) this.unwatch(conversationId);
+    }
+  }
+
+  isWatching(conversationId) {
+    return this.#watches.has(conversationId);
+  }
+
+  unwatch(conversationId) {
+    clearInterval(this.#watches.get(conversationId)?.timer);
+    this.#watches.delete(conversationId);
+  }
+
+  closeAll() {
+    for (const conversationId of [...this.#watches.keys()]) this.unwatch(conversationId);
+  }
+}
+
+function fileSignature(filePath) {
+  const st = fs.statSync(filePath, { throwIfNoEntry: false });
+  return st ? `${st.size}:${st.mtimeMs}` : '';
+}
+
+/** Forgets everything remembered about a deleted conversation. */
+export function forgetConversation(conversationId) {
+  transcriptIndexes.delete(conversationId);
+  transcriptTails.delete(conversationId);
+  lastStepErrorCache.delete(conversationId);
+}

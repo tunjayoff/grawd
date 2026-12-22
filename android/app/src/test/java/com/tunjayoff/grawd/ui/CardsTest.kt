@@ -1,0 +1,284 @@
+package com.tunjayoff.grawd.ui
+
+import android.app.Application
+import android.content.ComponentName
+import android.speech.RecognizerIntent
+import androidx.activity.ComponentActivity
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.test.assertHeightIsAtLeast
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertWidthIsEqualTo
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.unit.dp
+import androidx.test.core.app.ApplicationProvider
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.tunjayoff.grawd.data.AppLanguage
+import com.tunjayoff.grawd.data.PairingConfig
+import com.tunjayoff.grawd.data.PendingQuestion
+import com.tunjayoff.grawd.data.PermissionOption
+import com.tunjayoff.grawd.data.PermissionRequest
+import com.tunjayoff.grawd.data.QuestionAnswerInput
+import com.tunjayoff.grawd.data.QuestionItem
+import com.tunjayoff.grawd.data.SlashCommandInfo
+import com.tunjayoff.grawd.data.ThemeMode
+import com.tunjayoff.grawd.ui.components.ChatComposer
+import com.tunjayoff.grawd.ui.components.ChatDraft
+import com.tunjayoff.grawd.ui.components.MarkdownView
+import com.tunjayoff.grawd.ui.components.PairingConfirmDialog
+import com.tunjayoff.grawd.ui.components.PermissionCard
+import com.tunjayoff.grawd.ui.components.QuestionDockPanel
+import com.tunjayoff.grawd.ui.components.StreamingMarkdownView
+import com.tunjayoff.grawd.ui.components.permissionDetails
+import com.tunjayoff.grawd.ui.components.speechIntent
+import com.tunjayoff.grawd.ui.theme.EnglishStrings
+import com.tunjayoff.grawd.ui.theme.GrawdTheme
+import com.tunjayoff.grawd.ui.theme.TurkishStrings
+import java.io.File
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonPrimitive
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.ExternalResource
+import org.junit.rules.RuleChain
+import org.junit.runner.RunWith
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+
+@RunWith(AndroidJUnit4::class)
+@Config(application = Application::class)
+class CardsTest {
+    private val compose = createComposeRule()
+
+    /** The compose rule needs an empty activity that the app itself does not ship. */
+    private val hostActivity = object : ExternalResource() {
+        override fun before() {
+            val app = ApplicationProvider.getApplicationContext<Application>()
+            shadowOf(app.packageManager).addActivityIfNotPresent(ComponentName(app, ComponentActivity::class.java))
+        }
+    }
+
+    @get:Rule
+    val rules: RuleChain = RuleChain.outerRule(hostActivity).around(compose)
+
+    @Test
+    fun `file paths in a message are links on every platform`() {
+        val paths = listOf("/home/me/a.md", "C:\\Users\\me\\a.md")
+        show { Column { paths.forEach { MarkdownView("see $it now") } } }
+        for (path in paths) {
+            val text = compose.onNodeWithText("see $path now").fetchSemanticsNode().config
+                .getOrNull(SemanticsProperties.Text)!!.single()
+            val link = text.getLinkAnnotations(0, text.length).single()
+            assertEquals(path, text.substring(link.start, link.end))
+        }
+    }
+
+    @Test
+    fun `a tap on a link reaches the current listener`() {
+        val opened = mutableListOf<String>()
+        var prefix by mutableStateOf("old ")
+        show { MarkdownView("[docs](https://example.com)", onLinkClick = { opened += prefix + it }) }
+        prefix = "new "
+        compose.waitForIdle()
+        compose.onNodeWithText("docs").performClick()
+        assertEquals(listOf("new https://example.com"), opened)
+    }
+
+    @Test
+    fun `a long table starts with its first rows`() {
+        val rows = (1..45).joinToString("\n") { "| row $it | x |" }
+        show { Column(Modifier.verticalScroll(rememberScrollState())) { MarkdownView("| a | b |\n|---|---|\n$rows") } }
+        compose.onNodeWithText("row 30").assertExists()
+        compose.onNodeWithText("row 31").assertDoesNotExist()
+        compose.onNodeWithText(EnglishStrings.showAllRows(45)).performScrollTo().performClick()
+        compose.onNodeWithText("row 45").assertExists()
+        compose.onNodeWithText(EnglishStrings.showAllRows(45)).assertDoesNotExist()
+    }
+
+    @Test
+    fun `a streamed reply shows its latest text`() {
+        val text = MutableStateFlow("first")
+        show { StreamingMarkdownView(text) }
+        compose.onNodeWithText("first").assertIsDisplayed()
+        text.value = "first **second**"
+        compose.waitUntil(30_000) { compose.onAllNodesWithText("first second").fetchSemanticsNodes().size == 1 }
+    }
+
+    private fun show(content: @Composable () -> Unit) = compose.setContent {
+        GrawdTheme(themeMode = ThemeMode.DARK, language = AppLanguage.ENGLISH, content = content)
+    }
+
+    @Test
+    fun `permission details list the command first and every parameter`() {
+        val details = permissionDetails(
+            mapOf(
+                "Cwd" to JsonPrimitive("/etc"),
+                "Env" to JsonArray(listOf(JsonPrimitive("A=1"))),
+                "CommandLine" to JsonPrimitive("rm -rf x"),
+                "Elevated" to JsonPrimitive(true),
+                "Timeout" to JsonPrimitive(5),
+            ),
+        )
+        assertEquals("rm -rf x\nCwd: /etc\nEnv: [\"A=1\"]\nElevated: true\nTimeout: 5", details)
+    }
+
+    @Test
+    fun `permission buttons are locked while an answer is on its way`() {
+        val request = PermissionRequest(
+            requestId = "1",
+            title = "Run",
+            options = listOf(PermissionOption("yes", "Allow once"), PermissionOption("no", "Deny it", "reject_once")),
+        )
+        var responding by mutableStateOf(false)
+        val chosen = mutableListOf<String>()
+        show { PermissionCard(request, onSelect = { chosen += it }, onCancel = {}, waitingCount = 2, isResponding = responding) }
+        compose.onNodeWithText(EnglishStrings.approvalsWaiting(2)).assertIsDisplayed()
+        compose.onNodeWithText("Deny it").performClick()
+        assertEquals(listOf("no"), chosen)
+        responding = true
+        compose.waitForIdle()
+        compose.onNodeWithText("Allow once").assertIsNotEnabled().performClick()
+        assertEquals(listOf("no"), chosen)
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun `permission buttons stay whole in a low window`() {
+        val request = PermissionRequest(
+            requestId = "1",
+            title = "Run",
+            rawInput = mapOf("CommandLine" to JsonPrimitive((1..40).joinToString("\n") { "step $it" })),
+            options = listOf(PermissionOption("yes", "Allow once"), PermissionOption("no", "Deny it", "reject_once")),
+        )
+        show { Box(Modifier.height(240.dp)) { PermissionCard(request, onSelect = {}, onCancel = {}) } }
+        for (name in listOf("Allow once", "Deny it")) {
+            compose.onNodeWithText(name).assertIsDisplayed().assertHeightIsAtLeast(40.dp)
+        }
+        compose.onNodeWithText("Run").assertIsDisplayed()
+    }
+
+    @Composable
+    private fun Composer(draft: ChatDraft, model: String, effort: String, commands: List<SlashCommandInfo> = emptyList()) =
+        ChatComposer(draft, commands, isRunning = false, "auto", model, effort, {}, {}, {}, {}, {}, { _, _, _ -> })
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE) // Real text sizes
+    fun `a long model name leaves the send button its room`() {
+        var model by mutableStateOf("Sonnet 5.5" to "Medium")
+        show { Box(Modifier.width(320.dp)) { Composer(ChatDraft(), model.first, model.second) } }
+        val names = listOf(model, "Neon" to "High", "gemini-4-hydrogen-tiered-high" to "")
+        for (name in names) {
+            model = name
+            compose.waitForIdle()
+            compose.onNodeWithContentDescription(EnglishStrings.send).assertWidthIsEqualTo(38.dp)
+            compose.onNodeWithContentDescription(EnglishStrings.voiceInput).assertWidthIsEqualTo(38.dp)
+        }
+    }
+
+    @Test
+    fun `a command that is reported twice is suggested once`() {
+        val draft = ChatDraft().apply { append("/") }
+        show { Composer(draft, "Neon", "High", List(2) { SlashCommandInfo("deploy", "Ship it") }) }
+        compose.onNodeWithText("/deploy").assertIsDisplayed()
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun `the number of a list item stays on one line`() {
+        show { MarkdownView("10. ten") }
+        val layouts = mutableListOf<TextLayoutResult>()
+        compose.onNodeWithText("10.").performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
+        assertEquals(1, layouts.single().lineCount)
+    }
+
+    @Test
+    fun `a question cannot be submitted without an answer`() {
+        val submitted = mutableListOf<List<QuestionAnswerInput>>()
+        val pending = PendingQuestion(requestId = "q", questions = listOf(QuestionItem("k", "Which?", listOf("one", "two"))))
+        show { QuestionDockPanel(pending, onSubmit = { submitted += it }, onSkipAll = {}) }
+        compose.onNodeWithText(EnglishStrings.submit).performClick()
+        assertTrue(submitted.isEmpty())
+        compose.onNodeWithText("two").performClick()
+        compose.onNodeWithText(EnglishStrings.submit).performClick()
+        assertEquals(listOf(1), submitted.single().single().selectedIndices)
+    }
+
+    @Test
+    fun `the pairing dialog names the workstation it would replace`() {
+        val current = PairingConfig("my desk", "t", "A".repeat(43), listOf("https://10.0.0.1:7337"))
+        val proposal = PairingConfig("intruder", "t", "B".repeat(43), listOf("https://6.6.6.6:7337"))
+        var confirmed = 0
+        var rejected = 0
+        show { PairingConfirmDialog(proposal, current, onConfirm = { confirmed++ }, onReject = { rejected++ }) }
+        compose.onNodeWithText(EnglishStrings.replacesPairing("my desk")).assertIsDisplayed()
+        compose.onNodeWithText("B".repeat(43)).assertExists()
+        compose.onNodeWithText("6.6.6.6:7337").assertExists()
+        compose.onNodeWithText(EnglishStrings.cancel).performClick()
+        assertEquals(0 to 1, confirmed to rejected)
+        compose.onNodeWithText(EnglishStrings.pairBtn).performClick()
+        assertEquals(1, confirmed)
+    }
+
+    @Test
+    fun `every new text exists in both languages`() {
+        assertTrue(EnglishStrings.confirmPairingBody != TurkishStrings.confirmPairingBody)
+        assertTrue(EnglishStrings.signedOutReason != TurkishStrings.signedOutReason)
+        assertTrue(EnglishStrings.fallbackCommands.zip(TurkishStrings.fallbackCommands).none { (en, tr) -> en.description == tr.description })
+    }
+
+    @Test
+    fun `counts and groups read naturally`() {
+        assertEquals(listOf("1 approval waiting", "2 approvals waiting"), listOf(1, 2).map(EnglishStrings::approvalsWaiting))
+        assertEquals(listOf("1 image attached", "2 images attached"), listOf(1, 2).map(EnglishStrings::imagesAttachedCount))
+        assertEquals(listOf("1 step", "2 steps"), listOf(1, 2).map(EnglishStrings::stepsCount))
+        val t = TurkishStrings
+        assertEquals(
+            listOf("Tarihe göre", "Duruma göre", "Klasöre göre"),
+            listOf(t.groupDate, t.groupStatus, t.groupFolder).map(t::groupedByBadge),
+        )
+        assertEquals("By date", EnglishStrings.groupedByBadge(EnglishStrings.groupDate))
+    }
+
+    /** Most of them belong to buttons that only a screen reader names, so nobody would notice. */
+    @Test
+    fun `no icon has a description in a fixed language`() {
+        val fixed = Regex("contentDescription = (?:if \\(.*\\) )?\"(?!Grawd\")")
+        val found = File("src/main/java/com/tunjayoff/grawd/ui").walk().filter { it.extension == "kt" }
+            .flatMap { file -> file.readLines().filter(fixed::containsMatchIn).map { "${file.name}: ${it.trim()}" } }
+        assertEquals(emptyList<String>(), found.toList())
+    }
+
+    @Test
+    fun `voice input listens in the language of the settings`() {
+        fun languageOf(choice: AppLanguage) = speechIntent(choice).getStringExtra(RecognizerIntent.EXTRA_LANGUAGE)
+        assertEquals("tr", languageOf(AppLanguage.TURKISH))
+        assertEquals("en", languageOf(AppLanguage.ENGLISH))
+        assertNull(languageOf(AppLanguage.SYSTEM))
+    }
+}
+

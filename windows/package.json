@@ -1,0 +1,13 @@
+{
+  "name": "grawd-windows",
+  "version": "1.0.0",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "description": "Windows-only parts of Grawd: ConPTY terminal bridge, daemon supervisor and native lookups",
+  "os": ["win32"],
+  "dependencies": {
+    "koffi": "3.5.1",
+    "node-pty": "1.1.0"
+  }
+}

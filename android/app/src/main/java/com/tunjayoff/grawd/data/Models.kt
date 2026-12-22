@@ -1,0 +1,446 @@
+package com.tunjayoff.grawd.data
+
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.builtins.MapSerializer
+import kotlinx.serialization.builtins.serializer
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonTransformingSerializer
+
+/** Agents may describe a tool call with any JSON. What is not an object is shown under a name of its own. */
+internal object ArgumentsSerializer :
+    JsonTransformingSerializer<Map<String, JsonElement>>(MapSerializer(String.serializer(), JsonElement.serializer())) {
+    override fun transformDeserialize(element: JsonElement): JsonElement =
+        element as? JsonObject ?: JsonObject(mapOf("input" to element))
+}
+
+@Serializable
+data class SessionSummary(
+    val id: String = "",
+    val title: String = "Untitled session",
+    val preview: String = "",
+    val cwd: String = "",
+    val workspaceName: String = "",
+    val stepCount: Int = 0,
+    val status: String = "idle",
+    val updatedAt: String = "",
+    val hasPendingPermission: Boolean = false,
+    val hasPendingQuestion: Boolean = false,
+    val hasError: Boolean = false,
+    val lastError: String = "",
+    val model: String = "",
+    val mode: String = "",
+    val terminalState: String = "none",
+    val terminalFocused: Boolean = false,
+    val terminalReadAt: Long = 0L,
+    val isActive: Boolean = false,
+)
+
+@Serializable
+data class ToolDiff(
+    val path: String = "",
+    val oldText: String = "",
+    val newText: String = "",
+)
+
+@Serializable
+data class QaPairItem(
+    val question: String = "",
+    val answer: String = "",
+)
+
+@Serializable
+data class ToolCallItem(
+    val id: String = "",
+    val name: String = "tool",
+    val kind: String = "tool",
+    val title: String = "",
+    val status: String = "completed",
+    @Serializable(with = ArgumentsSerializer::class)
+    val args: Map<String, JsonElement> = emptyMap(),
+    val output: String = "",
+    val exitCode: Int? = null,
+    val diff: ToolDiff? = null,
+    val qaPairs: List<QaPairItem> = emptyList(),
+)
+
+@Serializable
+data class TokenUsage(
+    val inputTokens: Int = 0,
+    val cacheReadTokens: Int = 0,
+    val outputTokens: Int = 0,
+)
+
+@Serializable
+data class ChatMessage(
+    val id: String = "",
+    val role: String = "assistant",
+    val text: String = "",
+    val thinking: String = "",
+    val model: String = "",
+    val createdAt: String = "",
+    val toolCalls: List<ToolCallItem> = emptyList(),
+    val usage: TokenUsage? = null,
+    val imageCount: Int = 0,
+    val attachments: List<String> = emptyList(),
+)
+
+@Serializable
+data class PermissionOption(
+    val optionId: String = "",
+    val name: String = "",
+    val kind: String = "allow_once",
+)
+
+@Serializable
+data class PermissionRequest(
+    val requestId: String = "",
+    val sessionId: String = "",
+    val title: String = "Permission required",
+    val kind: String = "execute",
+    @Serializable(with = ArgumentsSerializer::class)
+    val rawInput: Map<String, JsonElement> = emptyMap(),
+    val options: List<PermissionOption> = emptyList(),
+    val createdAt: String = "",
+)
+
+@Serializable
+data class ModelInfo(
+    val modelId: String = "",
+    val name: String = "",
+)
+
+@Serializable
+data class ModeInfo(
+    val id: String = "",
+    val name: String = "",
+    val description: String = "",
+)
+
+@Serializable
+data class ConfigOptionChoice(
+    val value: String = "",
+    val name: String = "",
+    val description: String = "",
+)
+
+@Serializable
+data class ConfigOption(
+    val id: String = "",
+    val name: String = "",
+    val category: String = "",
+    val currentValue: String = "",
+    val options: List<ConfigOptionChoice> = emptyList(),
+)
+
+@Serializable
+data class SlashCommandInfo(
+    val name: String = "",
+    val description: String = "",
+)
+
+@Serializable
+data class PlanEntry(
+    val content: String = "",
+    val status: String = "pending",
+    val priority: String = "",
+)
+
+@Serializable
+data class SessionUsage(
+    val used: Int = 0,
+    val size: Int = 0,
+)
+
+@Serializable
+data class StreamingBuffer(
+    val text: String = "",
+    val thinking: String = "",
+    val toolCalls: List<ToolCallItem> = emptyList(),
+    val startedAt: String = "",
+)
+
+@Serializable
+data class QueuedMessageItem(
+    val id: String = "",
+    val text: String = "",
+    val imageCount: Int = 0,
+)
+
+@Serializable
+data class QuestionItem(
+    val key: String = "",
+    val question: String = "",
+    val options: List<String> = emptyList(),
+    val isMultiSelect: Boolean = false,
+    val allowOther: Boolean = true,
+)
+
+@Serializable
+data class PendingQuestion(
+    val requestId: String = "",
+    val sessionId: String = "",
+    val source: String = "terminal",
+    val questions: List<QuestionItem> = emptyList(),
+    val createdAt: String = "",
+)
+
+data class QuestionAnswerInput(
+    val key: String,
+    val selectedIndices: List<Int> = emptyList(),
+    val selectedValues: List<String> = emptyList(),
+    val customText: String = "",
+)
+
+@Serializable
+data class LiveSessionState(
+    val sessionId: String = "",
+    val cwd: String = "",
+    val title: String = "",
+    val running: Boolean = false,
+    val currentModelId: String = "",
+    val currentModeId: String = "default",
+    val configOptions: List<ConfigOption> = emptyList(),
+    val availableModels: List<ModelInfo> = emptyList(),
+    val availableModes: List<ModeInfo> = emptyList(),
+    val availableCommands: List<SlashCommandInfo> = emptyList(),
+    val usage: SessionUsage? = null,
+    val plan: List<PlanEntry> = emptyList(),
+    val liveActivity: String = "",
+    val pendingPermissions: List<PermissionRequest> = emptyList(),
+    val pendingQuestion: PendingQuestion? = null,
+    val streaming: StreamingBuffer? = null,
+    val queuedMessages: List<QueuedMessageItem> = emptyList(),
+)
+
+/** What the daemon did with a prompt: started a turn, queued it under `id`, or dropped it because it was stopped first. */
+@Serializable
+data class PromptReceipt(
+    val id: String = "",
+    val queued: Boolean = false,
+    val cancelled: Boolean = false,
+)
+
+@Serializable
+data class RotatedToken(val token: String)
+
+@Serializable
+data class ErrorResponse(val error: String = "", val code: String? = null, val details: JsonObject? = null)
+
+@Serializable
+data class GitChangedFile(
+    val status: String = "",
+    val path: String = "",
+)
+
+@Serializable
+data class GitSummary(
+    val isRepo: Boolean = false,
+    val branch: String = "",
+    val dirty: Boolean = false,
+    val changedCount: Int = 0,
+    val files: List<GitChangedFile> = emptyList(),
+    val diff: String = "",
+)
+
+@Serializable
+data class SubagentSummary(
+    val id: String = "",
+    val title: String = "Subagent",
+    val agentName: String = "subagent",
+    val preview: String = "",
+    val status: String = "idle",
+    val stepCount: Int = 0,
+    val updatedAt: String = "",
+    val killed: Boolean = false,
+)
+
+@Serializable
+data class BackgroundTaskInfo(
+    val id: String = "",
+    val shortId: String = "",
+    val title: String = "",
+    val command: String = "",
+    val status: String = "running",
+    val exitCode: Int? = null,
+    val createdAt: String = "",
+    val logPath: String = "",
+)
+
+@Serializable
+data class ArtifactInfo(
+    val name: String = "",
+    val path: String = "",
+    val size: Long = 0,
+    val updatedAt: String = "",
+)
+
+@Serializable
+data class SkillItem(
+    val name: String = "",
+    val path: String = "",
+)
+
+@Serializable
+data class McpServerItem(
+    val name: String = "",
+    val disabled: Boolean = false,
+    val transport: String = "stdio",
+)
+
+@Serializable
+data class CustomizationsSummary(
+    val skills: List<SkillItem> = emptyList(),
+    val mcpServers: List<McpServerItem> = emptyList(),
+)
+
+@Serializable
+data class SessionDetailResponse(
+    val rev: Long? = null,
+    val meta: SessionSummary,
+    val live: LiveSessionState? = null,
+    val git: GitSummary = GitSummary(),
+    val subagents: List<SubagentSummary> = emptyList(),
+    val backgroundTasks: List<BackgroundTaskInfo> = emptyList(),
+    val artifacts: List<ArtifactInfo> = emptyList(),
+    val messages: List<ChatMessage> = emptyList(),
+    val hasEarlierMessages: Boolean = false,
+)
+
+@Serializable
+data class SessionsListResponse(
+    val sessions: List<SessionSummary> = emptyList(),
+)
+
+@Serializable
+data class CreateSessionResponse(
+    val session: LiveSessionState,
+)
+
+@Serializable
+data class UsageQuotaItem(
+    val group: String = "",
+    val window: String = "",
+    val remainingPercent: Int = 0,
+    val resetAt: String = "",
+)
+
+@Serializable
+data class UsageResponse(
+    val items: List<UsageQuotaItem> = emptyList(),
+    val fetchedAt: String = "",
+)
+
+@Serializable
+data class EndpointsInfo(
+    val lan: String? = null,
+    val tailscale: String? = null,
+    val usb: String? = null,
+    val ordered: List<String> = emptyList(),
+)
+
+@Serializable
+data class StatusResponse(
+    val ok: Boolean = false,
+    val machineName: String = "",
+    val endpoints: EndpointsInfo = EndpointsInfo(),
+    val usage: UsageResponse = UsageResponse(),
+    val models: List<ModelInfo> = emptyList(),
+    val customizations: CustomizationsSummary = CustomizationsSummary(),
+    val commands: List<SlashCommandInfo> = emptyList(),
+    val pendingPermissions: List<PermissionRequest> = emptyList(),
+)
+
+@Serializable
+data class WorkspaceInfo(
+    val path: String = "",
+    val name: String = "",
+    val lastUsed: String = "",
+    val sessionCount: Int = 0,
+)
+
+@Serializable
+data class WorkspacesResponse(
+    val workspaces: List<WorkspaceInfo> = emptyList(),
+)
+
+@Serializable
+data class DirectoryEntry(
+    val name: String = "",
+    val path: String = "",
+    val isGitRepo: Boolean = false,
+)
+
+@Serializable
+data class DirectoryBrowseResponse(
+    val home: String = "",
+    val current: String = "",
+    val parent: String? = null,
+    val entries: List<DirectoryEntry> = emptyList(),
+)
+
+@Serializable
+data class CreateDirectoryResponse(
+    val path: String = "",
+    val name: String = "",
+    val isGitRepo: Boolean = false,
+    val listing: DirectoryBrowseResponse = DirectoryBrowseResponse(),
+)
+
+@Serializable
+data class ImageAttachmentPayload(
+    val data: String,
+    val mimeType: String,
+)
+
+@Serializable
+data class FileMetaResponse(
+    val resolvedPath: String = "",
+    val name: String = "",
+    val ext: String = "",
+    val size: Long = 0,
+    val mimeType: String = "",
+    val kind: String = "other",
+)
+
+sealed interface ConnectionState {
+    data object Unpaired : ConnectionState
+    data object Connecting : ConnectionState
+    data class Connected(
+        val machineName: String,
+        val endpoint: String,
+        val transport: String,
+    ) : ConnectionState
+    data class Disconnected(val cause: DisconnectCause) : ConnectionState
+}
+
+enum class DisconnectCause {
+    /** No known address answers, or the connection dropped. */
+    UNREACHABLE,
+
+    /** The token was renewed or revoked on the workstation. */
+    SIGNED_OUT,
+
+    /** Something else answers at the known addresses. */
+    UNTRUSTED,
+}
+
+enum class ThemeMode(val key: String, val label: String) {
+    SYSTEM("system", "System"),
+    DARK("dark", "Dark"),
+    LIGHT("light", "Light");
+
+    companion object {
+        fun fromKey(key: String?): ThemeMode = entries.firstOrNull { it.key == key } ?: DARK
+    }
+}
+
+enum class AppLanguage(val key: String) {
+    SYSTEM("system"),
+    TURKISH("tr"),
+    ENGLISH("en");
+
+    companion object {
+        fun fromKey(key: String?): AppLanguage = entries.firstOrNull { it.key == key } ?: SYSTEM
+    }
+}

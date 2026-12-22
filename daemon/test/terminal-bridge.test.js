@@ -1,0 +1,66 @@
+import { home } from './helpers/env.js';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import net from 'node:net';
+import path from 'node:path';
+import { after, before, describe, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { waitFor } from './helpers/harness.js';
+
+const bridgeScript = fileURLToPath(new URL('../../scripts/grawd-bridge.py', import.meta.url));
+const childScript = fileURLToPath(new URL('./fixtures/echo-child.py', import.meta.url));
+
+describe('grawd-bridge.py', () => {
+  const recordPath = path.join(home, 'typed.bin');
+  const sockDir = path.join(home, '.config/grawd/terminals');
+  let bridge;
+  let sockPath;
+
+  before(async () => {
+    const python = ['/usr/bin/python3', '/opt/homebrew/bin/python3', '/usr/local/bin/python3'].find((p) => fs.existsSync(p));
+    bridge = spawn(python, ['-B', bridgeScript, python, childScript, recordPath], { stdio: ['ignore', 'pipe', 'inherit'] });
+    bridge.stdout.resume();
+    sockPath = await waitFor(() => {
+      const name = fs.existsSync(sockDir) && fs.readdirSync(sockDir).find((f) => f.endsWith('.sock'));
+      return name && path.join(sockDir, name);
+    }, 'bridge socket');
+    await waitFor(() => fs.existsSync(recordPath), 'child to start');
+  });
+  after(() => bridge.kill('SIGKILL'));
+
+  const exchange = (payload, { end = false } = {}) => new Promise((resolve, reject) => {
+    let reply = '';
+    const conn = net.connect(sockPath, () => (end ? conn.end(payload) : conn.write(payload)));
+    conn.setEncoding('utf8');
+    conn.on('data', (d) => { reply += d; });
+    conn.on('end', () => resolve(JSON.parse(reply)));
+    conn.on('error', reject);
+  });
+  const send = (request) => exchange(JSON.stringify(request) + '\n');
+  const typed = () => fs.readFileSync(recordPath, 'utf8');
+
+  test('delivers prompts beyond 64 KB completely and in order (O1)', async () => {
+    const big = `${'ğ'.repeat(150_000)}END`;
+    const [first, second] = [send({ action: 'inject_prompt', text: big }), send({ action: 'send_keys', keys: 'after' })];
+    assert.equal((await first).ok, true);
+    assert.equal((await second).ok, true);
+    await waitFor(() => typed().endsWith('after'), 'all input to arrive', 15_000);
+    assert.equal(typed(), `\x1b[200~${big}\x1b[201~\rafter`);
+  });
+
+  test('text cannot break out of the paste', async () => {
+    fs.truncateSync(recordPath);
+    await send({ action: 'inject_prompt', text: 'a\x1b[20\x1b[201~1~\rb' });
+    await waitFor(() => typed().endsWith('\x1b[201~\r'), 'paste to arrive');
+    assert.equal(typed().split('\x1b').length - 1, 2, 'only the bridge\'s own escape sequences');
+  });
+
+  test('reports malformed and incomplete requests instead of acting on them', async () => {
+    assert.equal((await exchange('{"action": "inject_prompt", "text": "cut', { end: true })).ok, false);
+    assert.equal((await exchange('[]\n')).ok, false);
+    assert.equal((await exchange('{"action":"info"')).ok, false, 'never finished');
+    const info = await send({ action: 'info' });
+    assert.deepEqual([info.ok, info.protocol], [true, 2]);
+  });
+});

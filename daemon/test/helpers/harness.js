@@ -1,0 +1,223 @@
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import https from 'node:https';
+import net from 'node:net';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { setTimeout as sleep } from 'node:timers/promises';
+import WebSocket from 'ws';
+import { home } from './env.js';
+
+const { AGY_BRAIN_DIR, AGY_DATA_DIR, AGY_DB_PATH, CONFIG_DIR, loadOrCreateConfig } = await import('../../src/config.js');
+const { createBridgeServer } = await import('../../src/server.js');
+
+const LOG_PATH = path.join(home, 'agy-log.jsonl');
+const BEHAVIOR_PATH = path.join(home, 'agy-behavior.json');
+
+export async function waitFor(check, message, timeoutMs = 20_000) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const value = await check();
+    if (value) return value;
+    if (Date.now() > deadline) assert.fail(`Timed out waiting for ${message}`);
+    await sleep(20);
+  }
+}
+
+// ---- Antigravity's own files -----------------------------------------------------------------
+
+export function createDatabase() {
+  fs.mkdirSync(AGY_DATA_DIR, { recursive: true });
+  fs.rmSync(AGY_DB_PATH, { force: true });
+  const db = new DatabaseSync(AGY_DB_PATH);
+  db.exec(`
+    CREATE TABLE conversation_summaries (
+      conversation_id text PRIMARY KEY, title text DEFAULT '', preview text DEFAULT '', step_count integer DEFAULT 0,
+      last_modified_time text, workspace_uris text, status text DEFAULT '', agent_name text DEFAULT '',
+      parent_conversation_id text DEFAULT '', not_fully_idle numeric DEFAULT 0, killed numeric DEFAULT 0,
+      last_user_input_time text DEFAULT ''
+    );
+    CREATE VIRTUAL TABLE conversations_fts USING fts5(conversation_id UNINDEXED, title);
+  `);
+  db.close();
+}
+
+const START = Date.now();
+let nextModified = 0;
+
+export function addConversation({ id = crypto.randomUUID(), title = 'Test', cwd = home, running = false } = {}) {
+  const db = new DatabaseSync(AGY_DB_PATH);
+  db.prepare(`
+    INSERT INTO conversation_summaries (conversation_id, title, last_modified_time, workspace_uris, status)
+    VALUES (?, ?, ?, ?, ?)
+  `).run(
+    id, title, new Date(START - 60_000 + nextModified++ * 1000).toISOString(),
+    JSON.stringify([`file://${encodeURI(cwd)}`]), statusValue(running),
+  );
+  db.prepare('INSERT INTO conversations_fts (conversation_id, title) VALUES (?, ?)').run(id, title);
+  db.close();
+  return id;
+}
+
+const statusValue = (running) => (running ? 'CASCADE_RUN_STATUS_RUNNING' : 'CASCADE_RUN_STATUS_IDLE');
+
+export function setRunning(id, running) {
+  const db = new DatabaseSync(AGY_DB_PATH);
+  db.prepare('UPDATE conversation_summaries SET status = ? WHERE conversation_id = ?').run(statusValue(running), id);
+  db.close();
+}
+
+export function transcriptPath(id) {
+  return path.join(AGY_BRAIN_DIR, id, '.system_generated', 'logs', 'transcript.jsonl');
+}
+
+export function appendSteps(id, steps) {
+  fs.mkdirSync(path.dirname(transcriptPath(id)), { recursive: true });
+  fs.appendFileSync(transcriptPath(id), steps.map((s) => JSON.stringify(s) + '\n').join(''));
+}
+
+export function questionStep(stepIndex, questions) {
+  return {
+    step_index: stepIndex,
+    type: 'PLANNER_RESPONSE',
+    tool_calls: [{ name: 'ask_question', args: { questions: JSON.stringify(questions) } }],
+  };
+}
+
+// ---- Fake agy ---------------------------------------------------------------------------------
+
+export function resetAgy(behavior = {}) {
+  fs.rmSync(LOG_PATH, { force: true });
+  setAgyBehavior(behavior);
+}
+
+/**
+ * Maps a JSON-RPC method to the error message it should fail with, or to `{ hold: true }`: then it answers once the
+ * behavior no longer says so. `schema` is what SCHEMA asks.
+ */
+export function setAgyBehavior(behavior) {
+  fs.writeFileSync(BEHAVIOR_PATH, JSON.stringify(behavior));
+}
+
+export function agyLog(event) {
+  if (!fs.existsSync(LOG_PATH)) return [];
+  const entries = fs.readFileSync(LOG_PATH, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  return event ? entries.filter((e) => e.event === event) : entries;
+}
+
+function isAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function liveAgents() {
+  return agyLog('start').filter((e) => isAlive(e.pid));
+}
+
+// ---- Fake terminal bridge ---------------------------------------------------------------------
+
+/**
+ * Speaks the grawd-bridge.py socket protocol for one open terminal and records what it was told to type.
+ * `reply(request)` replaces the answer to anything but `info`; returning null hangs up without one.
+ */
+export async function openFakeTerminal(conversationId, { queuedMessages = [], approvalOpen = false, onKeys, reply } = {}) {
+  const dir = path.join(CONFIG_DIR, 'terminals');
+  fs.mkdirSync(dir, { recursive: true });
+  // The daemon ignores sockets whose name is not a live process id
+  const sockPath = path.join(dir, `${process.pid}.sock`);
+  fs.rmSync(sockPath, { force: true });
+  const terminal = { keys: [], prompts: [], queuedMessages, approvalOpen, reply };
+  const server = net.createServer((conn) => {
+    let buf = '';
+    conn.setEncoding('utf8');
+    conn.on('data', (chunk) => {
+      buf += chunk;
+      if (!buf.includes('\n')) return;
+      const req = JSON.parse(buf);
+      if (req.action === 'send_keys') {
+        terminal.keys.push(req.keys);
+        onKeys?.(terminal);
+      }
+      if (req.action === 'inject_prompt') terminal.prompts.push(req.text);
+      if (req.action === 'cancel') terminal.keys.push('CANCEL');
+      const answer = req.action === 'info' ? undefined : terminal.reply?.(req);
+      if (answer === null) return conn.destroy();
+      conn.end(JSON.stringify(answer ?? {
+        ok: true, protocol: 2, pid: process.pid, cwd: home, conversationId, args: [], queuedMessages: terminal.queuedMessages,
+        approvalOpen: terminal.approvalOpen,
+      }) + '\n');
+    });
+  });
+  await new Promise((resolve) => { server.listen(sockPath, resolve); });
+  terminal.close = () => new Promise((resolve) => { server.close(resolve); });
+  return terminal;
+}
+
+// ---- Daemon and client ------------------------------------------------------------------------
+
+export async function startDaemon(options) {
+  const config = loadOrCreateConfig();
+  const bridge = createBridgeServer(config, options);
+  await new Promise((resolve) => { bridge.server.listen(0, '127.0.0.1', resolve); });
+  const { port } = bridge.server.address();
+  // The daemon advertises this port to clients; the default one may belong to a real daemon on this machine
+  config.port = port;
+  let { token } = config;
+
+  function request(method, urlPath, { body, headers = {}, auth = true, bearer = token } = {}) {
+    return new Promise((resolve, reject) => {
+      const req = https.request({
+        host: '127.0.0.1', port, method, path: urlPath, ca: config.tls.cert, checkServerIdentity: () => undefined,
+        headers: { ...(auth && { Authorization: `Bearer ${bearer}` }), ...headers },
+      }, (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('error', reject);
+        res.on('end', () => {
+          const raw = Buffer.concat(chunks);
+          const isJson = String(res.headers['content-type']).startsWith('application/json');
+          resolve({ status: res.statusCode, headers: res.headers, raw, body: isJson ? JSON.parse(raw.toString()) : null });
+        });
+      });
+      req.on('error', reject);
+      req.end(body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body));
+    });
+  }
+
+  async function connect({ bearer = token } = {}) {
+    const ws = new WebSocket(`wss://127.0.0.1:${port}/ws`, {
+      ca: config.tls.cert, checkServerIdentity: () => undefined, headers: { Authorization: `Bearer ${bearer}` },
+    });
+    const events = [];
+    ws.on('message', (data) => events.push(JSON.parse(data.toString())));
+    await new Promise((resolve, reject) => {
+      ws.once('open', resolve);
+      ws.once('error', reject);
+    });
+    return {
+      ws,
+      events,
+      of: (type) => events.filter((e) => e.type === type),
+      next: (type, match = () => true) => waitFor(() => events.find((e) => e.type === type && match(e)), `event ${type}`),
+    };
+  }
+
+  return {
+    config,
+    port,
+    bridge,
+    connect,
+    get token() { return token; },
+    set token(value) { token = value; },
+    request,
+    get: (p, opts) => request('GET', p, opts),
+    post: (p, body = {}, opts) => request('POST', p, { body, ...opts }),
+    del: (p, opts) => request('DELETE', p, opts),
+    close: () => bridge.close(),
+  };
+}

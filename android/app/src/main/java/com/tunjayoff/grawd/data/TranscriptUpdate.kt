@@ -1,0 +1,150 @@
+package com.tunjayoff.grawd.data
+
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonPrimitive
+
+/** Stands for "not mentioned", which is different from `null`: that means there is no question any more. */
+private val QUESTION_NOT_MENTIONED = PendingQuestion(requestId = "\u0000")
+
+/** What the workstation reports about a transcript: all of its messages, or in a delta only the changed ones. */
+@Serializable
+data class TranscriptUpdate(
+    val rev: Long? = null,
+    val messages: List<ChatMessage> = emptyList(),
+    val upserts: List<ChatMessage> = emptyList(),
+    val messageOrder: List<String> = emptyList(),
+    val hasEarlierMessages: Boolean? = null,
+    val title: String? = null,
+    val terminalState: String? = null,
+    val isRunning: Boolean? = null,
+    val plan: List<PlanEntry>? = null,
+    val liveActivity: String? = null,
+    val usage: SessionUsage? = null,
+    val subagents: List<SubagentSummary>? = null,
+    val backgroundTasks: List<BackgroundTaskInfo>? = null,
+    val artifacts: List<ArtifactInfo>? = null,
+    val queuedMessages: List<QueuedMessageItem>? = null,
+    val pendingQuestion: PendingQuestion? = QUESTION_NOT_MENTIONED,
+) {
+    fun questionOr(current: PendingQuestion?): PendingQuestion? =
+        if (pendingQuestion == QUESTION_NOT_MENTIONED) current else pendingQuestion
+}
+
+/** The changes from [baseRev] to [rev]. They only make sense on top of exactly that revision. */
+@Serializable
+data class SessionDelta(
+    val sessionId: String = "",
+    val baseRev: Long? = null,
+    val rev: Long? = null,
+    val payload: TranscriptUpdate = TranscriptUpdate(),
+)
+
+/** Applies a delta to its base. Returns null when it names messages that neither of them contains. */
+internal fun applyDelta(base: List<ChatMessage>, upserts: List<ChatMessage>, order: List<String>): List<ChatMessage>? {
+    val byId = HashMap<String, ChatMessage>(base.size + upserts.size)
+    for (message in base) {
+        if (byId.put(message.id, message) != null) return null // Ambiguous ids cannot be ordered
+    }
+    for (message in upserts) byId[message.id] = message
+    return order.map { byId[it] ?: return null }
+}
+
+/** Keeps the instances of unchanged messages, so that the UI recognises them without comparing their texts. */
+internal fun List<ChatMessage>.reusing(known: List<ChatMessage>): List<ChatMessage> {
+    if (known.isEmpty()) return this
+    val byId = known.associateBy { it.id }
+    return map { message -> byId[message.id]?.takeIf { it == message } ?: message }
+}
+
+internal fun ActiveChatState.withTranscript(update: TranscriptUpdate, rev: Long?, messages: List<ChatMessage>) = copy(
+    rev = rev,
+    messages = messages,
+    hasEarlierMessages = update.hasEarlierMessages ?: hasEarlierMessages,
+    title = update.title?.ifBlank { null } ?: title,
+    terminalState = update.terminalState?.ifBlank { null } ?: terminalState,
+    isRunning = update.isRunning ?: isRunning,
+    plan = update.plan ?: plan,
+    liveActivity = update.liveActivity ?: liveActivity,
+    usage = update.usage ?: usage,
+    subagents = update.subagents ?: subagents,
+    backgroundTasks = update.backgroundTasks ?: backgroundTasks,
+    artifacts = update.artifacts ?: artifacts,
+    queuedMessages = update.queuedMessages ?: queuedMessages,
+    pendingQuestion = update.questionOr(pendingQuestion),
+)
+
+/** Whether this is known to be more recent than what the workstation reported as [rev]. */
+internal fun ActiveChatState.isNewerThan(rev: Long?): Boolean {
+    val own = this.rev
+    return own != null && rev != null && own > rev
+}
+
+/** The user's own prompt, shown before the workstation has recorded it. */
+internal const val LOCAL_ID_PREFIX = "local-"
+internal val ChatMessage.isLocal: Boolean get() = id.startsWith(LOCAL_ID_PREFIX)
+
+/**
+ * The prompts of this chat that [reported] does not know of yet. One that the workstation has accepted, as
+ * told by [isAccepted], can only be missing for as long as its turn is running.
+ */
+internal fun ActiveChatState.promptsMissingIn(
+    reported: List<ChatMessage>,
+    isRunning: Boolean,
+    isAccepted: (id: String) -> Boolean,
+): List<ChatMessage> {
+    val local = messages.filter { it.isLocal && (isRunning || !isAccepted(it.id)) }
+    if (local.isEmpty()) return local
+    val knownIds = messages.mapTo(HashSet()) { it.id }
+    val recorded = reported.filter { it.role == "user" && it.id !in knownIds }
+    return local.filter { prompt -> recorded.none { prompt.text in it.text } }
+}
+
+/** For a response that was overtaken by an update: everything a transcript update contains is taken from [newer]. */
+internal fun ActiveChatState.withTranscriptOf(newer: ActiveChatState) = copy(
+    rev = newer.rev,
+    messages = newer.messages,
+    hasEarlierMessages = newer.hasEarlierMessages,
+    title = newer.title,
+    terminalState = newer.terminalState,
+    isRunning = newer.isRunning,
+    plan = newer.plan,
+    liveActivity = newer.liveActivity,
+    usage = newer.usage,
+    subagents = newer.subagents,
+    backgroundTasks = newer.backgroundTasks,
+    artifacts = newer.artifacts,
+    queuedMessages = newer.queuedMessages,
+    pendingQuestion = newer.pendingQuestion,
+)
+
+internal fun SessionDetailResponse.withTranscriptOf(chat: ActiveChatState) = copy(
+    rev = chat.rev,
+    messages = chat.messages.filterNot { it.isLocal },
+    hasEarlierMessages = chat.hasEarlierMessages,
+    meta = meta.copy(title = chat.title, terminalState = chat.terminalState),
+    live = live?.copy(
+        running = chat.isRunning,
+        plan = chat.plan,
+        liveActivity = chat.liveActivity,
+        usage = chat.usage,
+        queuedMessages = chat.queuedMessages,
+        pendingQuestion = chat.pendingQuestion,
+        streaming = null,
+    ),
+    subagents = chat.subagents,
+    backgroundTasks = chat.backgroundTasks,
+    artifacts = chat.artifacts,
+)
+
+/** Roughly how many characters the session keeps in memory. */
+internal fun SessionDetailResponse.textLength(): Long {
+    var length = git.diff.length.toLong()
+    for (message in messages) {
+        length += message.text.length + message.thinking.length
+        for (call in message.toolCalls) {
+            length += call.output.length + (call.diff?.let { it.oldText.length + it.newText.length } ?: 0)
+            for (arg in call.args.values) length += (arg as? JsonPrimitive)?.content?.length ?: 0
+        }
+    }
+    return length
+}

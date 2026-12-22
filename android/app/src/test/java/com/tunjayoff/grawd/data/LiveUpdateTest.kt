@@ -1,0 +1,130 @@
+package com.tunjayoff.grawd.data
+
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancel
+import kotlinx.serialization.json.Json
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class LiveUpdateTest {
+    private fun message(id: String, text: String = id) = ChatMessage(id = id, text = text)
+
+    @Test
+    fun `the envelope is found wherever it is, but not inside the payload`() {
+        assertEquals(SocketEnvelope("a", "s"), peekEnvelope("""{"type":"a","sessionId":"s","messages":[{"""))
+        assertEquals(
+            SocketEnvelope("a", "s"),
+            peekEnvelope(""" { "rev" : 5, "payload":{"type":"x","t":["}",{"sessionId":"y"}]}, "ok":true, "sessionId" : "s", "type":"a" }"""),
+        )
+        assertEquals(SocketEnvelope("a", null), peekEnvelope("""{"text":"\"sessionId\":\"no\"","type":"a","n":null}"""))
+        assertEquals(SocketEnvelope("a", null), peekEnvelope("""{"type":"a","sessionId":null}"""))
+    }
+
+    @Test
+    fun `what cannot be read is left to the decoder`() {
+        listOf("", "[]", "{}", "{", """{"type":"a""", """{"type":"a\u0062"}""", """{"no":1}""", """{"type" "a"}""")
+            .forEach { assertNull(it, peekEnvelope(it)) }
+    }
+
+    @Test
+    fun `a delta is applied in the order it names`() {
+        val base = listOf(message("1"), message("2"), message("3"))
+        val next = applyDelta(base, listOf(message("2", "new"), message("4")), listOf("4", "3", "2"))!!
+        assertEquals(listOf("4", "3", "new"), next.map { it.text })
+        assertSame(base[2], next[1])
+        assertNull("unknown message", applyDelta(base, emptyList(), listOf("1", "5")))
+        assertNull("ambiguous base", applyDelta(base + message("1"), emptyList(), listOf("1")))
+    }
+
+    @Test
+    fun `a full update keeps the instances of unchanged messages`() {
+        val known = listOf(message("1"), message("2"))
+        val next = listOf(message("1"), message("2", "new")).reusing(known)
+        assertSame(known[0], next[0])
+        assertEquals("new", next[1].text)
+    }
+
+    @Test
+    fun `an answered question is told apart from one that is not mentioned`() {
+        val json = Json { ignoreUnknownKeys = true }
+        val open = PendingQuestion(requestId = "q")
+        assertEquals(open, json.decodeFromString<TranscriptUpdate>("{}").questionOr(open))
+        assertNull(json.decodeFromString<TranscriptUpdate>("""{"pendingQuestion":null}""").questionOr(open))
+    }
+
+    @Test
+    fun `streamed text is complete but published only now and then`() {
+        val scope = CoroutineScope(Dispatchers.Default)
+        val streamed = StreamingText(scope, intervalMs = 150)
+        streamed.append("a")
+        assertEquals("the first word appears at once", "a", streamed.text.value)
+        repeat(500) { streamed.append("b") }
+        assertEquals("a", streamed.text.value)
+        eventuallyTrue("rest") { streamed.text.value == "a" + "b".repeat(500) }
+
+        streamed.catchUpWith("ab")
+        assertEquals("an older snapshot", 501, streamed.text.value.length)
+        streamed.append("c")
+        streamed.clear()
+        Thread.sleep(300)
+        assertEquals("nothing arrives after the end", "", streamed.text.value)
+        scope.cancel()
+    }
+
+    @Test
+    fun `a snapshot is continued by what was streamed while it was on its way`() {
+        val scope = CoroutineScope(Dispatchers.Default)
+        fun caughtUp(received: String, snapshot: String, shown: String = "") = StreamingText(scope).run {
+            append(shown)
+            markGap()
+            append(received)
+            catchUpWith(snapshot)
+            text.value
+        }
+        assertEquals("opened in the middle", "one two three four", caughtUp("two three four", "one two three"))
+        assertEquals("nothing streamed before the snapshot", "one two", caughtUp(" two", "one"))
+        assertEquals("the snapshot was faster", "one two three", caughtUp("two", "one two three"))
+        assertEquals("nothing streamed at all", "one", caughtUp("", "one"))
+        assertEquals("lost while disconnected", "one two three four", caughtUp(" four", "one two three", shown = "one"))
+        assertEquals("a snapshot from before", "one two", StreamingText(scope).run { append("one two"); catchUpWith("one"); text.value })
+        scope.cancel()
+    }
+
+    @Test
+    fun `a request described by anything but an object is still shown`() {
+        val json = ApiClient().json
+        for (input in listOf("\"ls\"", "[\"ls\"]")) {
+            val permission = json.decodeFromString<PermissionRequest>("""{"requestId":"p","rawInput":$input}""")
+            assertEquals(input, permission.rawInput.values.single().toString())
+            assertEquals(input, json.decodeFromString<ToolCallItem>("""{"id":"t","args":$input}""").args.values.single().toString())
+        }
+        assertTrue(json.decodeFromString<PermissionRequest>("""{"rawInput":null}""").rawInput.isEmpty())
+        assertEquals("1", json.decodeFromString<PermissionRequest>("""{"rawInput":{"a":1}}""").rawInput["a"].toString())
+    }
+
+    @Test
+    fun `waits longer after every failure and most in the background`() {
+        val backoff = ReconnectBackoff()
+        assertEquals(listOf(1_500L, 3_000L, 6_000L, 12_000L, 24_000L, 30_000L, 30_000L), List(7) { backoff.nextDelayMs(true) })
+        assertEquals(5 * 60_000L, backoff.nextDelayMs(isForeground = false))
+        repeat(100) { assertEquals(30_000L, backoff.nextDelayMs(true)) }
+        backoff.reset()
+        assertEquals(15_000L, backoff.nextDelayMs(isForeground = false))
+    }
+
+    @Test
+    fun `only another network or transport counts as a change`() {
+        val filter = NetworkChangeFilter()
+        assertTrue(filter.isRelevant(1, setOf(1)))
+        assertFalse("signal strength", filter.isRelevant(1, setOf(1)))
+        assertTrue("vpn", filter.isRelevant(1, setOf(1, 4)))
+        assertTrue("other network", filter.isRelevant(2, setOf(1, 4)))
+        filter.onLost()
+        assertTrue("same network again", filter.isRelevant(2, setOf(1, 4)))
+    }
+}

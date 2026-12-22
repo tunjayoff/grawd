@@ -1,0 +1,139 @@
+#!/usr/bin/env node
+// Scriptable stand-in for the Antigravity CLI. Prompts select a behaviour; ~/agy-behavior.json injects failures;
+// everything it does is appended to ~/agy-log.jsonl for assertions.
+import fs from 'node:fs';
+import path from 'node:path';
+import readline from 'node:readline';
+import crypto from 'node:crypto';
+
+const home = process.env.HOME;
+const args = process.argv.slice(2);
+const log = (entry) => fs.appendFileSync(path.join(home, 'agy-log.jsonl'), JSON.stringify({ pid: process.pid, ...entry }) + '\n');
+const behavior = () => {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(home, 'agy-behavior.json'), 'utf8'));
+  } catch {
+    return {};
+  }
+};
+
+if (args[0] === 'models') {
+  console.log('model-a   Model A\nmodel-b   Model B');
+} else if (args[0] === 'usage') {
+  console.log('Gemini\tWeekly Limit Remaining\t80%\tsoon');
+} else if (args[0] === 'conversations') {
+  log({ event: 'conversations', args });
+} else if (args[0] === 'acp') {
+  serveAcp();
+}
+
+function serveAcp() {
+  log({ event: 'start', args, cwd: process.cwd() });
+  process.on('SIGTERM', () => {
+    log({ event: 'exit' });
+    process.exit(0);
+  });
+
+  const send = (msg) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...msg }) + '\n');
+  const waiting = new Map();
+  let nextRequestId = 1000;
+  const ask = (method, params) => new Promise((resolve) => {
+    const id = nextRequestId++;
+    waiting.set(id, resolve);
+    send({ id, method, params });
+  });
+  let finishSlowTurn = null;
+
+  const meta = {
+    models: { currentModelId: 'model-a', availableModels: [{ modelId: 'model-a', name: 'Model A' }, { modelId: 'model-b', name: 'Model B' }] },
+    modes: { currentModeId: 'default', availableModes: [{ id: 'default', name: 'Default' }, { id: 'auto', name: 'Auto' }] },
+  };
+  const permission = (sessionId, title) => ask('session/request_permission', {
+    sessionId,
+    toolCall: { title, kind: 'execute', rawInput: { CommandLine: title } },
+    options: [
+      { optionId: 'yes', name: 'Allow', kind: 'allow_once' },
+      { optionId: 'no', name: 'Deny', kind: 'reject_once' },
+    ],
+  });
+  const question = (message) => ask('elicitation/create', {
+    message,
+    requestedSchema: { properties: { choice: { type: 'string', enum: ['a', 'b'], title: message } } },
+  });
+
+  async function runPrompt({ sessionId, prompt }) {
+    const text = prompt.map((b) => b.text || '').join('');
+    const say = (t) => send({
+      method: 'session/update',
+      params: { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: t } } },
+    });
+    if (text.includes('CRASH')) process.exit(3);
+    if (text.includes('FAIL')) throw new Error('quota exhausted');
+    if (text.includes('TOKENS')) {
+      for (let i = 0; i < 200; i++) say(`${i} `);
+    }
+    if (text.includes('PLAN')) {
+      for (const status of ['in_progress', 'done']) {
+        send({
+          method: 'session/update',
+          params: {
+            sessionId,
+            update: { sessionUpdate: 'tool_call', toolCallId: status, name: 'update_steps', rawInput: { steps: [{ title: 'one', status }] } },
+          },
+        });
+      }
+    }
+    if (text.includes('SLOW')) {
+      const stopReason = await new Promise((resolve) => { finishSlowTurn = resolve; });
+      return { stopReason };
+    }
+    if (text.includes('PERMISSIONS')) {
+      const answers = await Promise.all([permission(sessionId, 'first'), permission(sessionId, 'second')]);
+      log({ event: 'permission-answers', answers });
+    }
+    if (text.includes('QUESTIONS')) {
+      const answers = await Promise.all([question('one'), question('two')]);
+      log({ event: 'question-answers', answers });
+    }
+    if (text.includes('SCHEMA')) {
+      const answer = await ask('elicitation/create', { message: 'Deploy', requestedSchema: behavior().schema });
+      log({ event: 'schema-answer', answer });
+    }
+    if (text.includes('UNKNOWN-METHOD')) {
+      const reply = await ask('fs/read_text_file', {});
+      log({ event: 'unknown-method-reply', reply });
+    }
+    say(`echo:${text}`);
+    return { stopReason: 'end_turn' };
+  }
+
+  async function handle(method, params) {
+    const failures = behavior();
+    if (failures[method]?.hold) {
+      while (behavior()[method]?.hold) await new Promise((resolve) => { setTimeout(resolve, 10); });
+    } else if (failures[method]) throw new Error(failures[method]);
+    if (method === 'initialize') return {};
+    if (method === 'session/new') return { sessionId: crypto.randomUUID(), ...meta };
+    if (method === 'session/resume') return meta;
+    if (method === 'session/set_model' && params.modelId === 'broken-model') throw new Error('unknown model');
+    if (method === 'session/prompt') return runPrompt(params);
+    return {};
+  }
+
+  readline.createInterface({ input: process.stdin }).on('line', async (line) => {
+    const msg = JSON.parse(line);
+    if (!msg.method) {
+      waiting.get(msg.id)?.(msg.error ? { error: msg.error } : msg.result);
+      waiting.delete(msg.id);
+      return;
+    }
+    log({ event: 'rpc', method: msg.method, params: msg.params });
+    if (msg.method === 'session/cancel') finishSlowTurn?.('cancelled');
+    if (msg.id === undefined) return;
+    try {
+      send({ id: msg.id, result: await handle(msg.method, msg.params) });
+    } catch (err) {
+      send({ id: msg.id, error: { code: -32000, message: err.message } });
+    }
+  }).on('close', () => process.exit(0));
+}

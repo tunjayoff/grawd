@@ -1,0 +1,1636 @@
+package com.tunjayoff.grawd.ui.screens
+
+import android.content.Intent
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.AccountTree
+import androidx.compose.material.icons.rounded.Archive
+import androidx.compose.material.icons.rounded.ArrowDownward
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Difference
+import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.Psychology
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.Terminal
+import androidx.compose.material.icons.rounded.WarningAmber
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.net.toUri
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.tunjayoff.grawd.data.ActiveChatState
+import com.tunjayoff.grawd.data.ApiClient
+import com.tunjayoff.grawd.data.ChatMessage
+import com.tunjayoff.grawd.data.GitSummary
+import com.tunjayoff.grawd.data.GrawdRepository
+import com.tunjayoff.grawd.data.ToolCallItem
+import com.tunjayoff.grawd.ui.components.ActivityImageStrip
+import com.tunjayoff.grawd.ui.components.ActivityInspectorSheet
+import com.tunjayoff.grawd.ui.components.ChatComposer
+import com.tunjayoff.grawd.ui.components.ChatDrafts
+import com.tunjayoff.grawd.ui.components.CircleIconPill
+import com.tunjayoff.grawd.ui.components.CodeLines
+import com.tunjayoff.grawd.ui.components.ErrorBanner
+import com.tunjayoff.grawd.ui.components.FilePreviewSheet
+import com.tunjayoff.grawd.ui.components.MarkdownCache
+import com.tunjayoff.grawd.ui.components.MarkdownView
+import com.tunjayoff.grawd.ui.components.ModelEffortPickerSheet
+import com.tunjayoff.grawd.ui.components.OverviewTab
+import com.tunjayoff.grawd.ui.components.PermissionCard
+import com.tunjayoff.grawd.ui.components.QuestionDockPanel
+import com.tunjayoff.grawd.ui.components.SessionOverviewSheet
+import com.tunjayoff.grawd.ui.components.StreamingMarkdownView
+import com.tunjayoff.grawd.ui.components.UsageBottomSheet
+import com.tunjayoff.grawd.ui.components.UsageRingButton
+import com.tunjayoff.grawd.ui.components.codeLines
+import com.tunjayoff.grawd.ui.components.extractActivityImages
+import com.tunjayoff.grawd.ui.components.rememberCodePanel
+import com.tunjayoff.grawd.ui.components.rememberDictation
+import com.tunjayoff.grawd.ui.components.rememberPhotoAttacher
+import com.tunjayoff.grawd.ui.theme.AppStrings
+import com.tunjayoff.grawd.ui.theme.LocalGrawdPalette
+import com.tunjayoff.grawd.ui.theme.LocalStrings
+import com.tunjayoff.grawd.util.pathName
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
+
+@Immutable
+private sealed interface DisplayItem {
+    val key: String
+
+    data class User(
+        override val key: String,
+        val text: String,
+        val imageCount: Int,
+        val attachments: List<String>,
+    ) : DisplayItem
+    data class SystemNote(override val key: String, val text: String) : DisplayItem
+    data class ActivityGroup(
+        override val key: String,
+        val toolCalls: List<ToolCallItem>,
+        val thoughts: List<String>,
+    ) : DisplayItem
+    data class AnsweredQuestions(
+        override val key: String,
+        val pairs: List<com.tunjayoff.grawd.data.QaPairItem>,
+    ) : DisplayItem
+    data class AssistantReply(override val key: String, val text: String) : DisplayItem
+}
+
+private fun buildDisplayItems(messages: List<ChatMessage>): List<DisplayItem> {
+    val out = mutableListOf<DisplayItem>()
+    val pendingTools = mutableListOf<ToolCallItem>()
+    val pendingThoughts = mutableListOf<String>()
+    var groupFirstId = ""
+    val usedKeys = HashMap<String, Int>()
+
+    // Positions must not be part of a key: a long session loses its oldest messages, which moves all the others up
+    fun unique(key: String): String {
+        val count = usedKeys.merge(key, 1, Int::plus)
+        return if (count == 1) key else "$key#$count"
+    }
+
+    fun flushActivity() {
+        if (pendingTools.isNotEmpty() || pendingThoughts.isNotEmpty()) {
+            out.add(
+                DisplayItem.ActivityGroup(
+                    key = unique("act-$groupFirstId"),
+                    toolCalls = pendingTools.toList(),
+                    thoughts = pendingThoughts.toList(),
+                )
+            )
+            pendingTools.clear()
+            pendingThoughts.clear()
+            groupFirstId = ""
+        }
+    }
+
+    for (msg in messages) {
+        when (msg.role) {
+            "user" -> {
+                flushActivity()
+                out.add(DisplayItem.User(unique(msg.id), msg.text, msg.imageCount, msg.attachments))
+            }
+            "system" -> {
+                flushActivity()
+                out.add(DisplayItem.SystemNote(unique(msg.id), msg.text))
+            }
+            else -> {
+                if (msg.thinking.isNotBlank()) {
+                    if (groupFirstId.isEmpty()) groupFirstId = msg.id
+                    pendingThoughts.add(msg.thinking)
+                }
+                if (msg.toolCalls.isNotEmpty()) {
+                    val answeredQa = msg.toolCalls.filter { it.name == "ask_question" && it.qaPairs.isNotEmpty() }
+                    val regularTools = msg.toolCalls.filterNot { it.name == "ask_question" && it.qaPairs.isNotEmpty() }
+                    if (regularTools.isNotEmpty()) {
+                        if (groupFirstId.isEmpty()) groupFirstId = msg.id
+                        pendingTools.addAll(regularTools)
+                    }
+                    if (answeredQa.isNotEmpty()) {
+                        flushActivity()
+                        answeredQa.forEach { tc ->
+                            out.add(DisplayItem.AnsweredQuestions(unique("qa-${msg.id}-${tc.id}"), tc.qaPairs))
+                        }
+                    }
+                }
+                if (msg.text.isNotBlank()) {
+                    flushActivity()
+                    out.add(DisplayItem.AssistantReply(unique("reply-${msg.id}"), msg.text))
+                }
+            }
+        }
+    }
+    flushActivity()
+    return out
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ChatScreen(
+    repo: GrawdRepository,
+    deferMessageList: Boolean = false,
+    onBack: () -> Unit,
+    onOpenSubagent: (String) -> Unit = {},
+) {
+    val palette = LocalGrawdPalette.current
+    val s = LocalStrings.current
+    val context = LocalContext.current
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val scope = rememberCoroutineScope()
+    val chat by repo.activeChat.collectAsState()
+    val usage by repo.usage.collectAsState()
+    val isRefreshingUsage by repo.isRefreshingUsage.collectAsState()
+    val pendingPermissions by repo.pendingPermissions.collectAsState()
+    val respondingPermissionIds by repo.respondingPermissionIds.collectAsState()
+    val answeringQuestionIds by repo.answeringQuestionIds.collectAsState()
+    val unsentDrafts by repo.unsentDrafts.collectAsState()
+    val state = chat ?: return
+    val permissions = remember(pendingPermissions, state.sessionId) {
+        pendingPermissions.filter { it.sessionId == state.sessionId }
+    }
+
+    val dismissKeyboard = remember(focusManager, keyboardController) {
+        {
+            focusManager.clearFocus(force = true)
+            keyboardController?.hide()
+            Unit
+        }
+    }
+
+    val draft = viewModel<ChatDrafts>().of(state.sessionId)
+    LaunchedEffect(draft, unsentDrafts) {
+        draft.putBack(repo.takeUnsentDrafts(state.sessionId))
+    }
+    val attachPhoto = rememberPhotoAttacher(draft)
+    val dictate = rememberDictation(draft, repo.settings.language.collectAsState().value)
+
+    var showModelSheet by remember { mutableStateOf(false) }
+    var showModeSheet by remember { mutableStateOf(false) }
+    var showUsageSheet by remember { mutableStateOf(false) }
+    var showGitSheet by remember(state.sessionId) { mutableStateOf(false) }
+    var overviewSheetTab by remember { mutableStateOf<OverviewTab?>(null) }
+    var showMoreMenu by remember { mutableStateOf(false) }
+    var showCloseTabConfirm by remember { mutableStateOf(false) }
+    var inspectedActivity by remember { mutableStateOf<DisplayItem.ActivityGroup?>(null) }
+    var previewFilePath by remember { mutableStateOf<String?>(null) }
+
+    // Never allow Android WindowFocus restoration to auto-reopen IME when closing any sheet/overlay
+    val anyOverlayOpen = showModelSheet || showModeSheet || showUsageSheet || showGitSheet ||
+        overviewSheetTab != null || showMoreMenu ||
+        inspectedActivity != null || previewFilePath != null
+    LaunchedEffect(anyOverlayOpen) {
+        dismissKeyboard()
+    }
+
+    // Always the same instance: messages that are given another one would have to be composed again
+    val openLink: (String) -> Unit = remember(context, dismissKeyboard) {
+        { target: String ->
+            dismissKeyboard()
+            if (target.startsWith("http://") || target.startsWith("https://")) {
+                runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, target.toUri())) }
+            } else {
+                previewFilePath = target
+            }
+        }
+    }
+
+    val displayItems = remember(state.messages) { buildDisplayItems(state.messages) }
+
+    val listState = rememberLazyListState(
+        initialFirstVisibleItemIndex = (displayItems.size).coerceAtLeast(0),
+    )
+    val isNearBottom by remember {
+        derivedStateOf {
+            val total = listState.layoutInfo.totalItemsCount
+            val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+            total == 0 || lastVisible >= total - 3
+        }
+    }
+
+    // Uses the time until the chat has slid in to format the messages it is going to show first
+    var isPrepared by remember(state.sessionId) { mutableStateOf(false) }
+    LaunchedEffect(state.sessionId, state.isLoading, displayItems.isEmpty(), palette) {
+        if (state.isLoading && displayItems.isEmpty()) return@LaunchedEffect
+        val latestReplies = displayItems.takeLast(PREPARED_ITEMS).filterIsInstance<DisplayItem.AssistantReply>()
+        MarkdownCache.warmUp(latestReplies.map { it.text }, palette)
+        isPrepared = true
+    }
+    val showsList = isPrepared && !deferMessageList
+
+    var didInitialScroll by remember(state.sessionId) { mutableStateOf(false) }
+    LaunchedEffect(state.sessionId, state.isLoading, displayItems.size, showsList) {
+        if (showsList && !didInitialScroll && !state.isLoading) {
+            if (displayItems.isNotEmpty()) {
+                if (listState.layoutInfo.totalItemsCount == 0) {
+                    withFrameNanos {}
+                }
+                val total = listState.layoutInfo.totalItemsCount.coerceAtLeast(displayItems.size)
+                if (total > 0) listState.scrollToItem(total - 1)
+            }
+            didInitialScroll = true
+        }
+    }
+
+    if (didInitialScroll) FollowTail(listState, isRunning = state.isRunning, isStreaming = state.isStreaming)
+    val listAlpha by animateFloatAsState(
+        targetValue = if (didInitialScroll) 1f else 0f,
+        animationSpec = if (didInitialScroll) tween(120) else snap(),
+        label = "chatListFade",
+    )
+
+    val globalCommands by repo.commands.collectAsState()
+    val usageRingPct = remember(state.usage, usage) {
+        val u = state.usage
+        if (u != null && u.size > 0 && u.used > 0) {
+            ((u.used.toFloat() / u.size.toFloat()) * 100f).toInt().coerceIn(0, 100)
+        } else {
+            val item = usage.items.firstOrNull {
+                it.group.contains("Gemini", ignoreCase = true) && it.window.contains("Weekly", ignoreCase = true)
+            } ?: usage.items.firstOrNull()
+            if (item != null) (100 - item.remainingPercent).coerceIn(0, 100) else 0
+        }
+    }
+
+    val statusStrip = remember(state.backgroundTasks, state.subagents, state.plan, state.artifacts, s) { statusStripOf(state, s) }
+
+    val (modelShort, effortShort) = remember(state.currentModelId, state.availableModels) {
+        splitModelLabel(
+            state.availableModels.firstOrNull { it.modelId == state.currentModelId }?.name
+                ?: state.currentModelId.ifBlank { "Neon (High)" }
+        )
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(palette.chrome)
+            .statusBarsPadding(),
+    ) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            // Top bar — tactile circular buttons + usage ring
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .pointerInput(Unit) { detectTapGestures(onTap = { dismissKeyboard() }) }
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                CircleIconPill(
+                    icon = Icons.AutoMirrored.Rounded.ArrowBack,
+                    contentDescription = s.back,
+                    onClick = onBack,
+                )
+
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = state.title.ifBlank { if (state.isLoading) s.loading else s.session },
+                        style = MaterialTheme.typography.titleMedium,
+                        color = palette.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    val metaParts = buildList {
+                        if (state.workspaceName.isNotBlank()) add(state.workspaceName)
+                        if (state.git.isRepo && state.git.branch.isNotBlank()) add(state.git.branch)
+                        if (state.terminalState == "synced") add(s.terminalLive)
+                        else if (state.terminalState == "unbridged") add(s.reopenTab)
+                    }
+                    if (metaParts.isNotEmpty()) {
+                        Text(
+                            text = metaParts.joinToString(" · "),
+                            fontSize = 12.sp,
+                            color = palette.textSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    UsageRingButton(
+                        percent = usageRingPct,
+                        width = 48.dp,
+                        shape = RoundedCornerShape(
+                            topStart = 22.dp,
+                            bottomStart = 22.dp,
+                            topEnd = 6.dp,
+                            bottomEnd = 6.dp,
+                        ),
+                        onClick = {
+                            repo.refreshStatus(forceUsage = true)
+                            showUsageSheet = true
+                        },
+                    )
+
+                    Box {
+                        CircleIconPill(
+                            icon = Icons.Rounded.MoreVert,
+                            contentDescription = s.moreOptions,
+                            width = 44.dp,
+                            shape = RoundedCornerShape(
+                                topStart = 6.dp,
+                                bottomStart = 6.dp,
+                                topEnd = 22.dp,
+                                bottomEnd = 22.dp,
+                            ),
+                            onClick = { showMoreMenu = true },
+                        )
+                    DropdownMenu(
+                        expanded = showMoreMenu,
+                        onDismissRequest = { showMoreMenu = false },
+                        containerColor = palette.surface,
+                        shape = RoundedCornerShape(18.dp),
+                    ) {
+                        if (state.plan.isNotEmpty()) {
+                            val doneCount = state.plan.count { it.status == "completed" || it.status == "done" }
+                            DropdownMenuItem(
+                                text = { Text("${s.plan} ($doneCount/${state.plan.size})", color = palette.textPrimary) },
+                                leadingIcon = { Icon(Icons.Rounded.CheckCircle, contentDescription = null, tint = palette.textSecondary) },
+                                onClick = {
+                                    showMoreMenu = false
+                                    overviewSheetTab = OverviewTab.PLAN
+                                },
+                            )
+                        }
+                        if (state.backgroundTasks.isNotEmpty()) {
+                            val runningBg = state.backgroundTasks.count { it.status == "running" }
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = s.tasksCount(runningBg, state.backgroundTasks.size),
+                                        color = palette.textPrimary,
+                                    )
+                                },
+                                leadingIcon = { Icon(Icons.Rounded.Terminal, contentDescription = null, tint = if (runningBg > 0) palette.amber else palette.textSecondary) },
+                                onClick = {
+                                    showMoreMenu = false
+                                    overviewSheetTab = OverviewTab.TASKS
+                                },
+                            )
+                        }
+                        if (state.subagents.isNotEmpty()) {
+                            val runningSubCount = state.subagents.count { it.status == "running" }
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = s.agentsCount(runningSubCount, state.subagents.size),
+                                        color = palette.textPrimary,
+                                    )
+                                },
+                                leadingIcon = { Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = palette.textSecondary) },
+                                onClick = {
+                                    showMoreMenu = false
+                                    overviewSheetTab = OverviewTab.AGENTS
+                                },
+                            )
+                        }
+                        if (state.artifacts.isNotEmpty()) {
+                            DropdownMenuItem(
+                                text = { Text(s.filesCount(state.artifacts.size), color = palette.textPrimary) },
+                                leadingIcon = { Icon(Icons.Rounded.Difference, contentDescription = null, tint = palette.textSecondary) },
+                                onClick = {
+                                    showMoreMenu = false
+                                    overviewSheetTab = OverviewTab.FILES
+                                },
+                            )
+                        }
+                        if (state.git.isRepo) {
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = if (state.git.changedCount > 0) "${s.gitDiff} (${state.git.changedCount})" else s.gitDiff,
+                                        color = palette.textPrimary,
+                                    )
+                                },
+                                leadingIcon = { Icon(Icons.Rounded.AccountTree, contentDescription = null, tint = palette.textSecondary) },
+                                onClick = {
+                                    showMoreMenu = false
+                                    showGitSheet = true
+                                },
+                            )
+                        }
+                        DropdownMenuItem(
+                            text = { Text(s.refreshTranscript, color = palette.textPrimary) },
+                            leadingIcon = { Icon(Icons.Rounded.Refresh, contentDescription = null, tint = palette.textSecondary) },
+                            onClick = {
+                                showMoreMenu = false
+                                repo.reloadActiveSession(state.sessionId)
+                            },
+                        )
+                        if (!state.isArchived && state.terminalState != "none") {
+                            DropdownMenuItem(
+                                text = { Text(s.closeTabAndArchive, color = palette.rose) },
+                                leadingIcon = { Icon(Icons.Rounded.Archive, contentDescription = null, tint = palette.rose) },
+                                onClick = {
+                                    showMoreMenu = false
+                                    showCloseTabConfirm = true
+                                },
+                            )
+                        } else if (!state.isArchived && state.terminalState == "none" && !state.isRunning) {
+                            DropdownMenuItem(
+                                text = { Text(s.archiveSession, color = palette.textPrimary) },
+                                leadingIcon = { Icon(Icons.Rounded.Archive, contentDescription = null, tint = palette.textSecondary) },
+                                onClick = {
+                                    showMoreMenu = false
+                                    repo.archiveActiveSession(closeTerminal = false)
+                                },
+                            )
+                        }
+                    }
+                    }
+                }
+            }
+
+            // Continuous calm rounded conversation canvas — messages and bottom dock never overlap
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .clip(RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp))
+                    .background(palette.canvas),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .pointerInput(Unit) {
+                            detectTapGestures(onTap = { dismissKeyboard() })
+                        },
+                ) {
+                    if (!deferMessageList && state.isLoading && displayItems.isEmpty()) {
+                        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            CircularProgressIndicator(color = palette.accent, strokeWidth = 2.5.dp)
+                        }
+                    } else if (showsList) {
+                        LazyColumn(
+                            state = listState,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .graphicsLayer { alpha = listAlpha }
+                                .pointerInput(Unit) {
+                                    detectTapGestures(onTap = { dismissKeyboard() })
+                                },
+                            contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 20.dp, bottom = 20.dp),
+                            verticalArrangement = Arrangement.spacedBy(18.dp),
+                        ) {
+                            if (state.hasEarlierMessages) {
+                                item(key = "earlier") {
+                                    Text(
+                                        text = s.earlierMessagesOnPc,
+                                        fontSize = 13.sp,
+                                        color = palette.textMuted,
+                                        textAlign = TextAlign.Center,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                }
+                            }
+                            items(displayItems, key = { it.key }) { item ->
+                                when (item) {
+                                    is DisplayItem.User -> UserBubble(
+                                        text = item.text,
+                                        imageCount = item.imageCount,
+                                        attachments = item.attachments,
+                                        onOpenAttachment = openLink,
+                                    )
+                                    is DisplayItem.SystemNote -> SystemDividerNote(item.text)
+                                    is DisplayItem.ActivityGroup -> CompactActivityRow(
+                                        group = item,
+                                        api = repo.api,
+                                        cwd = state.cwd,
+                                        showSpinner = !state.isRunning,
+                                        onClick = {
+                                            dismissKeyboard()
+                                            inspectedActivity = item
+                                        },
+                                        onOpenImage = openLink,
+                                    )
+                                    is DisplayItem.AnsweredQuestions -> AnsweredQuestionsBlock(pairs = item.pairs)
+                                    is DisplayItem.AssistantReply -> AssistantProseBlock(
+                                        text = item.text,
+                                        onLinkClick = openLink,
+                                    )
+                                }
+                            }
+
+                            if (statusStrip != null) {
+                                item(key = "session-status-strip") {
+                                    StatusStripPill(
+                                        strip = statusStrip,
+                                        onClick = {
+                                            dismissKeyboard()
+                                            overviewSheetTab = statusStrip.tab
+                                        },
+                                    )
+                                }
+                            }
+
+                            if (state.isRunning || state.isStreaming) {
+                                item(key = "streaming-turn") {
+                                    StreamingTurnBlock(state = state, streamingText = repo.streamingText, onLinkClick = openLink)
+                                }
+                            }
+
+                            // Pending queued messages rendered cleanly as subtle translucent right-aligned bubbles inside the chat stream
+                            if (state.queuedMessages.isNotEmpty()) {
+                                item(key = "queued-stream-group") {
+                                    QueuedMessagesStreamBlock(
+                                        queuedMessages = state.queuedMessages,
+                                        onSendNow = { repo.sendQueuedNow() },
+                                        onEdit = repo::editQueuedMessage,
+                                        onCancel = repo::cancelQueuedMessage,
+                                    )
+                                }
+                            }
+
+                            state.error?.let { err ->
+                                item(key = "error-banner") {
+                                    ErrorBanner(message = err, onDismiss = { repo.clearError() })
+                                }
+                            }
+
+                            // 1dp sentinel anchor so scrollToItem(lastIndex) always pins the exact bottom pixel flush
+                            item(key = "bottom-anchor") {
+                                Spacer(Modifier.height(1.dp))
+                            }
+                        }
+                    }
+
+                    // Soft top edge fade so scrolled prose never clips abruptly against the rounded corner
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .fillMaxWidth()
+                            .height(14.dp)
+                            .background(
+                                Brush.verticalGradient(
+                                    colors = listOf(palette.canvas, Color.Transparent),
+                                )
+                            ),
+                    )
+
+                    // Centered scroll-to-bottom circular pill above the composer dock
+                    if (didInitialScroll && !isNearBottom && displayItems.isNotEmpty()) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .padding(bottom = 10.dp)
+                                .size(40.dp)
+                                .clip(CircleShape)
+                                .background(palette.surface)
+                                .border(1.dp, palette.border, CircleShape)
+                                .clickable {
+                                    scope.launch {
+                                        val total = listState.layoutInfo.totalItemsCount
+                                        if (total > 0) listState.animateScrollToItem(total - 1)
+                                    }
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(Icons.Rounded.ArrowDownward, contentDescription = s.scrollToBottom, tint = palette.textPrimary, modifier = Modifier.size(18.dp))
+                        }
+                    }
+                }
+
+                // An approval blocks the agent, so it is shown whatever else the dock contains
+                permissions.firstOrNull()?.let { permission ->
+                    PermissionCard(
+                        permission = permission,
+                        waitingCount = permissions.size,
+                        isResponding = permission.requestId in respondingPermissionIds,
+                        onSelect = { optionId -> repo.respondToPermission(permission, optionId) },
+                        onCancel = { repo.respondToPermission(permission, null, cancelled = true) },
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                    )
+                }
+
+                // Bottom dock: archived banner, interactive question panel, OR live solid composer
+                if (state.isArchived) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp))
+                            .background(palette.surface)
+                            .border(
+                                width = 1.dp,
+                                color = palette.border,
+                                shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+                            )
+                            .navigationBarsPadding()
+                            .padding(horizontal = 24.dp, vertical = 20.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                    ) {
+                        Text(
+                            text = s.sessionArchivedBanner,
+                            fontSize = 14.5.sp,
+                            color = palette.textSecondary,
+                        )
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(22.dp))
+                                .background(palette.surfaceSubtle)
+                                .clickable { repo.unarchiveActiveSession() }
+                                .padding(horizontal = 24.dp, vertical = 11.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = s.unarchive,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = palette.textPrimary,
+                            )
+                        }
+                    }
+                } else if (state.pendingQuestion != null) {
+                    val pq = state.pendingQuestion
+                    QuestionDockPanel(
+                        pending = pq,
+                        onSubmit = { answers ->
+                            dismissKeyboard()
+                            repo.submitQuestionAnswers(pq.requestId, answers)
+                        },
+                        onSkipAll = {
+                            dismissKeyboard()
+                            repo.dismissQuestion(pq.requestId)
+                        },
+                        isAnswering = pq.requestId in answeringQuestionIds,
+                    )
+                } else if (permissions.isNotEmpty() && LocalConfiguration.current.screenHeightDp < MIN_HEIGHT_FOR_CARD_AND_COMPOSER_DP) {
+                    // A phone on its side has no room for both; the agent waits for the approval, and the draft is kept
+                    Spacer(Modifier.navigationBarsPadding())
+                } else {
+                    ChatComposer(
+                        draft = draft,
+                        commands = state.availableCommands.ifEmpty { globalCommands },
+                        isRunning = state.isRunning,
+                        modeId = state.currentModeId,
+                        modelLabel = modelShort,
+                        effortLabel = effortShort,
+                        onAttach = attachPhoto,
+                        onDictate = dictate,
+                        onPickMode = { showModeSheet = true },
+                        onPickModel = { showModelSheet = true },
+                        onStop = { repo.cancelActiveTurn() },
+                        onSend = { text, images, clientId -> repo.sendPrompt(text, images, clientId) },
+                    )
+                }
+            }
+        }
+    }
+
+    if (showUsageSheet) {
+        UsageBottomSheet(
+            usage = usage,
+            sessionUsage = state.usage,
+            isRefreshing = isRefreshingUsage,
+            onRefresh = { repo.refreshStatus(forceUsage = true) },
+            onDismiss = { showUsageSheet = false },
+        )
+    }
+
+    if (showModelSheet) {
+        ModelEffortPickerSheet(
+            models = state.availableModels,
+            selectedModelId = state.currentModelId,
+            onSelectModel = { repo.updateActiveConfig(modelId = it) },
+            onDismiss = { showModelSheet = false },
+        )
+    }
+
+    if (showModeSheet) {
+        ModePickerSheet(
+            state = state,
+            onSelectMode = {
+                repo.updateActiveConfig(modeId = it)
+                showModeSheet = false
+            },
+            onDismiss = { showModeSheet = false },
+        )
+    }
+
+    if (showGitSheet) {
+        GitDiffBottomSheet(
+            git = state.git,
+            onDismiss = { showGitSheet = false },
+            loadDiff = { file -> repo.loadGitDiff(state.sessionId, file).diff },
+        )
+    }
+
+    inspectedActivity?.let { group ->
+        ActivityInspectorSheet(
+            toolCalls = group.toolCalls,
+            thoughts = group.thoughts,
+            api = repo.api,
+            cwd = state.cwd,
+            onOpenFile = { path ->
+                inspectedActivity = null
+                openLink(path)
+            },
+            onDismiss = { inspectedActivity = null },
+        )
+    }
+
+    previewFilePath?.let { path ->
+        FilePreviewSheet(
+            repo = repo,
+            filePath = path,
+            cwd = state.cwd,
+            onDismiss = { previewFilePath = null },
+        )
+    }
+
+    overviewSheetTab?.let { tab ->
+        SessionOverviewSheet(
+            repo = repo,
+            cwd = state.cwd,
+            backgroundTasks = state.backgroundTasks,
+            plan = state.plan,
+            subagents = state.subagents,
+            artifacts = state.artifacts,
+            initialTab = tab,
+            onOpenSubagent = { subId ->
+                overviewSheetTab = null
+                onOpenSubagent(subId)
+            },
+            onOpenArtifact = { path ->
+                overviewSheetTab = null
+                openLink(path)
+            },
+            onDismiss = { overviewSheetTab = null },
+        )
+    }
+
+    if (showCloseTabConfirm) {
+        AlertDialog(
+            onDismissRequest = { showCloseTabConfirm = false },
+            containerColor = palette.surface,
+            title = { Text(s.closeTabTitle, color = palette.textPrimary) },
+            text = {
+                Text(
+                    text = s.closeTabBody(state.title),
+                    color = palette.textSecondary,
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showCloseTabConfirm = false
+                    repo.archiveActiveSession(closeTerminal = true)
+                }) {
+                    Text(s.closeAndArchiveBtn, color = palette.rose, fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showCloseTabConfirm = false }) {
+                    Text(s.cancel, color = palette.textSecondary)
+                }
+            },
+        )
+    }
+}
+
+private const val MIN_HEIGHT_FOR_CARD_AND_COMPOSER_DP = 480
+
+/** The messages that fit on the first screen, whatever they consist of. */
+private const val PREPARED_ITEMS = 16
+
+/**
+ * Keeps the end of the chat in view while messages arrive, unless the user has scrolled away from it. A reply
+ * that is being written is followed without animations: they would restart with every word.
+ */
+@Composable
+private fun FollowTail(listState: LazyListState, isRunning: Boolean, isStreaming: Boolean) {
+    val running by rememberUpdatedState(isRunning)
+    val streaming by rememberUpdatedState(isStreaming)
+    LaunchedEffect(listState) {
+        var follows = true
+        // Changes of the layout that are not caused by new messages, like an expanded table, must not scroll
+        var settledCount = listState.layoutInfo.totalItemsCount
+        var isSettled = true
+        snapshotFlow { listState.isScrollInProgress to listState.layoutInfo }.collect { (isScrolling, layout) ->
+            val last = layout.totalItemsCount - 1
+            if (isScrolling) {
+                follows = false // Not by this function: it does not look at the list while it scrolls it
+                return@collect
+            }
+            if (layout.visibleItemsInfo.lastOrNull()?.index == last) follows = true
+            if (running || layout.totalItemsCount != settledCount) isSettled = false
+            if (!listState.canScrollForward) {
+                settledCount = layout.totalItemsCount
+                isSettled = !running
+            } else if (follows && last >= 0 && !isSettled) {
+                try {
+                    if (streaming) listState.scrollToItem(last) else listState.animateScrollToItem(last)
+                } catch (_: CancellationException) {
+                    currentCoroutineContext().ensureActive()
+                    follows = false // The user took over
+                }
+            }
+        }
+    }
+}
+
+/** Live tasks, plan, agents and files in a single line. */
+private data class StatusStrip(val summary: String, val tone: Tone, val tab: OverviewTab) {
+    enum class Tone { TASKS, AGENTS, PLAN, QUIET }
+}
+
+private fun statusStripOf(state: ActiveChatState, s: AppStrings): StatusStrip? {
+    val runningTasks = state.backgroundTasks.count { it.status == "running" }
+    val runningAgents = state.subagents.count { it.status == "running" }
+    val parts = buildList {
+        if (runningTasks > 0) add(s.statusPillTasks(runningTasks))
+        if (state.plan.isNotEmpty()) {
+            val done = state.plan.count { it.status == "completed" || it.status == "done" }
+            add("${s.plan} $done/${state.plan.size}")
+        }
+        if (runningAgents > 0) add(s.statusPillAgents(runningAgents))
+        if (state.artifacts.isNotEmpty()) add(s.statusPillFiles(state.artifacts.size))
+    }
+    if (parts.isEmpty()) return null
+    return StatusStrip(
+        summary = parts.joinToString(" · "),
+        tone = when {
+            runningTasks > 0 -> StatusStrip.Tone.TASKS
+            runningAgents > 0 -> StatusStrip.Tone.AGENTS
+            state.plan.any { it.status == "in_progress" } -> StatusStrip.Tone.PLAN
+            else -> StatusStrip.Tone.QUIET
+        },
+        tab = when {
+            runningTasks > 0 -> OverviewTab.TASKS
+            state.plan.isNotEmpty() -> OverviewTab.PLAN
+            runningAgents > 0 -> OverviewTab.AGENTS
+            else -> OverviewTab.FILES
+        },
+    )
+}
+
+@Composable
+private fun StatusStripPill(strip: StatusStrip, onClick: () -> Unit) {
+    val palette = LocalGrawdPalette.current
+    val dotColor = when (strip.tone) {
+        StatusStrip.Tone.TASKS -> palette.amber
+        StatusStrip.Tone.AGENTS -> palette.emerald
+        StatusStrip.Tone.PLAN -> palette.accent
+        StatusStrip.Tone.QUIET -> palette.textMuted
+    }
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(18.dp))
+            .background(palette.pill)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 13.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(dotColor))
+        Text(
+            text = strip.summary,
+            fontSize = 13.sp,
+            color = palette.textPrimary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Icon(
+            imageVector = Icons.Rounded.ChevronRight,
+            contentDescription = LocalStrings.current.sessionOverview,
+            tint = palette.textMuted,
+            modifier = Modifier.size(15.dp),
+        )
+    }
+}
+
+@Composable
+private fun UserBubble(
+    text: String,
+    imageCount: Int,
+    attachments: List<String>,
+    onOpenAttachment: (String) -> Unit,
+) {
+    val palette = LocalGrawdPalette.current
+    val s = LocalStrings.current
+    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+        Column(
+            modifier = Modifier
+                .widthIn(max = 310.dp)
+                .clip(RoundedCornerShape(20.dp, 20.dp, 6.dp, 20.dp))
+                .background(palette.userBubble)
+                .padding(horizontal = 16.dp, vertical = 11.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (attachments.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    attachments.forEach { filePath ->
+                        val name = filePath.pathName()
+                        val isImg = name.lowercase().let {
+                            it.endsWith(".png") || it.endsWith(".jpg") || it.endsWith(".jpeg") || it.endsWith(".webp") || it.endsWith(".gif")
+                        }
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(palette.pill)
+                                .border(1.dp, palette.border, RoundedCornerShape(10.dp))
+                                .clickable { onOpenAttachment(filePath) }
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Icon(
+                                imageVector = if (isImg) Icons.Rounded.Image else Icons.Rounded.Difference,
+                                contentDescription = null,
+                                tint = palette.accent,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Text(
+                                text = if (isImg) s.imageAttachment else name,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = palette.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+            } else if (imageCount > 0) {
+                Text(s.imagesAttachedCount(imageCount), fontSize = 12.sp, color = palette.accent, fontWeight = FontWeight.Medium)
+            }
+            if (text.isNotBlank()) {
+                Text(text = text, style = MaterialTheme.typography.bodyLarge, color = palette.textPrimary)
+            }
+        }
+    }
+}
+
+@Composable
+private fun SystemDividerNote(text: String) {
+    val palette = LocalGrawdPalette.current
+    val s = LocalStrings.current
+    Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+        Text(
+            text = s.localizeSystemNote(text),
+            fontSize = 12.5.sp,
+            color = palette.textMuted,
+        )
+    }
+}
+
+@Composable
+private fun CompactActivityRow(
+    group: DisplayItem.ActivityGroup,
+    api: ApiClient? = null,
+    cwd: String = "",
+    showSpinner: Boolean = true,
+    onClick: () -> Unit,
+    onOpenImage: (String) -> Unit = {},
+) {
+    val palette = LocalGrawdPalette.current
+    val s = LocalStrings.current
+    val summary = remember(group, s) { summarizeActivityGroup(group.toolCalls, group.thoughts.size, s) }
+    val images = remember(group.toolCalls) { extractActivityImages(group.toolCalls) }
+    val hasRunning = showSpinner && group.toolCalls.any { it.status == "in_progress" || it.status == "pending" }
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .clickable(onClick = onClick)
+                .padding(vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (hasRunning) {
+                CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = palette.amber)
+            } else {
+                Icon(
+                    imageVector = if (group.toolCalls.isEmpty()) Icons.Rounded.Psychology else Icons.Rounded.Terminal,
+                    contentDescription = null,
+                    tint = palette.textMuted,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+            Text(
+                text = summary,
+                fontSize = 14.sp,
+                color = palette.textSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+            Icon(
+                imageVector = Icons.Rounded.ChevronRight,
+                contentDescription = s.inspectActivity,
+                tint = palette.textMuted,
+                modifier = Modifier.size(16.dp),
+            )
+        }
+        if (images.isNotEmpty()) {
+            ActivityImageStrip(
+                images = images,
+                api = api,
+                cwd = cwd,
+                onOpenImage = onOpenImage,
+            )
+        }
+    }
+}
+
+@Composable
+private fun AnsweredQuestionsBlock(
+    pairs: List<com.tunjayoff.grawd.data.QaPairItem>,
+) {
+    val palette = LocalGrawdPalette.current
+    val s = LocalStrings.current
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 2.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        pairs.forEach { qa ->
+            val skipped = qa.answer.isBlank() || qa.answer.equals("User Skipped", ignoreCase = true)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .width(2.dp)
+                        .heightIn(min = 34.dp)
+                        .padding(top = 3.dp)
+                        .clip(RoundedCornerShape(1.dp))
+                        .background(palette.border),
+                )
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                ) {
+                    Text(
+                        text = qa.question,
+                        fontSize = 13.sp,
+                        lineHeight = 18.sp,
+                        color = palette.textMuted,
+                    )
+                    Text(
+                        text = if (skipped) s.skipped else qa.answer,
+                        fontSize = 14.5.sp,
+                        lineHeight = 20.sp,
+                        fontWeight = if (skipped) FontWeight.Normal else FontWeight.Medium,
+                        color = if (skipped) palette.textMuted else palette.textPrimary,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AssistantProseBlock(
+    text: String,
+    onLinkClick: (String) -> Unit,
+) {
+    val palette = LocalGrawdPalette.current
+    @Suppress("DEPRECATION")
+    val clipboard = LocalClipboardManager.current
+    var copied by remember { mutableStateOf(false) }
+
+    LaunchedEffect(copied) {
+        if (copied) {
+            delay(1500)
+            copied = false
+        }
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        MarkdownView(text = text, modifier = Modifier.fillMaxWidth(), onLinkClick = onLinkClick)
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            IconButton(
+                onClick = {
+                    clipboard.setText(AnnotatedString(text))
+                    copied = true
+                },
+                modifier = Modifier.size(32.dp),
+            ) {
+                Icon(
+                    imageVector = if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                    contentDescription = LocalStrings.current.copyMessage,
+                    tint = if (copied) palette.emerald else palette.textMuted,
+                    modifier = Modifier.size(17.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun QueuedMessagesStreamBlock(
+    queuedMessages: List<com.tunjayoff.grawd.data.QueuedMessageItem>,
+    onSendNow: () -> Unit,
+    onEdit: (com.tunjayoff.grawd.data.QueuedMessageItem) -> Unit,
+    onCancel: (com.tunjayoff.grawd.data.QueuedMessageItem) -> Unit,
+) {
+    val palette = LocalGrawdPalette.current
+    val s = LocalStrings.current
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalAlignment = Alignment.End,
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        queuedMessages.forEachIndexed { idx, q ->
+            val isLast = idx == queuedMessages.lastIndex
+            Column(
+                horizontalAlignment = Alignment.End,
+                verticalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                // Translucent pending user bubble — calm, unmistakably waiting in queue
+                Column(
+                    modifier = Modifier
+                        .widthIn(max = 310.dp)
+                        .clip(RoundedCornerShape(20.dp, 20.dp, 6.dp, 20.dp))
+                        .background(palette.userBubble.copy(alpha = 0.5f))
+                        .border(1.dp, palette.border.copy(alpha = 0.8f), RoundedCornerShape(20.dp, 20.dp, 6.dp, 20.dp))
+                        .clickable { onEdit(q) }
+                        .padding(horizontal = 15.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    if (q.imageCount > 0) {
+                        Text(
+                            text = s.imagesShortCount(q.imageCount),
+                            fontSize = 12.sp,
+                            color = palette.textSecondary,
+                        )
+                    }
+                    if (q.text.isNotBlank()) {
+                        Text(
+                            text = q.text,
+                            fontSize = 15.sp,
+                            lineHeight = 22.sp,
+                            color = palette.textPrimary.copy(alpha = 0.78f),
+                        )
+                    }
+                }
+
+                // Quiet micro-actions directly under the bubble (zero bulky toolbar)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    modifier = Modifier.padding(end = 4.dp),
+                ) {
+                    Text(
+                        text = if (queuedMessages.size > 1) "${s.queued} · ${idx + 1}/${queuedMessages.size}" else s.queued,
+                        fontSize = 12.sp,
+                        color = palette.textMuted,
+                    )
+                    if (isLast) {
+                        Text(
+                            text = s.sendNow,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = palette.textSecondary,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable(onClick = onSendNow)
+                                .padding(horizontal = 4.dp, vertical = 2.dp),
+                        )
+                    }
+                    Text(
+                        text = s.edit,
+                        fontSize = 12.sp,
+                        color = palette.textSecondary,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable { onEdit(q) }
+                            .padding(horizontal = 4.dp, vertical = 2.dp),
+                    )
+                    Text(
+                        text = s.cancel,
+                        fontSize = 12.sp,
+                        color = palette.textMuted,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable { onCancel(q) }
+                            .padding(horizontal = 4.dp, vertical = 2.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun StreamingTurnBlock(
+    state: ActiveChatState,
+    streamingText: StateFlow<String>,
+    onLinkClick: (String) -> Unit,
+) {
+    val palette = LocalGrawdPalette.current
+    val s = LocalStrings.current
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        if (state.streamingToolCalls.isNotEmpty() || state.hasStreamingThinking) {
+            val activeTool = state.streamingToolCalls.lastOrNull { it.status == "in_progress" || it.status == "pending" }
+            val liveLabel = when {
+                activeTool != null -> s.localizeLiveActivity(
+                    when (activeTool.kind) {
+                        "execute" -> "Running command · ${activeTool.title.ifBlank { activeTool.name }}"
+                        "read" -> "Reading ${activeTool.title.removePrefix("Read ").ifBlank { "file" }}..."
+                        "edit" -> "Editing ${activeTool.title.removePrefix("Edit ").removePrefix("Write ").ifBlank { "file" }}..."
+                        "search" -> "Searching..."
+                        "agent" -> "Running subagent · ${activeTool.title}"
+                        else -> "${activeTool.title.ifBlank { activeTool.name }}..."
+                    }
+                )
+                state.isRunning -> s.thinking
+                else -> summarizeActivityGroup(
+                    state.streamingToolCalls,
+                    if (state.hasStreamingThinking) 1 else 0,
+                    s,
+                )
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (state.isRunning) {
+                    CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = palette.accent)
+                }
+                Text(
+                    text = liveLabel,
+                    fontSize = 14.sp,
+                    color = palette.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        if (state.hasStreamingText) {
+            StreamingMarkdownView(text = streamingText, modifier = Modifier.fillMaxWidth(), onLinkClick = onLinkClick)
+        } else if (state.isRunning && state.streamingToolCalls.isEmpty() && !state.hasStreamingThinking) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = palette.accent)
+                Text(
+                    text = s.localizeLiveActivity(state.liveActivity),
+                    fontSize = 14.sp,
+                    color = palette.textSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ModePickerSheet(
+    state: ActiveChatState,
+    onSelectMode: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val palette = LocalGrawdPalette.current
+    val s = LocalStrings.current
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState, containerColor = palette.canvas) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text(s.executionMode, style = MaterialTheme.typography.titleLarge, color = palette.textPrimary)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(palette.surface),
+            ) {
+                state.availableModes.forEachIndexed { idx, mode ->
+                    val selected = mode.id == state.currentModeId
+                    val desc = s.modeDescription(mode.id, mode.description)
+                    val isBypass = mode.id == "bypass"
+                    val icon = when (mode.id) {
+                        "bypass" -> Icons.Rounded.WarningAmber
+                        "plan" -> Icons.Rounded.AutoAwesome
+                        "auto", "accept-edits" -> Icons.Rounded.CheckCircle
+                        else -> Icons.Rounded.Shield
+                    }
+                    val iconTint = when {
+                        isBypass && selected -> palette.amber
+                        isBypass -> palette.amber.copy(alpha = 0.72f)
+                        selected -> palette.textPrimary
+                        else -> palette.textMuted
+                    }
+
+                    if (idx > 0) {
+                        HorizontalDivider(
+                            color = palette.border.copy(alpha = 0.45f),
+                            thickness = 0.6.dp,
+                            modifier = Modifier.padding(horizontal = 16.dp),
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(if (selected) palette.pill else Color.Transparent)
+                            .clickable { onSelectMode(mode.id) }
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    ) {
+                        Icon(
+                            imageVector = icon,
+                            contentDescription = null,
+                            tint = iconTint,
+                            modifier = Modifier.size(19.dp),
+                        )
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = s.modeName(mode.id, mode.name),
+                                fontSize = 15.5.sp,
+                                fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
+                                color = if (isBypass && selected) palette.amber else palette.textPrimary,
+                            )
+                            if (desc.isNotBlank()) {
+                                Text(
+                                    text = desc,
+                                    fontSize = 13.sp,
+                                    lineHeight = 18.sp,
+                                    color = palette.textSecondary,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                        if (selected) {
+                            Icon(
+                                imageVector = Icons.Rounded.Check,
+                                contentDescription = s.selected,
+                                tint = if (isBypass) palette.amber else palette.textPrimary,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun GitDiffBottomSheet(
+    git: GitSummary,
+    onDismiss: () -> Unit,
+    loadDiff: suspend (file: String) -> String,
+) {
+    val palette = LocalGrawdPalette.current
+    val s = LocalStrings.current
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var selectedFile by remember { mutableStateOf("") }
+    var attempt by remember { mutableIntStateOf(0) }
+    // Null while loading. The session itself only knows which files have changed, not how
+    var diff by remember(selectedFile, attempt) { mutableStateOf<String?>(null) }
+    var error by remember(selectedFile, attempt) { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(selectedFile, attempt) {
+        runCatching { loadDiff(selectedFile) }
+            .onSuccess { diff = it }
+            .onFailure { e ->
+                if (e is CancellationException) throw e
+                error = s.errorText(e)
+            }
+    }
+
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState, containerColor = palette.canvas) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 18.dp)
+                .padding(bottom = 26.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Icon(Icons.Rounded.AccountTree, contentDescription = null, tint = palette.accent, modifier = Modifier.size(18.dp))
+                Text(git.branch.ifBlank { s.repository }, style = MaterialTheme.typography.titleMedium, color = palette.textPrimary)
+                Spacer(Modifier.weight(1f))
+                Text(s.changedCount(git.changedCount), fontSize = 13.sp, color = palette.textSecondary)
+            }
+
+            if (git.files.isNotEmpty()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(if (selectedFile.isEmpty()) palette.accentSoft else palette.pill)
+                            .clickable { selectedFile = "" }
+                            .padding(horizontal = 11.dp, vertical = 6.dp),
+                    ) {
+                        Text(s.allFiles, fontSize = 12.5.sp, color = if (selectedFile.isEmpty()) palette.accent else palette.textPrimary)
+                    }
+                    git.files.forEach { f ->
+                        val active = selectedFile == f.path
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(if (active) palette.accentSoft else palette.pill)
+                                .clickable { selectedFile = f.path }
+                                .padding(horizontal = 11.dp, vertical = 6.dp),
+                        ) {
+                            val label = f.path.pathName().ifBlank { f.path }
+                            Text("${f.status} $label", fontFamily = FontFamily.Monospace, fontSize = 12.sp, color = if (active) palette.accent else palette.textPrimary)
+                        }
+                    }
+                }
+            }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 160.dp, max = 420.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(palette.codeBg)
+                    .border(1.dp, palette.border, RoundedCornerShape(12.dp))
+                    .padding(10.dp),
+            ) {
+                val loaded = diff
+                when {
+                    error != null -> Text(
+                        text = "$error · ${s.tapToRetry}",
+                        color = palette.rose,
+                        fontSize = 13.5.sp,
+                        modifier = Modifier.clickable { attempt++ },
+                    )
+                    loaded == null -> CircularProgressIndicator(
+                        color = palette.accent,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.align(Alignment.Center).size(24.dp).semantics { contentDescription = s.loading },
+                    )
+                    loaded.isBlank() -> Text(
+                        text = if (git.dirty) s.untrackedOrBinaryOnly else s.workingTreeClean,
+                        color = palette.textSecondary,
+                        fontSize = 13.5.sp,
+                    )
+                    else -> {
+                        val panel = rememberCodePanel(remember(loaded) { CodeLines(loaded.trimEnd('\n')) })
+                        LazyColumn { codeLines(panel, key = "diff", isDiff = true) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun summarizeActivityGroup(tools: List<ToolCallItem>, thoughtCount: Int, s: AppStrings): String {
+    if (tools.isEmpty()) {
+        return if (thoughtCount > 1) s.thoughtSteps(thoughtCount) else s.thoughtProcess
+    }
+    if (tools.size == 1) {
+        return tools.first().title.ifBlank { tools.first().name }
+    }
+    val runs = tools.count { it.kind == "execute" }
+    val reads = tools.count { it.kind == "read" }
+    val edits = tools.count { it.kind == "edit" }
+    val other = tools.size - runs - reads - edits
+    return s.summarizeActivity(runs, reads, edits, other)
+}
+
+private val MODEL_EFFORT_REGEX = Regex("""^(.+?)\s*\(([^)]+)\)$""")
+
+private fun splitModelLabel(raw: String): Pair<String, String> {
+    val clean = raw.removePrefix("Gemini ").removePrefix("Claude ").trim()
+    val match = MODEL_EFFORT_REGEX.find(clean)
+    return if (match != null) {
+        match.groupValues[1].trim() to match.groupValues[2].trim()
+    } else {
+        clean to ""
+    }
+}

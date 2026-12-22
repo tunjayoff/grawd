@@ -1,0 +1,120 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import test from 'node:test';
+import { Screen } from '../../windows/screen.js';
+import { extractQueued, isDialogOpen } from '../../windows/tui-queue.js';
+
+// Output as agy 1.5.32 writes it to a terminal of 24 x 80
+const [ROWS, COLS] = [24, 80];
+const RULE = '─'.repeat(60);
+const HINT = ' (alt+m to send immediately)';
+const COMPOSER = `${RULE}\r\n>\r\n${RULE}\r\n`;
+const RUNNING = 'esc to cancel';
+const IDLE = '? for shortcuts';
+const EDIT = '  Press up to edit queued messages';
+
+const working = (...queue) => `⣯  Generating...\r\n${queue.map((row) => `${row}\r\n`).join('')}${COMPOSER}`;
+// Draws a second message below the first. The marker of the first row stays, only the cursor passes over it
+const SECOND_QUEUED = `\x1b[5A\r⣟\r\n\x1b[2C\x1b[38;2;154;160;166mfirst\x1b[m\x1b[K\r\n▸ second${HINT}\x1b[K\r\n${COMPOSER}${EDIT}`;
+// The same for two rows, where a bare line feed also keeps the column
+const THIRD_QUEUED = `\x1b[6A\r⣷\r\n\x1b[2Cfirst\n\x1b[5Dsecond\x1b[K\r\n▸ third${HINT}\x1b[K\r\n${COMPOSER}${EDIT}`;
+const SPINNER = '\x1b[?25l\r\x1b[5A⣽\x1b[5B\x1b[?25h';
+
+const KEYS = `\r\n\r\n  ↑/↓ Navigate · tab Amend\r\n\r\n${RUNNING}`;
+const COMMAND = `Command\r\n${RULE}\r\nRequesting permission for:\r\n   touch a.txt\r\nRun this command?\r\n> 1. Yes, run command\r\n  2. No, cancel${KEYS}`;
+const TURN_GOES_ON = `\r\x1b[11A\x1b[J⣟  Running command...\r\n\r\n${COMPOSER}${RUNNING}`;
+
+const SCREENS = {
+  empty: ['', [], false],
+  'nothing queued': [working() + RUNNING, [], false],
+  'one message': [working(`▸ first${HINT}`) + EDIT, ['first'], false],
+  'two messages, only the change is drawn': [working(`▸ first${HINT}`) + EDIT + SECOND_QUEUED, ['first', 'second'], false],
+  'three messages, only the change is drawn': [
+    working(`▸ first${HINT}`) + EDIT + SECOND_QUEUED + THIRD_QUEUED, ['first', 'second', 'third'], false,
+  ],
+  'the queue is still there after a long wait': [working(`▸ first${HINT}`) + EDIT + SPINNER.repeat(3000), ['first'], false],
+  'equal messages are two messages': [working('▸ same', `▸ same${HINT}`) + EDIT, ['same', 'same'], false],
+  'a thought above the queue': [`▸ Thought for 3s\r\n\r\n${working(`▸ next${HINT}`)}${EDIT}`, ['next'], false],
+  'sent now, but agy finishes its step first': [working('▸ one', '▸ two', '  ⎿  Sending to agent...') + EDIT, ['one', 'two'], false],
+  'the queue is sent': [`${working(`▸ first${HINT}`)}${EDIT}\r\x1b[4A\x1b[J${COMPOSER}${RUNNING}`, [], false],
+  'renamed or rebound shortcut': [working('▸ one', '▸ two (ctrl+x to send immediately)') + EDIT, ['one', 'two'], false],
+  'command approval': [working() + RUNNING + `\r\x1b[4A\x1b[J${COMMAND}`, [], true],
+  'file approval': ['Allow creation of this file?\r\n> 1. Yes, allow creation\r\n  2. No, deny creation\r\n\r\n  ↑/↓ Navigate · f full diff', [], true],
+  question: [`${RULE}\r\nQuestion 1/1: Tea or coffee?\r\n> 1. Tea\r\n  2. Coffee\r\n  ↑/↓ Navigate · enter Select · esc Skip`, [], true],
+  'a written answer': [`Question 2/2: Tea?\r\n  1. [x] Milk\r\n> 2. Write-in...\r\n  Your answer:\r\n  enter Submit All · esc Back\r\n\r\n${RUNNING}`, [], true],
+  'folder trust': ['Do you trust the contents of this project?\r\n> Yes, I trust this folder\r\n  No, exit\r\n\r\n  ↑/↓ Navigate · enter Confirm', [], true],
+  'the cursor moved on': [`${COMMAND}\x1b[5A\r  1.\r\n> 2.\x1b[4B`, [], true],
+  'answered, the turn goes on': [COMMAND + TURN_GOES_ON, [], false],
+  'answered, the turn is over': [`${COMMAND}\r\x1b[11A\x1b[J  ⎿  Interrupted\r\n${COMPOSER}${IDLE}`, [], false],
+  'a second dialog after the first': [`${COMMAND}${TURN_GOES_ON}\r\x1b[5A\x1b[J${COMMAND}`, [], true],
+  'the keys quoted in a reply': [`  ↑/↓ Navigate · enter Select\r\n${COMPOSER}${IDLE}`, [], false],
+  'text above that scrolled away': [`${'line\r\n'.repeat(100)}${working(`▸ first${HINT}`)}${EDIT}`, ['first'], false],
+};
+
+function show(chunks) {
+  const screen = new Screen(ROWS, COLS);
+  for (const chunk of chunks) {
+    if (Array.isArray(chunk)) screen.resize(...chunk);
+    else screen.feed(chunk);
+  }
+  return screen.lines();
+}
+
+test('queued messages and open dialogs are read from the screen', () => {
+  for (const [name, [output, queued, dialog]] of Object.entries(SCREENS)) {
+    const lines = show([output]);
+    assert.deepEqual([extractQueued(lines), isDialogOpen(lines)], [queued, dialog], `${name}:\n${lines.join('\n').trimEnd()}`);
+    assert.deepEqual(show([...output]), lines, `${name}, one character at a time`);
+  }
+});
+
+test('the screen follows the cursor', () => {
+  const cases = {
+    'a full line wraps only when more follows': [['x'.repeat(COLS), '\r\ny'], ['x'.repeat(COLS), 'y']],
+    'wide characters take two cells': [['日本\x1b[3Gx'], ['日x']],
+    'erase, delete and insert': [['abcdef\x1b[3G\x1b[2X\x1b[1P\x1b[1@'], ['ab  ef'.trimEnd()]],
+    'a full-screen program leaves the screen as it was': [['main\x1b[?1049h\x1b[2J\x1b[Heditor', '\x1b[?1049l!'], ['main!']],
+    'tabs back and forth': [['a\tb\x1b[2Zc'], ['c       b']],
+    'a smaller window keeps the cursor row': [['1\r\n2\r\n3', [2, COLS]], ['2', '3']],
+  };
+  for (const [name, [chunks, expected]] of Object.entries(cases)) {
+    assert.deepEqual(show(chunks).slice(0, expected.length), expected, name);
+  }
+});
+
+/** Reproducible nonsense: text, control characters, cursor movements and resizes. */
+function randomOutput(seed) {
+  let state = seed;
+  const random = (n) => { state = (state * 48271) % 2147483647; return state % n; };
+  const pieces = ['a', 'bc ', '> ', '▸ x', '─'.repeat(12), '日本', '😀', 'e\u0301', '\n', '\r', '\b', '\t', '\x1bM', '\x1bD', '\x1bE',
+    '\x1b7', '\x1b8', '\x1bc', '\x1b[?1049h', '\x1b[?1049l', '\x1b[', '\x1b]0;t', '\x07', '\x1b[;H', '\x1b[38:2:1m'];
+  return Array.from({ length: 60 }, () => {
+    if (random(20) === 0) return [1 + random(12), 1 + random(30)];
+    return Array.from({ length: 5 }, () => (random(2) ? pieces[random(pieces.length)]
+      : `\x1b[${random(15)}${'ABCDEFGHJKLMPSTXZ@dfsu`ae'[random(25)]}`)).join('');
+  });
+}
+
+test('Windows and Unix bridges see the same', { skip: process.platform === 'win32' && 'grawd-bridge.py needs a Unix Python' }, () => {
+  const script = `
+import importlib.util, json, sys
+sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_file_location("bridge", sys.argv[1])
+bridge = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(bridge)
+def show(chunks):
+    screen = bridge.Screen(${ROWS}, ${COLS})
+    for chunk in chunks:
+        screen.resize(*chunk) if isinstance(chunk, list) else screen.feed(chunk)
+    lines = screen.lines()
+    return [lines, bridge.extract_queued(lines), bridge.is_dialog_open(lines)]
+print(json.dumps([show(chunks) for chunks in json.load(sys.stdin)]))`;
+  const bridge = fileURLToPath(new URL('../../scripts/grawd-bridge.py', import.meta.url));
+  const outputs = [...Object.values(SCREENS).map(([output]) => [output]), ...Array.from({ length: 200 }, (_, i) => randomOutput(i + 1))];
+  const fromPython = JSON.parse(execFileSync('python3', ['-c', script, bridge], { input: JSON.stringify(outputs), maxBuffer: 64 * 1024 * 1024 }));
+  outputs.forEach((chunks, i) => {
+    const lines = show(chunks);
+    assert.deepEqual([lines, extractQueued(lines), isDialogOpen(lines)], fromPython[i], `output ${i}`);
+  });
+});

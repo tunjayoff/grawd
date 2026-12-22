@@ -1,0 +1,19 @@
+{
+  "name": "grawd-daemon",
+  "version": "1.0.0",
+  "license": "MIT",
+  "type": "module",
+  "description": "Local bridge daemon for Grawd (ACP + Conversation Store + Git/Workspace API)",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node --disable-warning=ExperimentalWarning src/index.js",
+    "pair": "node --disable-warning=ExperimentalWarning src/index.js --pair",
+    "test": "node test/run.js"
+  },
+  "dependencies": {
+    "ws": "^8.18.3"
+  },
+  "engines": {
+    "node": "^22.16 || >=24"
+  }
+}

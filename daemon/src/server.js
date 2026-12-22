@@ -1,0 +1,1062 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import https from 'node:https';
+import os from 'node:os';
+import path from 'node:path';
+import { WebSocketServer } from 'ws';
+import { BoundedMap } from './bounded-map.js';
+import { AGY_BRAIN_DIR } from './config.js';
+import { CredentialStore } from './credentials.js';
+import { HttpError, toHttpError } from './errors.js';
+import { sendFile } from './file-response.js';
+import { isConversationId } from './ids.js';
+import { sendJson } from './json-response.js';
+import { SessionRevisions } from './session-revisions.js';
+import {
+  closeConversationDb,
+  extractLastContextUsage,
+  extractLastModel,
+  extractLatestPlan,
+  extractLiveActivity,
+  extractPendingQuestion,
+  forgetConversation,
+  getConversationMeta,
+  hasEarlierMessages,
+  isDatabaseReadable,
+  listBackgroundTasks,
+  listConversations,
+  listRecentWorkspaces,
+  listSessionFolders,
+  listSessionArtifacts,
+  listSubagents,
+  readAgyDefaultSettings,
+  readTranscriptMessages,
+  setAbandonedCheck,
+  TranscriptWatcher,
+} from './store.js';
+import {
+  browseDirectories,
+  createDirectory,
+  deleteConversation,
+  getAgyModels,
+  getAgyUsage,
+  getAgyUsageFresh,
+  getCustomizationsSummary,
+  getGitDiff,
+  getGitSummary,
+  getNetworkEndpoints,
+  getSlashCommands,
+  resolveSafeUserFile,
+  warmSystemCaches,
+} from './system.js';
+import { AcpManager } from './acp-manager.js';
+import { TerminalBridge } from './terminal-bridge.js';
+import { answerTerminalQuestion } from './terminal-question.js';
+
+const MAX_BODY_BYTES = 16 * 1024 * 1024; // Allow image attachments up to 16MB
+const MAX_DISCARDED_BYTES = 8 * MAX_BODY_BYTES;
+const MAX_WS_MESSAGE_BYTES = 64 * 1024; // Clients only send small control messages
+const ABANDONED_AFTER_MS = 10 * 60_000; // Longer than a tool call of agy is likely to stay silent
+const MAX_WS_BACKLOG_BYTES = 32 * 1024 * 1024; // A frozen phone must not grow the daemon without bound
+const WS_CLOSE_REVOKED = 4001;
+
+async function readJsonBody(req) {
+  const chunks = [];
+  let total = 0;
+  for await (const chunk of req) {
+    total += chunk.length;
+    // Reads on without keeping anything: a request left unread would block the next one on this connection
+    if (total <= MAX_BODY_BYTES) chunks.push(chunk);
+    else if (total > MAX_DISCARDED_BYTES) break; // Closes the connection
+    else chunks.length = 0;
+  }
+  if (total > MAX_BODY_BYTES) {
+    throw new HttpError(413, 'This is too large to send at once (16 MB at most). Attach fewer or smaller images.', { code: 'request_too_large' });
+  }
+  if (chunks.length === 0) return {};
+  let body;
+  try {
+    body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  } catch {
+    throw new HttpError(400, 'Request body is not valid JSON');
+  }
+  if (!body || typeof body !== 'object') throw new HttpError(400, 'Request body must be a JSON object');
+  return body;
+}
+
+/**
+ * Finds the queued message the phone meant, or -1. Positional `tui-N` ids shift whenever the terminal
+ * redraws its queue, so those also have to match by text; guessing would delete someone else's message.
+ */
+export function findQueuedIndex(queue, id, text) {
+  const isSameText = (q) => (q.text || '').trim() === text;
+  const byId = queue.findIndex((q) => q.id === id);
+  if (byId >= 0 && (!id.startsWith('tui-') || isSameText(queue[byId]))) return byId;
+  const byText = text ? queue.flatMap((q, i) => (isSameText(q) ? [i] : [])) : [];
+  return byText.length === 1 ? byText[0] : -1;
+}
+
+/**
+ * Why `agy acp` must stay away from a conversation, given a fresh terminal lookup; null when it may attach.
+ * One conversation, one `agy`: two processes must never write to it.
+ */
+function terminalConflict(term, code, message) {
+  if (!term) return null;
+  if (term.state === 'unknown') {
+    return new HttpError(503, 'Could not check whether this session is open in a terminal. Try again in a moment.', {
+      code: 'terminal_state_unknown',
+    });
+  }
+  return new HttpError(409, message, { code });
+}
+
+const INJECTION_ERRORS = {
+  too_large: [413, 'The message is too long for the terminal (8 MB at most).', { code: 'prompt_too_long' }],
+  outdated_bridge: [
+    409,
+    'This terminal tab uses an old bridge that cuts long messages off. Close the tab and open it again.',
+    { code: 'terminal_bridge_outdated' },
+  ],
+  approval_open: [
+    409,
+    'A dialog is open in the terminal; typing now would answer it. Answer it on the PC first.',
+    { code: 'terminal_approval_open' },
+  ],
+};
+
+const CLIENT_ID_RE = /^[A-Za-z0-9-]{1,64}$/;
+
+/** Collapses the line breaks and runs of spaces that a terminal shows differently from the original text. */
+const collapse = (text) => String(text || '').replace(/\s+/g, ' ').trim();
+
+/**
+ * Pairs the rows of the terminal's queue with the messages this daemon typed there, or null for the others. The
+ * terminal shows only the beginning of a long message, so what is left after exact matches is paired by prefix.
+ */
+export function matchQueueRows(rows, sent) {
+  const free = [...sent];
+  const take = (test) => {
+    const index = free.findIndex(test);
+    return index < 0 ? null : free.splice(index, 1)[0];
+  };
+  const matches = rows.map((row) => take((item) => collapse(item.text) === collapse(row)));
+  return matches.map((match, i) => {
+    if (match) return match;
+    const beginning = collapse(rows[i]).replace(/\s*(?:…|\.\.\.)$/, '');
+    return beginning ? take((item) => collapse(item.text).startsWith(beginning)) : null;
+  });
+}
+
+const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
+
+export function createBridgeServer(config, { terminalBridge = new TerminalBridge() } = {}) {
+  const clients = new Set();
+
+  const credentials = new CredentialStore(config.token, {
+    onRevoked: () => {
+      for (const ws of clients) ws.close(WS_CLOSE_REVOKED, 'credentials revoked');
+    },
+  });
+  const stopFollowingConfig = credentials.followConfigFile();
+
+  function sendTo(recipients, event) {
+    const payload = JSON.stringify(event);
+    for (const ws of recipients) {
+      if (ws.readyState !== ws.OPEN) continue;
+      if (ws.bufferedAmount > MAX_WS_BACKLOG_BYTES) ws.terminate();
+      else ws.send(payload);
+    }
+  }
+
+  function broadcast(event) {
+    sendTo(clients, event);
+  }
+
+  warmSystemCaches();
+
+  const acp = new AcpManager(broadcast);
+  setAbandonedCheck((sessionId, quietMs) => {
+    if (acp.getSessionState(sessionId)?.running) return false;
+    const isOpen = terminalBridge.isKnownOpen?.(sessionId) ?? null;
+    if (isOpen) acp.ownTurns.forget(sessionId);
+    if (isOpen !== false) return false;
+    return acp.ownTurns.has(sessionId) || quietMs > ABANDONED_AFTER_MS;
+  });
+  const unarchivedFile = path.join(os.homedir(), '.config', 'grawd', 'unarchived.json');
+  const unarchivedSet = new Set();
+  try {
+    if (fs.existsSync(unarchivedFile)) {
+      const saved = JSON.parse(fs.readFileSync(unarchivedFile, 'utf8'));
+      if (Array.isArray(saved)) saved.forEach((id) => { if (typeof id === 'string') unarchivedSet.add(id); });
+    }
+  } catch {
+    // Ignore corrupt state file
+  }
+  function saveUnarchivedSet() {
+    try {
+      fs.mkdirSync(path.dirname(unarchivedFile), { recursive: true, mode: 0o700 });
+      fs.writeFileSync(unarchivedFile, JSON.stringify([...unarchivedSet], null, 2), { mode: 0o600 });
+    } catch {
+      // Ignore write errors
+    }
+  }
+  // Track messages queued from mobile into a live running terminal until they appear in transcript.jsonl
+  const terminalQueuedBySession = new Map(); // sessionId -> [{ id, text, imageCount, files, addedAt, seenInTui }]
+  const terminalQueueSuppressTuiUntil = new BoundedMap(256); // sessionId -> epoch ms (ignore stale TUI frame right after clear)
+
+  async function resolveQueuedMessages(sessionId, messages, isRunningNow, termInfo = null) {
+    const live = acp.getSessionState(sessionId);
+    if (live?.queuedMessages?.length) return live.queuedMessages;
+
+    // Prune any phone-queued terminal items once they show up in transcript or turn ends
+    const localQueue = terminalQueuedBySession.get(sessionId) || [];
+    if (localQueue.length > 0) {
+      const recentUserTexts = new Set(
+        (messages || []).slice(-6).filter((m) => m.role === 'user').map((m) => (m.text || '').trim()),
+      );
+      const remaining = isRunningNow
+        ? localQueue.filter((q) => !q.text || !recentUserTexts.has(q.text.trim()))
+        : [];
+      if (remaining.length > 0) terminalQueuedBySession.set(sessionId, remaining);
+      else terminalQueuedBySession.delete(sessionId);
+    }
+
+    const fromPhone = terminalQueuedBySession.get(sessionId) || [];
+    const suppressUntil = terminalQueueSuppressTuiUntil.get(sessionId) || 0;
+    const term = termInfo || await terminalBridge.findTerminalForSession(sessionId);
+    const rawTui = (isRunningNow && Date.now() >= suppressUntil && Array.isArray(term?.queuedMessages))
+      ? term.queuedMessages
+      : [];
+
+    if (rawTui.length > 0) {
+      // Preserve stable local IDs where text matches so tapping Edit/Cancel never hits an ID mismatch
+      return matchQueueRows(rawTui, fromPhone).map((match, i) => {
+        if (!match) return { id: `tui-${i}`, text: String(rawTui[i] || '').trim(), imageCount: 0 };
+        match.seenInTui = true;
+        return { id: match.id, text: match.text, imageCount: match.imageCount || 0 };
+      });
+    }
+
+    // If TUI is currently empty (and not inside post-clear grace window), drop any phone items that
+    // were previously confirmed in TUI (user edited/cancelled them on PC)
+    if (fromPhone.length > 0 && Date.now() >= suppressUntil) {
+      const stillPending = fromPhone.filter((q) => !q.seenInTui);
+      if (stillPending.length !== fromPhone.length) {
+        if (stillPending.length > 0) terminalQueuedBySession.set(sessionId, stillPending);
+        else terminalQueuedBySession.delete(sessionId);
+      }
+      return stillPending.map(({ id, text, imageCount }) => ({ id, text, imageCount }));
+    }
+
+    return fromPhone.map(({ id, text, imageCount }) => ({ id, text, imageCount }));
+  }
+
+  const lastBroadcastQueueSig = new BoundedMap(256); // sessionId -> json string
+  const lastPendingQuestionId = new Map(); // sessionId -> requestId
+
+  function syncTerminalPendingQuestionBroadcast(sessionId, pendingQuestion, metaTitle = '') {
+    const prevId = lastPendingQuestionId.get(sessionId) || '';
+    const nextId = pendingQuestion?.requestId || '';
+    if (nextId && nextId !== prevId) {
+      lastPendingQuestionId.set(sessionId, nextId);
+      broadcast({
+        type: 'question_request',
+        sessionId,
+        sessionTitle: metaTitle || '',
+        question: pendingQuestion,
+      });
+    } else if (!nextId && prevId) {
+      lastPendingQuestionId.delete(sessionId);
+      broadcast({
+        type: 'question_resolved',
+        sessionId,
+        requestId: prevId,
+      });
+    }
+  }
+
+  const revisions = new SessionRevisions();
+
+  /** What the chat screen shows of a session. HTTP and WebSocket clients both get it from here. */
+  async function readSessionState(sessionId) {
+    const terminalMap = await terminalBridge.getTerminalStateMap();
+    const termInfo = terminalMap.get(sessionId);
+    const meta = getConversationMeta(sessionId, acp.getLiveMap(), terminalMap, unarchivedSet);
+    const live = acp.getSessionState(sessionId);
+    const isRunning = Boolean(live?.running) || meta?.status === 'running';
+    // Nothing below waits for I/O, so of two simultaneous readers the one with the older state also commits first
+    const messages = readTranscriptMessages(sessionId, { isRunning });
+    const queuedMessages = await resolveQueuedMessages(sessionId, messages, isRunning, termInfo || {});
+    const liveActivity = extractLiveActivity(messages, isRunning);
+    const state = {
+      messages,
+      hasEarlierMessages: hasEarlierMessages(sessionId),
+      title: meta?.title || live?.title || 'New session',
+      status: meta?.status || (live?.running ? 'running' : 'idle'),
+      isRunning,
+      terminalState: termInfo?.state || 'none',
+      terminalMode: termInfo?.mode || '',
+      liveStatus: liveActivity,
+      liveActivity, // the name used by transcript_updated and the HTTP response
+      queuedMessages,
+      // Once a turn is over the transcript knows best which steps got done
+      plan: live?.running && live.plan.length > 0 ? live.plan : extractLatestPlan(messages),
+      backgroundTasks: listBackgroundTasks(sessionId),
+      subagents: listSubagents(sessionId, acp.getLiveMap()),
+      artifacts: listSessionArtifacts(sessionId),
+      pendingApproval: live?.pendingPermissions[0] || null,
+      pendingQuestion: live?.pendingQuestion || extractPendingQuestion(messages, isRunning, sessionId),
+      usage: live?.usage || extractLastContextUsage(messages),
+      currentModelId: live?.currentModelId || extractLastModel(messages) || '',
+      currentModeId: termInfo?.mode || live?.currentModeId || readAgyDefaultSettings().defaultMode || 'default',
+      hasError: Boolean(meta?.hasError),
+    };
+    return { state, meta, live, termInfo };
+  }
+
+  /** Numbers the state and brings every delta viewer up to it: with the difference if possible, else in full. */
+  function commitSessionState(sessionId, state) {
+    const { rev, delta } = revisions.commit(sessionId, state);
+    // ACP streams a running turn itself; the transcript would show the same text a second time
+    if (acp.getSessionState(sessionId)?.running) return rev;
+    const viewers = [...clients]
+      .filter((ws) => ws.wantsDelta && ws.watchedSessionId === sessionId && ws.sentRev !== null);
+    const current = viewers.filter((ws) => delta && ws.sentRev === delta.baseRev);
+    const outdated = viewers.filter((ws) => ws.sentRev !== rev && !current.includes(ws));
+    if (current.length > 0) sendTo(current, { type: 'session_delta', sessionId, ...delta });
+    if (outdated.length > 0) sendTo(outdated, fullUpdate(sessionId, rev, state));
+    for (const ws of viewers) ws.sentRev = rev;
+    return rev;
+  }
+
+  const fullUpdate = (sessionId, rev, state) => ({ type: 'transcript_updated', sessionId, rev, ...state });
+
+  async function publishSessionState(sessionId) {
+    commitSessionState(sessionId, (await readSessionState(sessionId)).state);
+  }
+
+  /** Starts a delta subscription; a client that already holds the current revision needs no snapshot. */
+  async function startDeltas(ws, sessionId, knownRev) {
+    const { state } = await readSessionState(sessionId);
+    const rev = commitSessionState(sessionId, state);
+    if (ws.watchedSessionId !== sessionId || !ws.wantsDelta) return; // It moved on meanwhile
+    if (knownRev !== rev) sendTo([ws], fullUpdate(sessionId, rev, state));
+    ws.sentRev = rev;
+  }
+
+  const watcher = new TranscriptWatcher({
+    onUpdate: async (sessionId, messages, isRunning) => {
+      const live = acp.getSessionState(sessionId);
+      if (live?.running) return; // ACP streams this turn itself
+      const runningNow = isRunning && !live?.attached;
+      const queuedMessages = await resolveQueuedMessages(sessionId, messages, runningNow);
+      const pendingQuestion = extractPendingQuestion(messages, runningNow, sessionId);
+      const title = pendingQuestion ? getConversationMeta(sessionId, acp.getLiveMap())?.title : '';
+      lastBroadcastQueueSig.set(sessionId, JSON.stringify(queuedMessages));
+      syncTerminalPendingQuestionBroadcast(sessionId, pendingQuestion, title);
+
+      const watching = [...clients].filter((ws) => ws.watchedSessionId === sessionId);
+      if (watching.some((ws) => ws.wantsDelta)) await publishSessionState(sessionId);
+      const viewers = watching.filter((ws) => !ws.wantsDelta);
+      if (viewers.length === 0) return;
+      sendTo(viewers, {
+        type: 'transcript_updated',
+        sessionId,
+        messages,
+        isRunning: runningNow,
+        plan: extractLatestPlan(messages),
+        liveActivity: extractLiveActivity(messages, runningNow),
+        usage: extractLastContextUsage(messages),
+        subagents: listSubagents(sessionId, acp.getLiveMap()),
+        backgroundTasks: listBackgroundTasks(sessionId),
+        artifacts: listSessionArtifacts(sessionId),
+        queuedMessages,
+        pendingQuestion,
+      });
+    },
+    onTurnEnd: (sessionId, { title, finalText }) => {
+      if (acp.ownsTurnEvents(sessionId)) return;
+      lastBroadcastQueueSig.delete(sessionId);
+      syncTerminalPendingQuestionBroadcast(sessionId, null);
+      broadcast({ type: 'turn_completed', sessionId, stopReason: 'end_turn', title, finalText });
+    },
+    onRunningTick: async (sessionId) => {
+      if (acp.getSessionState(sessionId)?.attached) return;
+      const queuedMessages = await resolveQueuedMessages(sessionId, [], true);
+      const sig = JSON.stringify(queuedMessages);
+      if (sig === (lastBroadcastQueueSig.get(sessionId) || '[]')) return;
+      lastBroadcastQueueSig.set(sessionId, sig);
+      broadcast({ type: 'queue_updated', sessionId, queuedMessages });
+    },
+  });
+
+  function publishTerminalQueue(sessionId, items) {
+    const queuedMessages = items.map(({ id, text, imageCount }) => ({ id, text, imageCount: imageCount || 0 }));
+    lastBroadcastQueueSig.set(sessionId, JSON.stringify(queuedMessages));
+    broadcast({ type: 'queue_updated', sessionId, queuedMessages });
+  }
+
+  /** The queue visible in the terminal right now; a terminal that is not running a turn has none. */
+  async function currentTerminalQueue(sessionId, term) {
+    if (term?.state !== 'synced' || acp.getSessionState(sessionId)?.queuedMessages.length) return [];
+    if (getConversationMeta(sessionId)?.status !== 'running') return [];
+    return resolveQueuedMessages(sessionId, readTranscriptMessages(sessionId, { isRunning: true }), true, term);
+  }
+
+  function readTerminalQuestion(sessionId) {
+    const running = getConversationMeta(sessionId)?.status === 'running';
+    return extractPendingQuestion(readTranscriptMessages(sessionId, { isRunning: running }), running, sessionId);
+  }
+
+  /** The Enter that sends a prompt, and the keys that edit the queue, would answer an open dialog instead. */
+  function requireNoDialog(sessionId, term) {
+    if (term?.approvalOpen) throw new HttpError(...INJECTION_ERRORS.approval_open);
+    if (readTerminalQuestion(sessionId)) {
+      throw new HttpError(409, 'The terminal is waiting for an answer to a question. Answer or skip it first.', {
+        code: 'terminal_question_open',
+      });
+    }
+  }
+
+  async function sendTerminalKeys(sockPath, keys, delayMs) {
+    const sent = await terminalBridge.sendRawKeysToSocket(sockPath, keys).catch(() => ({ ok: false }));
+    if (!sent.ok) {
+      throw new HttpError(502, 'The terminal did not respond; check it on the PC.', { code: 'terminal_no_response' });
+    }
+    await sleep(delayMs);
+  }
+
+  async function saveUploadedImages(sessionId, images) {
+    if (images.length === 0) return [];
+    const uploadDir = path.join(AGY_BRAIN_DIR, sessionId, '.user_uploaded');
+    await fs.promises.mkdir(uploadDir, { recursive: true });
+    return Promise.all(images.filter((img) => img?.data).map(async (img, idx) => {
+      const ext = img.mimeType === 'image/png' ? 'png' : 'jpg';
+      const filePath = path.join(uploadDir, `mobile_${Date.now()}_${idx}.${ext}`);
+      await fs.promises.writeFile(filePath, Buffer.from(img.data, 'base64'));
+      return filePath;
+    }));
+  }
+
+  async function sendPromptToTerminal(sessionId, term, text, images) {
+    requireNoDialog(sessionId, term);
+    // An idle ACP agent from an earlier phone turn would be a second process on this conversation
+    await acp.release(sessionId);
+    const queued = getConversationMeta(sessionId)?.status === 'running';
+    const files = await saveUploadedImages(sessionId, images);
+    const injected = await terminalBridge.injectPrompt(sessionId, text, files);
+    if (!injected.ok) {
+      const known = INJECTION_ERRORS[injected.reason];
+      if (known) throw new HttpError(...known);
+      console.error(`[grawd-daemon] terminal prompt failed: ${injected.error || injected.reason || injected.state}`);
+      throw new HttpError(502, 'The terminal did not confirm the message. Check the terminal before sending it again.', {
+        code: 'prompt_delivery_unconfirmed',
+      });
+    }
+    watcher.watch(sessionId);
+    if (!queued) {
+      broadcast({ type: 'turn_started', sessionId, userText: text, imageCount: images.length, via: 'terminal' });
+      return { ok: true, sessionId, via: 'terminal' };
+    }
+    const item = { id: `tq-${crypto.randomUUID()}`, text, imageCount: images.length, files, addedAt: Date.now(), seenInTui: false };
+    const queue = [...(terminalQueuedBySession.get(sessionId) || []), item];
+    terminalQueuedBySession.set(sessionId, queue);
+    publishTerminalQueue(sessionId, queue);
+    return { ok: true, sessionId, via: 'terminal', queued: true, id: item.id };
+  }
+
+  async function removeFromTerminalQueue(sessionId, messageId, text) {
+    const term = await terminalBridge.findTerminalForSession(sessionId);
+    const current = await currentTerminalQueue(sessionId, term);
+    const index = findQueuedIndex(current, messageId, text);
+    if (index < 0) {
+      throw new HttpError(409, 'This message is no longer queued; the terminal was left alone.', { code: 'queued_message_gone' });
+    }
+    requireNoDialog(sessionId, term);
+    const trackedBefore = terminalQueuedBySession.get(sessionId) || [];
+    const remaining = current
+      .filter((_, i) => i !== index)
+      .map((q) => trackedBefore.find((sent) => sent.id === q.id));
+    // The terminal can only empty its whole queue, and shows neither every message nor all of its text
+    if (remaining.includes(undefined) || trackedBefore.some((sent) => !current.some((q) => q.id === sent.id))) {
+      throw new HttpError(409, 'The other queued messages could not be restored in full. Remove this one in the terminal.', {
+        code: 'queue_not_restorable',
+      });
+    }
+
+    const trackQueue = (items) => {
+      if (items.length > 0) terminalQueuedBySession.set(sessionId, items);
+      else terminalQueuedBySession.delete(sessionId);
+    };
+    terminalQueueSuppressTuiUntil.set(sessionId, Date.now() + 1400);
+    trackQueue(remaining.map((item) => ({ ...item, addedAt: Date.now(), seenInTui: false })));
+
+    try {
+      // Up Arrow pulls every queued item into the input box; Ctrl+U + Backspace then wipes it line by line
+      await sendTerminalKeys(term.sockPath, '\x1b[A', 90);
+      await sendTerminalKeys(term.sockPath, '\x15\x7f'.repeat(Math.max(4, current.length * 3 + 2)), 90);
+    } catch {
+      // Queueing the rest again now would duplicate what is still there
+      terminalQueueSuppressTuiUntil.delete(sessionId);
+      trackQueue(trackedBefore);
+      publishTerminalQueue(sessionId, current);
+      throw new HttpError(502, 'The terminal did not confirm the removal. Check its queue.', { code: 'queue_remove_unconfirmed' });
+    }
+    const lost = [];
+    for (const item of remaining) {
+      const injected = await terminalBridge.injectPrompt(sessionId, item.text, item.files);
+      if (!injected.ok) lost.push(item);
+      await sleep(90);
+    }
+    const kept = remaining.filter((item) => !lost.includes(item));
+    trackQueue(kept.map((item) => ({ ...item, addedAt: Date.now(), seenInTui: false })));
+    publishTerminalQueue(sessionId, kept);
+    if (lost.length > 0) {
+      // The requested message is gone from the terminal as well, so its text must not get lost here
+      const texts = [current[index], ...lost].map((q) => q.text);
+      throw new HttpError(502, `The queue could not be restored in full, check the terminal. No longer queued: ${texts.join(' | ')}`, {
+        code: 'queue_restore_incomplete', details: { texts },
+      });
+    }
+    return current[index].text;
+  }
+
+  async function requireNoTerminal(sessionId, code, message) {
+    const conflict = terminalConflict(await terminalBridge.findTerminalForSession(sessionId, { fresh: true }), code, message);
+    if (conflict) throw conflict;
+  }
+
+  async function attachForConfig(sessionId, body) {
+    if (!acp.getSessionState(sessionId)?.running) {
+      await requireNoTerminal(
+        sessionId, 'config_in_terminal', 'This session is open in a PC terminal; change its mode and model there.',
+      );
+    }
+    const meta = getConversationMeta(sessionId, acp.getLiveMap());
+    const preferredModeId = body.modeId
+      || acp.getSessionState(sessionId)?.currentModeId
+      || readAgyDefaultSettings().defaultMode;
+    await acp.ensureAttached(sessionId, body.cwd || meta?.cwd, { preferredModeId });
+  }
+
+  async function removeConversation(sessionId) {
+    await requireNoTerminal(
+      sessionId, 'delete_in_terminal', 'This session is open in a PC terminal. Close that tab first, then delete it.',
+    );
+    await acp.close(sessionId);
+    await deleteConversation(sessionId);
+    watcher.unwatch(sessionId);
+    forgetConversation(sessionId);
+    revisions.forget(sessionId);
+    for (const map of [terminalQueuedBySession, terminalQueueSuppressTuiUntil, lastBroadcastQueueSig, lastPendingQuestionId]) {
+      map.delete(sessionId);
+    }
+    if (unarchivedSet.delete(sessionId)) saveUnarchivedSet();
+  }
+
+  const answeringSessions = new Set();
+
+  async function answerInTerminal(sessionId, { requestId, answers, cancelled }) {
+    if (answeringSessions.has(sessionId)) {
+      throw new HttpError(409, 'The previous answer is still being sent.', { code: 'answer_in_progress' });
+    }
+    answeringSessions.add(sessionId);
+    try {
+      const term = await terminalBridge.findTerminalForSession(sessionId);
+      if (term?.state !== 'synced') {
+        throw new HttpError(409, 'No live terminal was found for this session.', { code: 'terminal_not_synced' });
+      }
+      await answerTerminalQuestion({
+        requestId,
+        answers,
+        cancelled,
+        readPending: () => readTerminalQuestion(sessionId),
+        // Enter and Escape switch what the TUI shows, which takes it longer than moving the cursor
+        sendKeys: (keys) => sendTerminalKeys(term.sockPath, keys, keys === '\r' || keys === '\x1b' ? 120 : 60),
+        sleep,
+      });
+      syncTerminalPendingQuestionBroadcast(sessionId, null);
+    } finally {
+      answeringSessions.delete(sessionId);
+    }
+  }
+
+  // A new session is not in the database before its first turn
+  const sessionFolders = () => [...acp.sessions.values()].map((s) => s.cwd).filter(Boolean).concat(listSessionFolders());
+
+  const routingPrompts = new Set(); // { sessionId, cancelled } of prompts still looking for their terminal or agent
+
+  async function cancelTurn(sessionId) {
+    const viaAcp = acp.cancelTurn(sessionId);
+    if (viaAcp.ok) return viaAcp;
+    if ((await terminalBridge.cancelTurn(sessionId)).ok) return { ok: true, via: 'terminal' };
+    const routing = [...routingPrompts].filter((route) => route.sessionId === sessionId);
+    if (routing.length === 0) return acp.cancelTurn(sessionId); // One may have reached the agent meanwhile
+    for (const route of routing) route.cancelled = true;
+    broadcast({ type: 'turn_completed', sessionId, stopReason: 'cancelled', usage: null, title: '', finalText: '' });
+    return { ok: true };
+  }
+
+  async function sendPrompt(sessionId, body) {
+    const text = String(body.text || '').trim();
+    const images = Array.isArray(body.images) ? body.images : [];
+    if (!text && images.length === 0) throw new HttpError(400, 'Prompt cannot be empty');
+    const route = { sessionId, cancelled: false };
+    routingPrompts.add(route);
+    const term = await terminalBridge.findTerminalForSession(sessionId, { fresh: true })
+      .finally(() => routingPrompts.delete(route));
+    if (route.cancelled) return { ok: true, sessionId, cancelled: true };
+
+    if (term?.state === 'synced' && !acp.getSessionState(sessionId)?.running) {
+      return sendPromptToTerminal(sessionId, term, text, images);
+    }
+    const conflict = term?.state !== 'synced' && terminalConflict(
+      term,
+      'terminal_not_bridged',
+      'This session is open in a terminal without live sync. Close that tab and open the session again with agy -c.',
+    );
+    if (conflict) throw conflict;
+
+    const meta = getConversationMeta(sessionId, acp.getLiveMap());
+    return acp.sendPrompt(sessionId, {
+      cwd: body.cwd || meta?.cwd,
+      text,
+      images,
+      modelId: body.modelId,
+      modeId: body.modeId,
+      thoughtLevel: body.thoughtLevel,
+    });
+  }
+
+  const promptsByClientId = new BoundedMap(256); // sessionId + clientId -> Promise<result>
+
+  /** A phone that missed the response repeats its request; the same `clientId` never sends a prompt twice. */
+  async function sendPromptOnce(sessionId, body) {
+    const { clientId } = body;
+    if (clientId === undefined || clientId === null) return sendPrompt(sessionId, body);
+    if (typeof clientId !== 'string' || !CLIENT_ID_RE.test(clientId)) {
+      throw new HttpError(400, 'Invalid clientId', { code: 'invalid_client_id' });
+    }
+    const key = `${sessionId}/${clientId}`;
+    const earlier = promptsByClientId.get(key);
+    if (earlier) return earlier;
+    const sending = sendPrompt(sessionId, body);
+    promptsByClientId.set(key, sending);
+    const forget = () => { if (promptsByClientId.get(key) === sending) promptsByClientId.delete(key); };
+    // Nothing was sent, or nobody knows: the retry decides
+    sending.then((result) => { if (result.cancelled) forget(); }, forget);
+    return sending;
+  }
+
+  async function handleRequest(req, res) {
+    const url = new URL(req.url || '/', 'https://localhost');
+    const pathname = url.pathname;
+    const method = req.method || 'GET';
+
+    if (method === 'GET' && pathname === '/healthz') {
+      return sendJson(res, 200, { ok: true, machineName: config.machineName, pid: process.pid });
+    }
+
+    if (!credentials.verify(req.headers.authorization)) {
+      return sendJson(res, 401, { error: 'Unauthorized' });
+    }
+
+    // The new token takes effect, and signs every other device out, once this phone first uses it
+    if (method === 'POST' && pathname === '/api/auth/rotate') {
+      return sendJson(res, 200, { token: credentials.beginRotation() });
+    }
+
+    if (method === 'GET' && pathname === '/api/status') {
+      const refresh = url.searchParams.get('refresh') === '1';
+      const usage = refresh ? await getAgyUsageFresh() : getAgyUsage(false);
+      const models = getAgyModels(); // The list rarely changes and renews itself after ten minutes
+      const customizations = getCustomizationsSummary();
+      return sendJson(res, 200, {
+        ok: true,
+        machineName: config.machineName,
+        endpoints: getNetworkEndpoints(config.port),
+        usage,
+        models,
+        customizations,
+        commands: getSlashCommands(),
+        pendingPermissions: acp.getPendingPermissions(),
+      });
+    }
+
+    if (method === 'GET' && pathname === '/api/sessions') {
+      const terminalMap = await terminalBridge.getTerminalStateMap();
+      const pendingQSet = new Set(lastPendingQuestionId.keys());
+      const items = listConversations({
+        query: url.searchParams.get('q') || '',
+        workspace: url.searchParams.get('workspace') || '',
+        status: url.searchParams.get('status') || '',
+        limit: url.searchParams.get('limit') || 60,
+        offset: url.searchParams.get('offset') || 0,
+      }, acp.getLiveMap(), terminalMap, unarchivedSet, pendingQSet);
+      return sendJson(res, 200, { sessions: items });
+    }
+
+    if (method === 'POST' && pathname === '/api/sessions') {
+      const body = await readJsonBody(req);
+      const created = await acp.createSession({
+        cwd: body.cwd,
+        modelId: body.modelId,
+        modeId: body.modeId,
+        thoughtLevel: body.thoughtLevel,
+      });
+      return sendJson(res, 201, { session: created });
+    }
+
+    const sessionMatch = pathname.match(/^\/api\/sessions\/([^/]+)(?:\/([a-z-]+))?$/);
+    if (sessionMatch && isConversationId(sessionMatch[1])) {
+      const [, sessionId, action] = sessionMatch;
+
+      if (!action && method === 'GET') {
+        const { state, meta, live, termInfo } = await readSessionState(sessionId);
+        const rev = commitSessionState(sessionId, state);
+        const cwd = live?.cwd || meta?.cwd || '';
+        const git = cwd ? await getGitSummary(cwd) : { isRepo: false };
+        const baseCommands = getSlashCommands(cwd);
+        const mergedCommands = [];
+        const seenCmds = new Set();
+        for (const c of [...(live?.availableCommands || []), ...baseCommands]) {
+          const key = String(c?.name || '').toLowerCase();
+          if (!key || seenCmds.has(key)) continue;
+          seenCmds.add(key);
+          mergedCommands.push({ name: c.name, description: c.description || '' });
+        }
+        watcher.watch(sessionId);
+        return sendJson(res, 200, {
+          rev,
+          meta: meta || {
+            id: sessionId,
+            title: live?.title || 'New session',
+            cwd,
+            workspaceName: cwd ? path.basename(cwd) : '',
+            status: live?.running ? 'running' : 'idle',
+            stepCount: state.messages.length,
+            updatedAt: new Date().toISOString(),
+            terminalState: termInfo?.state || 'none',
+            isActive: true,
+          },
+          live: {
+            ...(live || { sessionId, cwd }),
+            running: state.isRunning,
+            currentModeId: state.currentModeId,
+            currentModelId: state.currentModelId,
+            availableCommands: mergedCommands,
+            usage: state.usage,
+            plan: live?.plan.length > 0 ? live.plan : state.plan,
+            liveActivity: state.liveActivity,
+            queuedMessages: state.queuedMessages,
+            pendingQuestion: state.pendingQuestion,
+          },
+          git,
+          subagents: state.subagents,
+          backgroundTasks: state.backgroundTasks,
+          artifacts: state.artifacts,
+          messages: state.messages,
+          hasEarlierMessages: state.hasEarlierMessages,
+        }, { revalidate: true });
+      }
+
+      if (!action && method === 'DELETE') {
+        await removeConversation(sessionId);
+        return sendJson(res, 200, { ok: true });
+      }
+
+      if (action === 'prompt' && method === 'POST') {
+        return sendJson(res, 202, await sendPromptOnce(sessionId, await readJsonBody(req)));
+      }
+
+      if (action === 'unarchive' && method === 'POST') {
+        unarchivedSet.add(sessionId);
+        saveUnarchivedSet();
+        return sendJson(res, 200, { ok: true, isActive: true });
+      }
+
+      if (action === 'archive' && method === 'POST') {
+        const body = await readJsonBody(req);
+        unarchivedSet.delete(sessionId);
+        saveUnarchivedSet();
+        let closedTerminal = false;
+        if (body.closeTerminal) {
+          const resClose = await terminalBridge.closeTerminal(sessionId);
+          closedTerminal = Boolean(resClose?.ok);
+        }
+        await acp.release(sessionId);
+        return sendJson(res, 200, { ok: true, isActive: false, closedTerminal });
+      }
+
+      if (action === 'cancel' && method === 'POST') {
+        return sendJson(res, 200, await cancelTurn(sessionId));
+      }
+
+      if (action === 'queue-remove' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const messageId = String(body.id || '');
+        const removed = acp.removeQueuedMessage(sessionId, messageId);
+        const removedText = removed
+          ? removed.text
+          : await removeFromTerminalQueue(sessionId, messageId, String(body.text || '').trim());
+        return sendJson(res, 200, { ok: true, removedText });
+      }
+
+      if (action === 'queue-send-now' && method === 'POST') {
+        const viaAcp = await acp.sendQueuedNow(sessionId);
+        if (viaAcp.ok) return sendJson(res, 200, viaAcp);
+        const term = await terminalBridge.findTerminalForSession(sessionId);
+        if ((await currentTerminalQueue(sessionId, term)).length === 0) {
+          throw new HttpError(409, 'There is no queued message to send.', { code: 'queue_empty' });
+        }
+        requireNoDialog(sessionId, term);
+        // agy finishes its current step first; until then the messages stay in its queue, and so on the phone
+        await sendTerminalKeys(term.sockPath, '\x1bm', 0);
+        return sendJson(res, 200, { ok: true, via: 'terminal' });
+      }
+
+      if (action === 'question-answer' && method === 'POST') {
+        const body = await readJsonBody(req);
+        const requestId = String(body.requestId || '');
+        const cancelled = Boolean(body.cancelled);
+        const answers = Array.isArray(body.answers) ? body.answers : [];
+        if (acp.respondQuestion(requestId, answers, cancelled)) return sendJson(res, 200, { ok: true, via: 'acp' });
+        await answerInTerminal(sessionId, { requestId, answers, cancelled });
+        return sendJson(res, 200, { ok: true, via: 'terminal' });
+      }
+
+      if (action === 'config' && method === 'POST') {
+        const body = await readJsonBody(req);
+        await attachForConfig(sessionId, body);
+        let state = acp.getSessionState(sessionId);
+        if (body.modelId) state = await acp.setModel(sessionId, body.modelId);
+        if (body.modeId && body.modeId !== state.currentModeId) state = await acp.setMode(sessionId, body.modeId);
+        if (body.thoughtLevel) state = await acp.setConfigOption(sessionId, 'thought_level', body.thoughtLevel);
+        return sendJson(res, 200, { state });
+      }
+
+      if (action === 'attach' && method === 'POST') {
+        const body = await readJsonBody(req);
+        await attachForConfig(sessionId, body);
+        return sendJson(res, 200, { state: acp.getSessionState(sessionId) });
+      }
+
+      if (action === 'git' && method === 'GET') {
+        const meta = getConversationMeta(sessionId, acp.getLiveMap());
+        const live = acp.getSessionState(sessionId);
+        const cwd = live?.cwd || meta?.cwd || '';
+        const filePath = url.searchParams.get('file') || '';
+        const [summary, diff] = await Promise.all([getGitSummary(cwd, { fresh: true }), getGitDiff(cwd, filePath)]);
+        return sendJson(res, 200, { ...summary, diff: diff.diff });
+      }
+    }
+
+    const permMatch = pathname.match(/^\/api\/permissions\/([a-zA-Z0-9-]+)$/);
+    if (permMatch && method === 'POST') {
+      const body = await readJsonBody(req);
+      acp.respondPermission(permMatch[1], body.optionId, Boolean(body.cancelled));
+      return sendJson(res, 200, { ok: true });
+    }
+
+    if (method === 'GET' && pathname === '/api/workspaces') {
+      return sendJson(res, 200, { workspaces: listRecentWorkspaces(25) });
+    }
+
+    if (method === 'GET' && pathname === '/api/fs') {
+      const dir = url.searchParams.get('path') || '';
+      return sendJson(res, 200, browseDirectories(dir, sessionFolders));
+    }
+
+    if (method === 'POST' && pathname === '/api/fs/mkdir') {
+      const body = await readJsonBody(req);
+      const created = await createDirectory(body.parentPath || '', body.name || '', { gitInit: Boolean(body.gitInit), sessionFolders });
+      return sendJson(res, 201, created);
+    }
+
+    if (method === 'GET' && pathname === '/api/file-meta') {
+      const filePath = url.searchParams.get('path') || '';
+      const cwd = url.searchParams.get('cwd') || '';
+      const info = resolveSafeUserFile(filePath, cwd, sessionFolders);
+      if (!info) return sendJson(res, 404, { error: 'File not found' });
+      return sendJson(res, 200, info);
+    }
+
+    if ((method === 'GET' || method === 'HEAD') && pathname === '/api/file') {
+      const filePath = url.searchParams.get('path') || '';
+      const cwd = url.searchParams.get('cwd') || '';
+      const info = resolveSafeUserFile(filePath, cwd, sessionFolders);
+      if (!info) return sendJson(res, 404, { error: 'File not found' });
+
+      return sendFile(req, res, info);
+    }
+
+    return sendJson(res, 404, { error: 'Not found' });
+  }
+
+  const server = https.createServer({
+    key: config.tls.key,
+    cert: config.tls.cert,
+    minVersion: 'TLSv1.2',
+  }, async (req, res) => {
+    try {
+      await handleRequest(req, res);
+    } catch (err) {
+      // Once the response has started, the only honest signal left is to break the connection
+      if (res.headersSent) {
+        res.destroy();
+        return;
+      }
+      const { statusCode, message, code, details } = toHttpError(err);
+      await sendJson(res, statusCode, { error: message, code, details });
+    }
+  });
+
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 66_000;
+  server.requestTimeout = 0;
+
+  const wss = new WebSocketServer({
+    noServer: true,
+    maxPayload: MAX_WS_MESSAGE_BYTES,
+    perMessageDeflate: { zlibDeflateOptions: { level: 1 }, threshold: 8192 },
+  });
+
+  server.on('upgrade', (req, socket, head) => {
+    // Without a listener, a reset during the handshake would be an uncaught exception
+    socket.on('error', () => socket.destroy());
+    let authorized = false;
+    try {
+      const { pathname } = new URL(req.url, 'https://localhost');
+      authorized = pathname === '/ws' && credentials.verify(req.headers.authorization);
+    } catch {
+      // An unparsable request target is simply not authorized
+    }
+    if (!authorized) {
+      socket.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+      return;
+    }
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      wss.emit('connection', ws, req);
+    });
+  });
+
+  function watchFor(ws, { sessionId, delta, rev }) {
+    if (!isConversationId(sessionId)) return;
+    ws.watchedSessionId = sessionId;
+    ws.wantsDelta = delta === true;
+    ws.sentRev = null; // The session state revision this client holds; null until its first snapshot is ready
+    watcher.watch(sessionId);
+    if (!ws.wantsDelta) return;
+    startDeltas(ws, sessionId, rev).catch((err) => {
+      // A locked database, for example: the next change delivers the snapshot instead
+      ws.sentRev ??= 0;
+      console.error(`[grawd-daemon] snapshot of ${sessionId} failed: ${err.message}`);
+    });
+  }
+
+  function unwatchFor(ws, sessionId) {
+    if (ws.watchedSessionId === sessionId) ws.watchedSessionId = '';
+  }
+
+  wss.on('connection', (ws) => {
+    clients.add(ws);
+    // `close` follows every error, including malformed or oversized frames
+    ws.on('error', () => {});
+    ws.on('close', () => clients.delete(ws));
+    ws.on('message', (raw) => {
+      let msg;
+      try {
+        msg = JSON.parse(raw.toString('utf8'));
+      } catch {
+        return;
+      }
+      if (msg?.type === 'ping') ws.send(JSON.stringify({ type: 'pong', ts: Date.now() }));
+      else if (msg?.type === 'watch') watchFor(ws, msg);
+      else if (msg?.type === 'unwatch') unwatchFor(ws, msg.sessionId);
+    });
+    ws.send(JSON.stringify({
+      type: 'hello',
+      machineName: config.machineName,
+      pendingPermissions: acp.getPendingPermissions(),
+    }));
+  });
+
+  // Auto-watch all live synced terminal sessions so push notifications (ask_question, turn_completed)
+  // fire immediately and terminal focus/activity clears unread indicators on the phone in real time.
+  const lastOverviews = new BoundedMap(64); // sessionId -> JSON of what its viewers were told last
+
+  /** ACP streams a turn without its subagents and background tasks; those are only in agy's files. */
+  function streamOverviews() {
+    const watched = new Set([...clients].map((ws) => ws.watchedSessionId).filter((id) => id && acp.getSessionState(id)?.running));
+    for (const sessionId of watched) {
+      const overview = {
+        subagents: listSubagents(sessionId, acp.getLiveMap()),
+        backgroundTasks: listBackgroundTasks(sessionId),
+        artifacts: listSessionArtifacts(sessionId),
+      };
+      const json = JSON.stringify(overview);
+      if (json === lastOverviews.get(sessionId)) continue;
+      lastOverviews.set(sessionId, json);
+      sendTo([...clients].filter((ws) => ws.watchedSessionId === sessionId), { type: 'stream_overview', sessionId, ...overview });
+    }
+  }
+
+  const lastTerminalReadAt = new BoundedMap(256); // sessionId -> epoch ms
+  let lastSessionList = '';
+
+  /** Sessions also start, wait and end at the PC, where nothing else would tell the phone's session list. */
+  async function announceSessionListChange() {
+    const list = listConversations(
+      { limit: 60 }, acp.getLiveMap(), await terminalBridge.getTerminalStateMap(), unarchivedSet, new Set(lastPendingQuestionId.keys()),
+    );
+    // Not the order or the step count, which change all the time while an agent works
+    const current = JSON.stringify(list
+      .map((s) => [s.id, s.title, s.status, s.terminalState, s.isActive, s.hasPendingQuestion, s.hasError])
+      .sort(([a], [b]) => a.localeCompare(b)));
+    if (lastSessionList && current !== lastSessionList) broadcast({ type: 'sessions_changed' });
+    lastSessionList = current;
+  }
+
+  const autoWatchTimer = setInterval(async () => {
+    try {
+      const terms = await terminalBridge.listSyncedTerminals();
+      for (const t of terms) {
+        if (!t.conversationId) continue;
+        watcher.watch(t.conversationId);
+        await acp.release(t.conversationId);
+        const readAt = Number(t.lastReadAt || 0);
+        const prevReadAt = lastTerminalReadAt.get(t.conversationId) || 0;
+        if (readAt > prevReadAt) {
+          lastTerminalReadAt.set(t.conversationId, readAt);
+          if (prevReadAt > 0 || (Date.now() - readAt < 10_000)) {
+            broadcast({ type: 'session_read', sessionId: t.conversationId, readAt });
+          }
+        }
+      }
+      for (const { watchedSessionId } of clients) {
+        if (watchedSessionId) watcher.watch(watchedSessionId);
+      }
+      watcher.prune();
+      if (clients.size === 0 || !isDatabaseReadable()) return;
+      streamOverviews();
+      await announceSessionListChange();
+    } catch {
+      // Ignore transient socket errors
+    }
+  }, 2000);
+  autoWatchTimer.unref();
+
+  function close() {
+    clearInterval(autoWatchTimer);
+    stopFollowingConfig();
+    watcher.closeAll();
+    acp.closeAll();
+    closeConversationDb();
+    for (const ws of clients) ws.terminate();
+    wss.close();
+    server.close();
+    server.closeAllConnections();
+  }
+
+  return { server, acp, watcher, close };
+}
