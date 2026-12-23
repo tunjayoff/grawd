@@ -7,6 +7,7 @@ import { HttpError } from './errors.js';
 import { CONFIG_DIR } from './config.js';
 import { OwnTurns } from './own-turns.js';
 import { planFromToolCall } from './plan.js';
+import { askedArguments } from './tool-arguments.js';
 
 const IDLE_TIMEOUT_MS = 15 * 60 * 1000;
 const BYPASS_MODE = 'bypass';
@@ -660,12 +661,14 @@ export class AcpManager {
       }
     }
     const toolCall = params.toolCall || {};
+    const rawInput = askedArguments(toolCall.rawInput || toolCall.args);
+    const title = toolCall.title || toolCall.name || 'Permission required';
     const permission = {
       requestId: crypto.randomUUID(),
       sessionId: state.sessionId,
-      title: toolCall.title || toolCall.name || 'Permission required',
+      title: title === rawInput.CommandLine ? 'Run this command?' : title, // The command is shown below it anyway
       kind: toolCall.kind || 'execute',
-      rawInput: toolCall.rawInput || toolCall.args || {},
+      rawInput,
       options: options.map((o) => ({
         optionId: o.optionId,
         name: o.name || o.optionId,

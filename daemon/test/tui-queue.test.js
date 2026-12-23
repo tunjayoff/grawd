@@ -49,6 +49,7 @@ const SCREENS = {
   'answered, the turn is over': [`${COMMAND}\r\x1b[11A\x1b[J  ⎿  Interrupted\r\n${COMPOSER}${IDLE}`, [], false],
   'a second dialog after the first': [`${COMMAND}${TURN_GOES_ON}\r\x1b[5A\x1b[J${COMMAND}`, [], true],
   'the keys quoted in a reply': [`  ↑/↓ Navigate · enter Select\r\n${COMPOSER}${IDLE}`, [], false],
+  'the list of agents beside the chat': [`\x1b[23;1H                    │ ${RULE.slice(0, 40)}\r\n ? all keys · alt+] chat     │ ? for shortcuts`, [], true],
   'text above that scrolled away': [`${'line\r\n'.repeat(100)}${working(`▸ first${HINT}`)}${EDIT}`, ['first'], false],
 };
 
@@ -76,6 +77,8 @@ test('the screen follows the cursor', () => {
     'erase, delete and insert': [['abcdef\x1b[3G\x1b[2X\x1b[1P\x1b[1@'], ['ab  ef'.trimEnd()]],
     'a full-screen program leaves the screen as it was': [['main\x1b[?1049h\x1b[2J\x1b[Heditor', '\x1b[?1049l!'], ['main!']],
     'tabs back and forth': [['a\tb\x1b[2Zc'], ['c       b']],
+    'only a part of the screen scrolls': [['1\r\n2\r\n3\r\n4\r\n5\x1b[2;4r\x1b[4;1H\x1b[1S\x1b[;r\x1b[4;1Hx'], ['1', '3', '4', 'x', '5']],
+    'a line feed at the end of that part': [['1\r\n2\r\n3\r\n4\x1b[1;3r\x1b[3;1H\ny\x1b[1;1H\x1bM'], ['', '2', '3', '4']],
     'a smaller window keeps the cursor row': [['1\r\n2\r\n3', [2, COLS]], ['2', '3']],
   };
   for (const [name, [chunks, expected]] of Object.entries(cases)) {
@@ -92,7 +95,7 @@ function randomOutput(seed) {
   return Array.from({ length: 60 }, () => {
     if (random(20) === 0) return [1 + random(12), 1 + random(30)];
     return Array.from({ length: 5 }, () => (random(2) ? pieces[random(pieces.length)]
-      : `\x1b[${random(15)}${'ABCDEFGHJKLMPSTXZ@dfsu`ae'[random(25)]}`)).join('');
+      : `\x1b[${random(15)}${random(3) ? '' : `;${random(26)}`}${'ABCDEFGHJKLMPSTXZ@dfsu`aerr'[random(27)]}`)).join('');
   });
 }
 

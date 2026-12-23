@@ -102,6 +102,8 @@ data class PermissionRequest(
     val rawInput: Map<String, JsonElement> = emptyMap(),
     val options: List<PermissionOption> = emptyList(),
     val createdAt: String = "",
+    /** False when the workstation could not tell for certain what a terminal asks: then it can only be denied here. */
+    val isVerified: Boolean = true,
 )
 
 @Serializable

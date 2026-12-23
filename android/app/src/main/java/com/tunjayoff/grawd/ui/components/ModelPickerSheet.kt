@@ -11,25 +11,24 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -38,9 +37,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -49,6 +50,7 @@ import com.tunjayoff.grawd.data.ModelInfo
 import com.tunjayoff.grawd.ui.theme.LocalGrawdPalette
 import com.tunjayoff.grawd.ui.theme.LocalStrings
 import kotlin.math.roundToInt
+import kotlinx.coroutines.delay
 
 private val EFFORT_ORDER = listOf("Low", "Medium", "High", "XHigh")
 private val EFFORT_SUFFIX_REGEX = Regex("^(.+?)\\s*\\((Low|Medium|High|XHigh)\\)$", RegexOption.IGNORE_CASE)
@@ -88,6 +90,17 @@ private fun groupModelsByFamily(models: List<ModelInfo>): List<ModelFamily> {
     }
 }
 
+/** Family name and effort of a model, such as "Gemini Neon" and "High". */
+internal fun modelLabel(models: List<ModelInfo>, modelId: String): Pair<String, String> {
+    val name = models.firstOrNull { it.modelId == modelId }?.name?.trim() ?: return modelId to ""
+    val match = EFFORT_SUFFIX_REGEX.find(name) ?: return name to ""
+    return match.groupValues[1].trim() to match.groupValues[2].trim()
+}
+
+/**
+ * Tells the choice once the user has settled on it, at the latest when the sheet closes. Moving along the efforts passes
+ * others, and each change of a running session is a command of its own on the PC.
+ */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ModelEffortPickerSheet(
@@ -96,11 +109,53 @@ fun ModelEffortPickerSheet(
     onSelectModel: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
+    var chosen by remember(selectedModelId) { mutableStateOf(selectedModelId) }
+    var told by remember(selectedModelId) { mutableStateOf(selectedModelId) }
+    fun tell() {
+        if (chosen == told) return
+        told = chosen
+        onSelectModel(chosen)
+    }
+    fun close() {
+        tell()
+        onDismiss()
+    }
+    LaunchedEffect(chosen) {
+        delay(SETTLED_AFTER_MS)
+        tell()
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = ::close,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = LocalGrawdPalette.current.canvas,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            SheetHeader(LocalStrings.current.model)
+            ModelEffortList(models, chosen, onSelectModel = { chosen = it }, onDone = ::close)
+        }
+    }
+}
+
+private const val SETTLED_AFTER_MS = 900L
+
+/** The models by family. A tap on the chosen one opens its efforts; [onDone] follows a choice that has none. */
+@Composable
+internal fun ModelEffortList(
+    models: List<ModelInfo>,
+    selectedModelId: String,
+    onSelectModel: (String) -> Unit,
+    onDone: () -> Unit,
+) {
     val palette = LocalGrawdPalette.current
     val s = LocalStrings.current
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val families = remember(models) { groupModelsByFamily(models) }
-
     var activeModelId by remember(selectedModelId) { mutableStateOf(selectedModelId) }
     // Starts collapsed — effort track reveals only when the user taps a model
     var expandedFamily by remember { mutableStateOf<String?>(null) }
@@ -109,112 +164,96 @@ fun ModelEffortPickerSheet(
         families.firstNotNullOfOrNull { f -> f.variants.firstOrNull { it.modelId == activeModelId }?.effort }.orEmpty()
     }
 
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        containerColor = palette.canvas,
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(max = 480.dp)
+            .clip(RoundedCornerShape(18.dp))
+            .background(palette.surface),
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 20.dp)
-                .padding(bottom = 28.dp),
-        ) {
-            Text(
-                text = s.model,
-                style = MaterialTheme.typography.titleLarge,
-                color = palette.textPrimary,
-                modifier = Modifier.padding(bottom = 12.dp),
-            )
+        itemsIndexed(families, key = { _, family -> family.familyName }) { index, family ->
+            if (index > 0) SheetRowDivider()
+            val isSelected = family.variants.any { it.modelId == activeModelId }
+            val selectedVariant = family.variants.firstOrNull { it.modelId == activeModelId }
+            val isExpanded = expandedFamily == family.familyName && family.variants.size > 1
 
-            LazyColumn(
-                modifier = Modifier.fillMaxWidth().heightIn(max = 460.dp),
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(if (isSelected) palette.pill else Color.Transparent)
+                    .animateContentSize(),
             ) {
-                items(families, key = { it.familyName }) { family ->
-                    val isSelected = family.variants.any { it.modelId == activeModelId }
-                    val selectedVariant = family.variants.firstOrNull { it.modelId == activeModelId }
-                    val isExpanded = expandedFamily == family.familyName && family.variants.size > 1
-
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .animateContentSize(),
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
-                                .clickable {
-                                    if (family.variants.size <= 1) {
-                                        val single = family.variants.first()
-                                        activeModelId = single.modelId
-                                        onSelectModel(single.modelId)
-                                        onDismiss()
-                                    } else {
-                                        if (!isSelected) {
-                                            val chosen = family.variants.firstOrNull { it.effort.equals(activeEffort, ignoreCase = true) }
-                                                ?: family.variants.firstOrNull { it.effort.equals("High", ignoreCase = true) }
-                                                ?: family.variants.firstOrNull { it.effort.equals("Medium", ignoreCase = true) }
-                                                ?: family.variants.first()
-                                            activeModelId = chosen.modelId
-                                            onSelectModel(chosen.modelId)
-                                            expandedFamily = family.familyName
-                                        } else {
-                                            expandedFamily = if (isExpanded) null else family.familyName
-                                        }
-                                    }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .selectable(selected = isSelected, role = Role.RadioButton) {
+                            if (family.variants.size <= 1) {
+                                val single = family.variants.first()
+                                activeModelId = single.modelId
+                                onSelectModel(single.modelId)
+                                onDone()
+                            } else {
+                                if (!isSelected) {
+                                    val chosen = family.variants.firstOrNull { it.effort.equals(activeEffort, ignoreCase = true) }
+                                        ?: family.variants.firstOrNull { it.effort.equals("High", ignoreCase = true) }
+                                        ?: family.variants.firstOrNull { it.effort.equals("Medium", ignoreCase = true) }
+                                        ?: family.variants.first()
+                                    activeModelId = chosen.modelId
+                                    onSelectModel(chosen.modelId)
+                                    expandedFamily = family.familyName
+                                } else {
+                                    expandedFamily = if (isExpanded) null else family.familyName
                                 }
-                                .padding(horizontal = 4.dp, vertical = 14.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            Text(
-                                text = family.familyName,
-                                fontSize = 16.sp,
-                                fontWeight = if (isSelected) FontWeight.Medium else FontWeight.Normal,
-                                color = palette.textPrimary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f),
-                            )
-
-                            if (isSelected) {
-                                if (!isExpanded && selectedVariant != null && selectedVariant.effort.isNotBlank()) {
-                                    Text(
-                                        text = s.effortLabel(selectedVariant.effort),
-                                        fontSize = 14.sp,
-                                        color = palette.textSecondary,
-                                    )
-                                }
-                                Icon(
-                                    imageVector = Icons.Rounded.Check,
-                                    contentDescription = null,
-                                    tint = palette.textPrimary,
-                                    modifier = Modifier.size(18.dp),
-                                )
                             }
                         }
+                        .heightIn(min = 52.dp)
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        text = family.familyName,
+                        fontSize = 15.5.sp,
+                        fontWeight = if (isSelected) FontWeight.Medium else FontWeight.Normal,
+                        color = palette.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
 
-                        // Quiet slim effort scrubber — revealed only on tap, zero redundant labels
-                        AnimatedVisibility(visible = isExpanded) {
-                            val variants = family.variants
-                            val currentIdx = variants.indexOfFirst { it.modelId == activeModelId }.coerceAtLeast(0)
-                            SlimEffortScrubber(
-                                labels = variants.map { s.effortLabel(it.effort) },
-                                selectedIndex = currentIdx,
-                                onSelectIndex = { idx ->
-                                    val nextId = variants[idx].modelId
-                                    if (nextId != activeModelId) {
-                                        activeModelId = nextId
-                                        onSelectModel(nextId)
-                                    }
-                                },
-                                modifier = Modifier.padding(start = 6.dp, end = 6.dp, top = 2.dp, bottom = 14.dp),
+                    if (isSelected) {
+                        if (!isExpanded && selectedVariant != null && selectedVariant.effort.isNotBlank()) {
+                            Text(
+                                text = s.effortLabel(selectedVariant.effort),
+                                fontSize = 14.sp,
+                                color = palette.textSecondary,
                             )
                         }
-
-                        HorizontalDivider(color = palette.border.copy(alpha = 0.45f))
+                        Icon(
+                            imageVector = Icons.Rounded.Check,
+                            contentDescription = null,
+                            tint = palette.textPrimary,
+                            modifier = Modifier.size(18.dp),
+                        )
                     }
+                }
+
+                // Quiet slim effort scrubber — revealed only on tap, zero redundant labels
+                AnimatedVisibility(visible = isExpanded) {
+                    val variants = family.variants
+                    val currentIdx = variants.indexOfFirst { it.modelId == activeModelId }.coerceAtLeast(0)
+                    SlimEffortScrubber(
+                        labels = variants.map { s.effortLabel(it.effort) },
+                        selectedIndex = currentIdx,
+                        onSelectIndex = { idx ->
+                            val nextId = variants[idx].modelId
+                            if (nextId != activeModelId) {
+                                activeModelId = nextId
+                                onSelectModel(nextId)
+                            }
+                        },
+                        modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 14.dp),
+                    )
                 }
             }
         }

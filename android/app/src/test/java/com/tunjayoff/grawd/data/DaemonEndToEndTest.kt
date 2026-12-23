@@ -7,6 +7,7 @@ import com.tunjayoff.grawd.FakeKeystore
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
@@ -72,8 +73,10 @@ class DaemonEndToEndTest {
         assertEquals("model-b", chat.currentModelId)
 
         repo.sendPrompt("PERMISSIONS please")
-        for (title in listOf("first", "second")) {
-            val permission = eventually(title) { repo.pendingPermissions.value.firstOrNull { it.title == title } }
+        for (command in listOf("first", "second")) {
+            val permission = eventually(command) {
+                repo.pendingPermissions.value.firstOrNull { it.rawInput["CommandLine"] == JsonPrimitive(command) }
+            }
             assertEquals(sessionId, permission.sessionId)
             repo.respondToPermission(permission, "yes")
         }

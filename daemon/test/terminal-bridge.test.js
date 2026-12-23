@@ -61,6 +61,6 @@ describe('grawd-bridge.py', () => {
     assert.equal((await exchange('[]\n')).ok, false);
     assert.equal((await exchange('{"action":"info"')).ok, false, 'never finished');
     const info = await send({ action: 'info' });
-    assert.deepEqual([info.ok, info.protocol], [true, 2]);
+    assert.deepEqual([info.ok, info.protocol], [true, 3]);
   });
 });

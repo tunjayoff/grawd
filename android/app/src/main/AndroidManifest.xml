@@ -47,6 +47,10 @@
             android:foregroundServiceType="connectedDevice" />
 
         <receiver
+            android:name=".service.NotificationActionReceiver"
+            android:exported="false" />
+
+        <receiver
             android:name=".service.RestartReceiver"
             android:exported="false">
             <intent-filter>

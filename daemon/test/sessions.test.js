@@ -331,12 +331,12 @@ describe('permissions and questions (Y6)', () => {
     await prompt(id, 'PERMISSIONS');
     await waitFor(() => phone.of('permission_request').length === 2, 'both requests');
     const [first, second] = (await live(id)).pendingPermissions;
-    assert.deepEqual([first.title, second.title], ['first', 'second']);
+    assert.deepEqual([first, second].map((p) => [p.title, p.rawInput]), ['first', 'second'].map((c) => ['Run this command?', { CommandLine: c }]));
 
     assert.equal((await daemon.post(`/api/permissions/${first.requestId}`, { optionId: 'made-up' })).status, 400);
     assert.equal((await live(id)).pendingPermissions.length, 2);
     assert.equal((await daemon.post(`/api/permissions/${second.requestId}`, { optionId: 'no' })).status, 200);
-    assert.deepEqual((await live(id)).pendingPermissions.map((p) => p.title), ['first']);
+    assert.deepEqual((await live(id)).pendingPermissions.map((p) => p.rawInput.CommandLine), ['first']);
     assert.equal((await daemon.post(`/api/permissions/${second.requestId}`, { optionId: 'yes' })).status, 404, 'no double answer');
     await daemon.post(`/api/permissions/${first.requestId}`, { optionId: 'yes' });
     await phone.next('turn_completed');

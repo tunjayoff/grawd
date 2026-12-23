@@ -77,6 +77,24 @@ test('a malformed bridge request is rejected instead of being acknowledged', asy
   await child.exited;
 });
 
+test('Escape is sent in the form that agy has asked for', async () => {
+  for (const [screen, escape] of [['', '\x1b'], ['\x1b[>5u', '\x1b[27u'], ['\x1b[>5u\x1b[<1u', '\x1b']]) {
+    const id = crypto.randomUUID();
+    const inputLog = path.join(home, `${id}.log`);
+    const child = start('python3', [BRIDGE, FAKE_AGY, id, inputLog, `${screen}ready`]);
+    const bridge = new TerminalBridge();
+    const term = await waitFor(async () => {
+      const t = await bridge.findTerminalForSession(id);
+      return t?.screen?.[0] === 'ready' && t;
+    }, 'the terminal');
+    assert.equal((await bridge.cancelTurn(id)).ok, true);
+    await bridge.sendRawKeysToSocket(term.sockPath, '\x1b[A');
+    await waitFor(() => fs.readFileSync(inputLog, 'utf8') === `${escape}\x1b[A`, `Escape as ${JSON.stringify(escape)}`);
+    await bridge.sendRawKeys(id, 'quit');
+    await child.exited;
+  }
+});
+
 test('half a surrogate pair does not end the terminal', async () => {
   const bridge = new TerminalBridge();
   const { id, child, readInput } = await startBridged(bridge);

@@ -22,6 +22,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
@@ -94,7 +95,8 @@ data class UnsentDraft(
 sealed interface AppNotificationEvent {
     data class TurnCompleted(val sessionId: String, val title: String, val preview: String) : AppNotificationEvent
     data class TurnFailed(val sessionId: String, val title: String, val error: String) : AppNotificationEvent
-    data class PermissionNeeded(val permission: PermissionRequest) : AppNotificationEvent
+    /** [isReminder]: it was announced before, but another one of the session came first. */
+    data class PermissionNeeded(val permission: PermissionRequest, val isReminder: Boolean = false) : AppNotificationEvent
     data class QuestionNeeded(val question: PendingQuestion, val sessionTitle: String) : AppNotificationEvent
     data class ClearSession(val sessionId: String) : AppNotificationEvent
 }
@@ -551,7 +553,9 @@ class GrawdRepository(
         val unread = HashSet<String>()
         for (item in list) {
             val updatedMs = parseInstant(item.updatedAt)?.toEpochMilli() ?: 0L
-            val readInTerminal = item.terminalReadAt > 0L &&
+            // Having typed the prompt is not having seen what the agent asks since then
+            val isAsking = item.hasPendingPermission || item.hasPendingQuestion || _pendingPermissions.value.any { it.sessionId == item.id }
+            val readInTerminal = !isAsking && item.terminalReadAt > 0L &&
                 (updatedMs <= 0L || item.terminalReadAt >= updatedMs - 1500L)
             val prevSeen = settings.getSeenStepCount(item.id)
             if (readInTerminal) {
@@ -576,7 +580,7 @@ class GrawdRepository(
         clearAlerts(sessionId, wasUnread = settings.markRead(sessionId, stepCount))
     }
 
-    private fun titleOf(sessionId: String): String =
+    fun titleOf(sessionId: String): String =
         _sessions.value.firstOrNull { it.id == sessionId }?.title?.ifBlank { null }
             ?: _activeChat.value?.takeIf { it.sessionId == sessionId }?.title
             ?: "Grawd"
@@ -1149,6 +1153,23 @@ class GrawdRepository(
         }
     }
 
+    /**
+     * For an answer given in a notification, when the app may have just been started for it. Returns null when the
+     * workstation has accepted it, else what went wrong.
+     */
+    suspend fun sendFromNotification(send: suspend (ApiClient) -> Unit): String? = try {
+        if (connectionState.value !is ConnectionState.Connected) {
+            connect()
+            connectionState.first { it is ConnectionState.Connected || it is ConnectionState.Disconnected }
+        }
+        send(api)
+        null
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        explain(e)
+    }
+
     fun reportHomeError(message: String?) {
         _homeError.value = message
     }
@@ -1385,6 +1406,8 @@ class GrawdRepository(
                 _pendingPermissions.update { list -> list.filterNot { it.requestId == reqId } }
                 settings.settleRequest(requestKey(sessionId, reqId))
                 clearAlerts(sessionId)
+                _pendingPermissions.value.firstOrNull { it.sessionId == sessionId }
+                    ?.let { notify(sessionId, AppNotificationEvent.PermissionNeeded(it, isReminder = true)) }
             }
 
             "question_request" -> {

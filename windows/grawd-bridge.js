@@ -14,7 +14,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { AGY_PRESENCE_DIR, TERMINALS_DIR } from '../daemon/src/config.js';
 import { Screen } from './screen.js';
-import { extractQueued, isDialogOpen } from './tui-queue.js';
+import { extractQueued, isDialogOpen, showsLines } from './tui-queue.js';
 
 const PASTE_START = '\x1b[200~';
 const PASTE_END = '\x1b[201~';
@@ -26,8 +26,8 @@ const ALT_SCREEN_ENABLE = '\x1b[?1049h';
 const ALT_SCREEN_DISABLE = '\x1b[?1049l';
 // Modes agy or ConPTY may leave behind when the child is killed: win32-input, focus, paste, mouse, cursor
 const TERMINAL_RESET = '\x1b[?9001l\x1b[?1004l\x1b[?2004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?25h';
-// Lets the daemon tell this bridge apart from older ones that cut long requests off
-const PROTOCOL_VERSION = 2;
+// 2: long requests. 3: reports the screen, and types keys only while the expected lines are on it
+const PROTOCOL_VERSION = 3;
 const MAX_REQUEST_CHARS = 8 * 1024 * 1024 + 1024; // the limit of terminal-bridge.js plus the token
 const FORCE_KILL_AFTER_MS = 2500;
 const LOCK_SCAN_INTERVAL_MS = 1000;
@@ -47,6 +47,19 @@ function runDirect(agyBin, args) {
 
 // An escape sequence inside the text could end the paste and turn the remainder into live keystrokes
 const bracketedPaste = (text) => PASTE_START + text.replaceAll('\x1b', '') + PASTE_END;
+
+/**
+ * Node writes "\n" to a console as "\r\n". agy relies on a bare line feed that keeps the column, so it is replaced with
+ * the escape sequence for exactly that.
+ */
+function keepColumns() {
+  let last = '';
+  return (data) => {
+    const text = data.replace(/\n/g, (_, i) => ((i > 0 ? data[i - 1] : last) === '\r' ? '\n' : '\x1bD'));
+    last = data.at(-1) ?? last;
+    return text;
+  };
+}
 
 async function runBridged(agyBin, args, pty, native) {
   const { stdin, stdout } = process;
@@ -74,7 +87,8 @@ async function runBridged(agyBin, args, pty, native) {
   function send(data, settleMs = 0) {
     writes = writes.then(async () => {
       try {
-        child.write(data);
+        // With that protocol, a bare escape character is only the beginning of a key, and agy waits for the rest
+        child.write(data === '\x1b' && screen.reportsKeys ? '\x1b[27u' : data);
       } catch {
         return; // The child just exited
       }
@@ -82,6 +96,7 @@ async function runBridged(agyBin, args, pty, native) {
     });
   }
 
+  const toConsole = keepColumns();
   let lastOutputAt = 0;
   // In the middle of a redraw the screen looks as if the queue were empty
   async function redrawn() {
@@ -96,7 +111,7 @@ async function runBridged(agyBin, args, pty, native) {
     const altOn = data.lastIndexOf(ALT_SCREEN_ENABLE);
     const altOff = data.lastIndexOf(ALT_SCREEN_DISABLE);
     if (altOn !== altOff) childInAltScreen = altOn > altOff;
-    stdout.write(data);
+    stdout.write(toConsole(data));
   });
 
   stdin.setRawMode(true);
@@ -170,6 +185,7 @@ async function runBridged(agyBin, args, pty, native) {
       args,
       queuedMessages: extractQueued(screen.lines()),
       approvalOpen: isDialogOpen(screen.lines()),
+      screen: screen.lines(),
       focused,
       lastReadAt,
     };
@@ -189,6 +205,9 @@ async function runBridged(agyBin, args, pty, native) {
       return { ...response, cancelled: true };
     }
     if (action === 'send_keys') {
+      if (!showsLines(response.screen, Array.isArray(req.expect) ? req.expect : [])) {
+        return { ...response, ok: false, error: 'screen_changed' };
+      }
       const keys = String(req.keys || '');
       if (keys) send(keys);
     } else if (action === 'close') {

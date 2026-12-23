@@ -46,7 +46,7 @@ import com.tunjayoff.grawd.ui.components.ChatComposer
 import com.tunjayoff.grawd.ui.components.ChatDraft
 import com.tunjayoff.grawd.ui.components.MarkdownView
 import com.tunjayoff.grawd.ui.components.PairingConfirmDialog
-import com.tunjayoff.grawd.ui.components.PermissionCard
+import com.tunjayoff.grawd.ui.components.PermissionDockPanel
 import com.tunjayoff.grawd.ui.components.QuestionDockPanel
 import com.tunjayoff.grawd.ui.components.StreamingMarkdownView
 import com.tunjayoff.grawd.ui.components.permissionDetails
@@ -156,13 +156,13 @@ class CardsTest {
         )
         var responding by mutableStateOf(false)
         val chosen = mutableListOf<String>()
-        show { PermissionCard(request, onSelect = { chosen += it }, onCancel = {}, waitingCount = 2, isResponding = responding) }
+        show { PermissionDockPanel(request, onSelect = { chosen += it }, onCancel = {}, waitingCount = 2, isResponding = responding) }
         compose.onNodeWithText(EnglishStrings.approvalsWaiting(2)).assertIsDisplayed()
-        compose.onNodeWithText("Deny it").performClick()
+        compose.onNodeWithText(EnglishStrings.deny).performClick()
         assertEquals(listOf("no"), chosen)
         responding = true
         compose.waitForIdle()
-        compose.onNodeWithText("Allow once").assertIsNotEnabled().performClick()
+        compose.onNodeWithText(EnglishStrings.allow).assertIsNotEnabled().performClick()
         assertEquals(listOf("no"), chosen)
     }
 
@@ -175,11 +175,45 @@ class CardsTest {
             rawInput = mapOf("CommandLine" to JsonPrimitive((1..40).joinToString("\n") { "step $it" })),
             options = listOf(PermissionOption("yes", "Allow once"), PermissionOption("no", "Deny it", "reject_once")),
         )
-        show { Box(Modifier.height(240.dp)) { PermissionCard(request, onSelect = {}, onCancel = {}) } }
-        for (name in listOf("Allow once", "Deny it")) {
+        show { Box(Modifier.height(240.dp)) { PermissionDockPanel(request, onSelect = {}, onCancel = {}) } }
+        for (name in listOf(EnglishStrings.allow, EnglishStrings.deny)) {
             compose.onNodeWithText(name).assertIsDisplayed().assertHeightIsAtLeast(40.dp)
         }
         compose.onNodeWithText("Run").assertIsDisplayed()
+    }
+
+    @Test
+    fun `lasting answers are kept apart from the answer to this request`() {
+        val request = PermissionRequest(
+            requestId = "1",
+            title = "Run this command?",
+            options = listOf(
+                PermissionOption("1", "Yes, run command", "allow_once"),
+                PermissionOption("2", "Yes, and always allow in this conversation for commands that start with 'touch'", "allow_always"),
+                PermissionOption("3", "Yes, and always allow for commands that start with 'touch' (Persist to settings.json)", "allow_always"),
+                PermissionOption("4", "Yes, and always allow non-workspace access", "allow_always"),
+                PermissionOption("5", "No, cancel", "reject_once"),
+            ),
+        )
+        val chosen = mutableListOf<String>()
+        show { PermissionDockPanel(request, onSelect = { chosen += it }, onCancel = {}) }
+        compose.onNodeWithText("Always allow: touch").assertDoesNotExist()
+        compose.onNodeWithText(EnglishStrings.rememberAnswer).performClick()
+        for (label in listOf("Allow", "Always allow in this session: touch", "Always allow: touch", "Yes, and always allow non-workspace access", "Deny")) {
+            compose.onNodeWithText(label).performClick()
+        }
+        assertEquals(listOf("1", "2", "3", "4", "5"), chosen)
+        assertEquals("Bu oturumda hep izin ver: touch", TurkishStrings.lastingAnswer(request.options[1].name))
+        assertEquals("Her zaman reddet: a/b", TurkishStrings.lastingAnswer("No, and always deny tool 'a/b' (Persist to settings.json)"))
+    }
+
+    @Test
+    fun `a request that could not be verified says where to allow it`() {
+        val request = PermissionRequest(requestId = "1", title = "Run", options = listOf(PermissionOption("2", "No, cancel", "reject_once")), isVerified = false)
+        show { PermissionDockPanel(request, onSelect = {}, onCancel = {}) }
+        compose.onNodeWithText(EnglishStrings.allowOnPcOnly).assertIsDisplayed()
+        compose.onNodeWithText(EnglishStrings.allow).assertDoesNotExist()
+        compose.onNodeWithText(EnglishStrings.deny).assertIsDisplayed()
     }
 
     @Composable

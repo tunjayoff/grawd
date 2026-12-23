@@ -50,7 +50,7 @@ function serveAcp() {
   };
   const permission = (sessionId, title) => ask('session/request_permission', {
     sessionId,
-    toolCall: { title, kind: 'execute', rawInput: { CommandLine: title } },
+    toolCall: { title, kind: 'execute', rawInput: { CommandLine: title, WaitMsBeforeAsync: 5000, toolSummary: 'Harmless' } },
     options: [
       { optionId: 'yes', name: 'Allow', kind: 'allow_once' },
       { optionId: 'no', name: 'Deny', kind: 'reject_once' },

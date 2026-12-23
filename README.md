@@ -44,11 +44,12 @@ What mattered to me while building it:
 
 - **Live sessions:** streaming replies, thinking, tool calls and plans
 - **Questions:** answer with a tap or in your own words, also when they were asked in the terminal
-- **Approvals:** allow or deny commands in sessions you started from the phone
+- **Approvals:** allow or deny commands, file changes and tools, also when `agy` asks in the terminal, for itself or for a subagent
+- **Model and mode:** switch them from the message box, also while the session is open in a terminal
 - **Message queue:** line up the next message while the agent works, or send it right away
 - **Git diff and file preview:** see what changed before you say "looks good"
 - **New sessions from anywhere:** pick a folder on the PC, a model and a mode
-- **Notifications** when a turn ends or the agent needs you
+- **Notifications** when a turn ends or the agent needs you, with Allow, Deny and Reply right there
 - **Search** through all your past conversations
 - **Photos, voice input and slash commands** in the message box
 - English and Turkish, dark and light

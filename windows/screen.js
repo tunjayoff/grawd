@@ -19,8 +19,10 @@ export class Screen {
     this.row = 0;
     this.col = 0;
     this.saved = [0, 0];
+    [this.top, this.bottom] = [0, this.rows]; // The rows that scroll, without the last of these two
     this.mainCells = null; // The normal screen while a full-screen program covers it
     this.pending = '';
+    this.reportsKeys = false; // Whether agy asked for the keyboard protocol of kitty
   }
 
   #blanks(count) {
@@ -35,6 +37,7 @@ export class Screen {
     const surplus = Math.max(0, this.row + 1 - Math.max(1, rows));
     this.rows = Math.max(1, rows);
     this.cols = Math.max(1, cols);
+    [this.top, this.bottom] = [0, this.rows];
     const fit = (cells) => [
       ...cells.slice(surplus).map((row) => [...row, ...Array(this.cols).fill(' ')].slice(0, this.cols)),
       ...this.#blanks(this.rows),
@@ -70,12 +73,16 @@ export class Screen {
   }
 
   #lineFeed() {
-    if (this.row < this.rows - 1) {
-      this.row += 1;
-    } else {
-      this.cells.push(...this.#blanks(1));
-      this.cells.shift();
-    }
+    if (this.row === this.bottom - 1) this.#scroll(this.top, 1);
+    else if (this.row < this.rows - 1) this.row += 1;
+  }
+
+  /** Moves the rows from `top` to the end of the scrolling area up, or down if `count` is negative. */
+  #scroll(top, count) {
+    const area = this.cells.slice(top, this.bottom);
+    const blanks = this.#blanks(Math.min(Math.abs(count), area.length));
+    const kept = area.length - blanks.length;
+    this.cells.splice(top, area.length, ...(count > 0 ? [...area.slice(blanks.length), ...blanks] : [...blanks, ...area.slice(0, kept)]));
   }
 
   #print(text) {
@@ -107,12 +114,8 @@ export class Screen {
 
   #escape(final) {
     if (final === 'M') {
-      if (this.row > 0) {
-        this.row -= 1;
-      } else {
-        this.cells.unshift(...this.#blanks(1));
-        this.cells.pop();
-      }
+      if (this.row === this.top) this.#scroll(this.top, -1);
+      else if (this.row > 0) this.row -= 1;
     } else if (final === 'D') {
       this.#lineFeed();
     } else if (final === 'E') {
@@ -126,6 +129,7 @@ export class Screen {
       this.cells = this.#blanks(this.rows);
       this.mainCells = null;
       this.saved = [0, 0];
+      [this.top, this.bottom] = [0, this.rows];
       this.#move(0, 0);
     }
   }
@@ -138,6 +142,7 @@ export class Screen {
   #csi(params, final) {
     if (/^[?<=>]/.test(params)) {
       if (['?1049', '?1047', '?47'].includes(params) && 'hl'.includes(final)) this.#fullScreen(final === 'h');
+      else if (final === 'u' && /^[<>]/.test(params)) this.reportsKeys = params.startsWith('>');
       return;
     }
     const numbers = params.split(';').map((n) => (/^\d+$/.test(n) ? Number(n) : 0));
@@ -177,12 +182,16 @@ export class Screen {
       cells[row] = [...line.slice(0, col), ...line.slice(col + count), ...Array(cols).fill(' ')].slice(0, cols);
     } else if (final === '@') {
       cells[row] = [...line.slice(0, col), ...Array(Math.min(count, cols)).fill(' '), ...line.slice(col)].slice(0, cols);
-    } else if ('LMST'.includes(final)) {
-      const top = 'LM'.includes(final) ? row : 0;
-      const shifted = Math.min(count, this.rows - top);
-      const area = cells.splice(top, Infinity);
-      const blanks = this.#blanks(shifted);
-      cells.push(...('LT'.includes(final) ? [...blanks, ...area.slice(0, -shifted)] : [...area.slice(shifted), ...blanks]));
+    } else if ('ST'.includes(final)) {
+      this.#scroll(this.top, final === 'S' ? count : -count);
+    } else if ('LM'.includes(final)) {
+      if (row >= this.top && row < this.bottom) this.#scroll(row, final === 'M' ? count : -count);
+    } else if (final === 'r') {
+      const [top, bottom] = [count - 1, Math.min(numbers[1] || this.rows, this.rows)];
+      if (bottom - top > 1) {
+        [this.top, this.bottom] = [top, bottom];
+        this.#move(0, 0);
+      }
     }
   }
 

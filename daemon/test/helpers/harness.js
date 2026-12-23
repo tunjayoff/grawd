@@ -7,6 +7,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as sleep } from 'node:timers/promises';
 import WebSocket from 'ws';
+import { showsLines } from '../../../windows/tui-queue.js';
 import { home } from './env.js';
 
 const { AGY_BRAIN_DIR, AGY_DATA_DIR, AGY_DB_PATH, CONFIG_DIR, loadOrCreateConfig } = await import('../../src/config.js');
@@ -124,14 +125,15 @@ export function liveAgents() {
 /**
  * Speaks the grawd-bridge.py socket protocol for one open terminal and records what it was told to type.
  * `reply(request)` replaces the answer to anything but `info`; returning null hangs up without one.
+ * With `screen` it is a bridge of protocol 3: it shows these lines, and types keys only while `expect` is among them.
  */
-export async function openFakeTerminal(conversationId, { queuedMessages = [], approvalOpen = false, onKeys, reply } = {}) {
+export async function openFakeTerminal(conversationId, { queuedMessages = [], approvalOpen = false, screen, args = [], onKeys, reply } = {}) {
   const dir = path.join(CONFIG_DIR, 'terminals');
   fs.mkdirSync(dir, { recursive: true });
   // The daemon ignores sockets whose name is not a live process id
   const sockPath = path.join(dir, `${process.pid}.sock`);
   fs.rmSync(sockPath, { force: true });
-  const terminal = { keys: [], prompts: [], queuedMessages, approvalOpen, reply };
+  const terminal = { keys: [], prompts: [], queuedMessages, approvalOpen, screen, reply };
   const server = net.createServer((conn) => {
     let buf = '';
     conn.setEncoding('utf8');
@@ -139,7 +141,8 @@ export async function openFakeTerminal(conversationId, { queuedMessages = [], ap
       buf += chunk;
       if (!buf.includes('\n')) return;
       const req = JSON.parse(buf);
-      if (req.action === 'send_keys') {
+      const isExpected = !terminal.screen || showsLines(terminal.screen, req.expect ?? []);
+      if (req.action === 'send_keys' && isExpected) {
         terminal.keys.push(req.keys);
         onKeys?.(terminal);
       }
@@ -148,8 +151,9 @@ export async function openFakeTerminal(conversationId, { queuedMessages = [], ap
       const answer = req.action === 'info' ? undefined : terminal.reply?.(req);
       if (answer === null) return conn.destroy();
       conn.end(JSON.stringify(answer ?? {
-        ok: true, protocol: 2, pid: process.pid, cwd: home, conversationId, args: [], queuedMessages: terminal.queuedMessages,
-        approvalOpen: terminal.approvalOpen,
+        ok: isExpected, error: isExpected ? undefined : 'screen_changed', protocol: terminal.screen ? 3 : 2, pid: process.pid,
+        cwd: home, conversationId, args, queuedMessages: terminal.queuedMessages, approvalOpen: terminal.approvalOpen, screen: terminal.screen,
+        lastReadAt: terminal.lastReadAt,
       }) + '\n');
     });
   });

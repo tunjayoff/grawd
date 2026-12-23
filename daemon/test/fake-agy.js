@@ -19,8 +19,18 @@ function lockLikeAgy(filePath) {
   if (!LockFileEx(handle, EXCLUSIVE_NO_WAIT, 0, 1, 0, Buffer.alloc(32))) throw new Error('lock is already held');
 }
 
+/** As agy does: a line feed only moves the cursor down. Node would write a carriage return as well. */
+function keepLineFeeds() {
+  const kernel32 = koffi.load('kernel32.dll');
+  const handle = kernel32.func('intptr __stdcall GetStdHandle(int32)')(-11);
+  const mode = [0];
+  kernel32.func('int __stdcall GetConsoleMode(intptr, _Out_ uint32 *)')(handle, mode);
+  kernel32.func('int __stdcall SetConsoleMode(intptr, uint32)')(handle, mode[0] | 0x4 | 0x8);
+}
+
 const record = (entry) => fs.appendFileSync(recordFile, `${JSON.stringify(entry)}\n`);
 process.stdin.setRawMode(true);
+keepLineFeeds();
 process.stdout.write('\x1b[?2004h\x1b[?1004hfake agy ready\r\n');
 record({ size: [process.stdout.columns, process.stdout.rows] });
 process.stdout.on('resize', () => record({ size: [process.stdout.columns, process.stdout.rows] }));
@@ -28,5 +38,6 @@ process.stdin.setEncoding('utf8');
 process.stdin.on('data', (input) => {
   record({ input });
   if (input.includes('queue')) process.stdout.write('\r\n▸ queued message (alt+m to send immediately)\r\n');
+  if (input.includes('stairs')) fs.writeSync(1, '\r\none\ntwo\x1b[1A\r\nup\r\n');
   if (input.includes('\x04')) process.exit(7);
 });

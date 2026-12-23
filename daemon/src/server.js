@@ -50,8 +50,11 @@ import {
   warmSystemCaches,
 } from './system.js';
 import { AcpManager } from './acp-manager.js';
-import { TerminalBridge } from './terminal-bridge.js';
+import { TerminalBridge, detectModeFromCmdline } from './terminal-bridge.js';
+import { TerminalApprovals } from './terminal-approvals.js';
+import { configureTerminal } from './terminal-config.js';
 import { answerTerminalQuestion } from './terminal-question.js';
+import { isOrchestrator, readStatusRow } from './terminal-screen.js';
 
 const MAX_BODY_BYTES = 16 * 1024 * 1024; // Allow image attachments up to 16MB
 const MAX_DISCARDED_BYTES = 8 * MAX_BODY_BYTES;
@@ -251,14 +254,63 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
     return fromPhone.map(({ id, text, imageCount }) => ({ id, text, imageCount }));
   }
 
+  /** The tool calls that the agent of this session, or its running subagents, have made last. */
+  function readLastCalls(sessionId, ofSubagents) {
+    if (ofSubagents) {
+      return listSubagents(sessionId, acp.getLiveMap())
+        .filter((agent) => agent.status === 'running' && !agent.killed)
+        .flatMap((agent) => readLastCalls(agent.id, false).map((call) => ({ ...call, agentId: agent.id, agentTitle: agent.title })));
+    }
+    const messages = readTranscriptMessages(sessionId, { isRunning: true });
+    const last = messages.findLast((m) => m.role === 'user' || m.toolCalls?.length > 0);
+    return (last?.toolCalls ?? []).map(({ id, name, args }) => ({ id, name, args }));
+  }
+
+  const terminalApprovals = new TerminalApprovals({ bridge: terminalBridge, broadcast, readCalls: readLastCalls, sleep });
+  const pendingPermissions = () => [...acp.getPendingPermissions(), ...terminalApprovals.list()];
+
+  /** Mode and model as the terminal shows them. Whether agy skips all permissions is not among that. */
+  function readTerminalConfig(sessionId, term) {
+    const models = getAgyModels();
+    const shown = term?.screen ? readStatusRow(term.screen, models) : null;
+    const isOne = (modelId) => isOrchestrator(models.find((m) => m.modelId === modelId));
+    const chosen = chosenModels.get(sessionId);
+    return {
+      modeId: term?.mode === 'bypass' ? 'bypass' : shown?.modeId || term?.mode || '',
+      modelId: isOne(shown?.modelId) && isOne(chosen) ? chosen : shown?.modelId || '',
+    };
+  }
+
+  const chosenModels = new BoundedMap(256); // sessionId -> the model that the phone has last set in its terminal
+  const lastTerminalConfig = new BoundedMap(256); // sessionId -> json string
+
+  function publishTerminalConfig(sessionId, term) {
+    const { modeId, modelId } = readTerminalConfig(sessionId, term);
+    const state = { sessionId, cwd: term.cwd, currentModeId: modeId, currentModelId: modelId };
+    const json = JSON.stringify(state);
+    if (modeId && json !== lastTerminalConfig.get(sessionId)) {
+      lastTerminalConfig.set(sessionId, json);
+      broadcast({ type: 'session_config', sessionId, state });
+    }
+    return state;
+  }
+
+  /** What only the screen of a terminal tells: approvals, mode and model. */
+  function syncTerminalScreen(sessionId, term) {
+    terminalApprovals.sync(sessionId, term);
+    publishTerminalConfig(sessionId, term);
+  }
+
   const lastBroadcastQueueSig = new BoundedMap(256); // sessionId -> json string
   const lastPendingQuestionId = new Map(); // sessionId -> requestId
+  const questionAskedAt = new Map(); // sessionId -> epoch ms
 
   function syncTerminalPendingQuestionBroadcast(sessionId, pendingQuestion, metaTitle = '') {
     const prevId = lastPendingQuestionId.get(sessionId) || '';
     const nextId = pendingQuestion?.requestId || '';
     if (nextId && nextId !== prevId) {
       lastPendingQuestionId.set(sessionId, nextId);
+      questionAskedAt.set(sessionId, Date.now());
       broadcast({
         type: 'question_request',
         sessionId,
@@ -284,6 +336,7 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
     const meta = getConversationMeta(sessionId, acp.getLiveMap(), terminalMap, unarchivedSet);
     const live = acp.getSessionState(sessionId);
     const isRunning = Boolean(live?.running) || meta?.status === 'running';
+    const terminalConfig = readTerminalConfig(sessionId, termInfo);
     // Nothing below waits for I/O, so of two simultaneous readers the one with the older state also commits first
     const messages = readTranscriptMessages(sessionId, { isRunning });
     const queuedMessages = await resolveQueuedMessages(sessionId, messages, isRunning, termInfo || {});
@@ -304,11 +357,11 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
       backgroundTasks: listBackgroundTasks(sessionId),
       subagents: listSubagents(sessionId, acp.getLiveMap()),
       artifacts: listSessionArtifacts(sessionId),
-      pendingApproval: live?.pendingPermissions[0] || null,
+      pendingApproval: live?.pendingPermissions[0] || terminalApprovals.find(sessionId),
       pendingQuestion: live?.pendingQuestion || extractPendingQuestion(messages, isRunning, sessionId),
       usage: live?.usage || extractLastContextUsage(messages),
-      currentModelId: live?.currentModelId || extractLastModel(messages) || '',
-      currentModeId: termInfo?.mode || live?.currentModeId || readAgyDefaultSettings().defaultMode || 'default',
+      currentModelId: terminalConfig.modelId || live?.currentModelId || extractLastModel(messages) || '',
+      currentModeId: terminalConfig.modeId || live?.currentModeId || readAgyDefaultSettings().defaultMode || 'default',
       hasError: Boolean(meta?.hasError),
     };
     return { state, meta, live, termInfo };
@@ -382,7 +435,9 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
     },
     onRunningTick: async (sessionId) => {
       if (acp.getSessionState(sessionId)?.attached) return;
-      const queuedMessages = await resolveQueuedMessages(sessionId, [], true);
+      const term = await terminalBridge.findTerminalForSession(sessionId);
+      if (term?.state === 'synced') syncTerminalScreen(sessionId, term);
+      const queuedMessages = await resolveQueuedMessages(sessionId, [], true, term || {});
       const sig = JSON.stringify(queuedMessages);
       if (sig === (lastBroadcastQueueSig.get(sessionId) || '[]')) return;
       lastBroadcastQueueSig.set(sessionId, sig);
@@ -526,6 +581,42 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
     if (conflict) throw conflict;
   }
 
+  const configuring = new Map(); // sessionId -> Promise of the change that is typed last
+
+  /** The changes of one terminal follow each other: their keys must not mix. */
+  function configureInTerminal(sessionId, term, body) {
+    const change = (configuring.get(sessionId) ?? Promise.resolve()).then(async () => {
+      if (!term.screen) {
+        throw new HttpError(409, 'This terminal tab was opened with an older version of Grawd. Close it and open the session again with agy -c.', {
+          code: 'terminal_tab_outdated',
+        });
+      }
+      if (body.modeId && body.modeId !== term.mode && [body.modeId, term.mode].includes('bypass')) {
+        throw new HttpError(409, 'Skipping permissions is decided when agy starts. Open the session again on the PC, with or without --dangerously-skip-permissions.', {
+          code: 'bypass_in_terminal',
+        });
+      }
+      const current = await terminalBridge.readScreen(term.sockPath);
+      requireNoDialog(sessionId, { ...term, approvalOpen: current?.approvalOpen });
+      await configureTerminal({
+        sockPath: term.sockPath,
+        bridge: terminalBridge,
+        models: getAgyModels(),
+        modeId: body.modeId === 'bypass' ? undefined : body.modeId,
+        modelId: body.modelId,
+        sleep,
+      });
+      if (body.modelId) chosenModels.set(sessionId, body.modelId);
+      const screen = (await terminalBridge.readScreen(term.sockPath))?.lines ?? term.screen;
+      return publishTerminalConfig(sessionId, { ...term, screen });
+    });
+    const settled = change.catch(() => {}).then(() => {
+      if (configuring.get(sessionId) === settled) configuring.delete(sessionId);
+    });
+    configuring.set(sessionId, settled);
+    return change;
+  }
+
   async function attachForConfig(sessionId, body) {
     if (!acp.getSessionState(sessionId)?.running) {
       await requireNoTerminal(
@@ -548,7 +639,7 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
     watcher.unwatch(sessionId);
     forgetConversation(sessionId);
     revisions.forget(sessionId);
-    for (const map of [terminalQueuedBySession, terminalQueueSuppressTuiUntil, lastBroadcastQueueSig, lastPendingQuestionId]) {
+    for (const map of [terminalQueuedBySession, terminalQueueSuppressTuiUntil, lastBroadcastQueueSig, lastPendingQuestionId, questionAskedAt]) {
       map.delete(sessionId);
     }
     if (unarchivedSet.delete(sessionId)) saveUnarchivedSet();
@@ -679,7 +770,7 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
         models,
         customizations,
         commands: getSlashCommands(),
-        pendingPermissions: acp.getPendingPermissions(),
+        pendingPermissions: pendingPermissions(),
       });
     }
 
@@ -692,7 +783,7 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
         status: url.searchParams.get('status') || '',
         limit: url.searchParams.get('limit') || 60,
         offset: url.searchParams.get('offset') || 0,
-      }, acp.getLiveMap(), terminalMap, unarchivedSet, pendingQSet);
+      }, acp.getLiveMap(), terminalMap, unarchivedSet, pendingQSet, terminalApprovals.sessionIds);
       return sendJson(res, 200, { sessions: items });
     }
 
@@ -750,6 +841,8 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
             liveActivity: state.liveActivity,
             queuedMessages: state.queuedMessages,
             pendingQuestion: state.pendingQuestion,
+            // The phone drops every approval of this session that is missing here
+            pendingPermissions: pendingPermissions().filter((permission) => permission.sessionId === sessionId),
           },
           git,
           subagents: state.subagents,
@@ -827,6 +920,10 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
 
       if (action === 'config' && method === 'POST') {
         const body = await readJsonBody(req);
+        const term = await terminalBridge.findTerminalForSession(sessionId, { fresh: true });
+        if (term?.state === 'synced' && !acp.getSessionState(sessionId)?.running) {
+          return sendJson(res, 200, { state: await configureInTerminal(sessionId, term, body) });
+        }
         await attachForConfig(sessionId, body);
         let state = acp.getSessionState(sessionId);
         if (body.modelId) state = await acp.setModel(sessionId, body.modelId);
@@ -854,7 +951,8 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
     const permMatch = pathname.match(/^\/api\/permissions\/([a-zA-Z0-9-]+)$/);
     if (permMatch && method === 'POST') {
       const body = await readJsonBody(req);
-      acp.respondPermission(permMatch[1], body.optionId, Boolean(body.cancelled));
+      if (terminalApprovals.has(permMatch[1])) await terminalApprovals.respond(permMatch[1], body.optionId, Boolean(body.cancelled));
+      else acp.respondPermission(permMatch[1], body.optionId, Boolean(body.cancelled));
       return sendJson(res, 200, { ok: true });
     }
 
@@ -977,7 +1075,7 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
     ws.send(JSON.stringify({
       type: 'hello',
       machineName: config.machineName,
-      pendingPermissions: acp.getPendingPermissions(),
+      pendingPermissions: pendingPermissions(),
     }));
   });
 
@@ -1008,10 +1106,11 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
   async function announceSessionListChange() {
     const list = listConversations(
       { limit: 60 }, acp.getLiveMap(), await terminalBridge.getTerminalStateMap(), unarchivedSet, new Set(lastPendingQuestionId.keys()),
+      terminalApprovals.sessionIds,
     );
     // Not the order or the step count, which change all the time while an agent works
     const current = JSON.stringify(list
-      .map((s) => [s.id, s.title, s.status, s.terminalState, s.isActive, s.hasPendingQuestion, s.hasError])
+      .map((s) => [s.id, s.title, s.status, s.terminalState, s.isActive, s.hasPendingQuestion, s.hasPendingPermission, s.hasError])
       .sort(([a], [b]) => a.localeCompare(b)));
     if (lastSessionList && current !== lastSessionList) broadcast({ type: 'sessions_changed' });
     lastSessionList = current;
@@ -1024,15 +1123,22 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
         if (!t.conversationId) continue;
         watcher.watch(t.conversationId);
         await acp.release(t.conversationId);
+        syncTerminalScreen(t.conversationId, { ...t, mode: detectModeFromCmdline(t.args.join(' ')) });
         const readAt = Number(t.lastReadAt || 0);
         const prevReadAt = lastTerminalReadAt.get(t.conversationId) || 0;
-        if (readAt > prevReadAt) {
+        // Having typed the prompt is not having seen what the agent asks since then
+        const askedAt = Math.max(
+          lastPendingQuestionId.has(t.conversationId) ? questionAskedAt.get(t.conversationId) : 0,
+          Date.parse(terminalApprovals.find(t.conversationId)?.createdAt) || 0,
+        );
+        if (readAt > prevReadAt && readAt > askedAt) {
           lastTerminalReadAt.set(t.conversationId, readAt);
           if (prevReadAt > 0 || (Date.now() - readAt < 10_000)) {
             broadcast({ type: 'session_read', sessionId: t.conversationId, readAt });
           }
         }
       }
+      terminalApprovals.keepOnly(new Set(terms.map((t) => t.conversationId)));
       for (const { watchedSessionId } of clients) {
         if (watchedSessionId) watcher.watch(watchedSessionId);
       }

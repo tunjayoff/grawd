@@ -33,7 +33,6 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.AccountTree
@@ -49,15 +48,12 @@ import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Psychology
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Terminal
-import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -86,7 +82,6 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
@@ -118,9 +113,10 @@ import com.tunjayoff.grawd.ui.components.ErrorBanner
 import com.tunjayoff.grawd.ui.components.FilePreviewSheet
 import com.tunjayoff.grawd.ui.components.MarkdownCache
 import com.tunjayoff.grawd.ui.components.MarkdownView
+import com.tunjayoff.grawd.ui.components.ModePickerSheet
 import com.tunjayoff.grawd.ui.components.ModelEffortPickerSheet
 import com.tunjayoff.grawd.ui.components.OverviewTab
-import com.tunjayoff.grawd.ui.components.PermissionCard
+import com.tunjayoff.grawd.ui.components.PermissionDockPanel
 import com.tunjayoff.grawd.ui.components.QuestionDockPanel
 import com.tunjayoff.grawd.ui.components.SessionOverviewSheet
 import com.tunjayoff.grawd.ui.components.StreamingMarkdownView
@@ -705,20 +701,23 @@ fun ChatScreen(
                     }
                 }
 
-                // An approval blocks the agent, so it is shown whatever else the dock contains
-                permissions.firstOrNull()?.let { permission ->
-                    PermissionCard(
+                // Bottom dock: approval, archived banner, interactive question panel, OR live solid composer
+                val permission = permissions.firstOrNull()
+                if (permission != null) {
+                    PermissionDockPanel(
                         permission = permission,
                         waitingCount = permissions.size,
                         isResponding = permission.requestId in respondingPermissionIds,
-                        onSelect = { optionId -> repo.respondToPermission(permission, optionId) },
-                        onCancel = { repo.respondToPermission(permission, null, cancelled = true) },
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                        onSelect = { optionId ->
+                            dismissKeyboard()
+                            repo.respondToPermission(permission, optionId)
+                        },
+                        onCancel = {
+                            dismissKeyboard()
+                            repo.respondToPermission(permission, null, cancelled = true)
+                        },
                     )
-                }
-
-                // Bottom dock: archived banner, interactive question panel, OR live solid composer
-                if (state.isArchived) {
+                } else if (state.isArchived) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -769,9 +768,6 @@ fun ChatScreen(
                         },
                         isAnswering = pq.requestId in answeringQuestionIds,
                     )
-                } else if (permissions.isNotEmpty() && LocalConfiguration.current.screenHeightDp < MIN_HEIGHT_FOR_CARD_AND_COMPOSER_DP) {
-                    // A phone on its side has no room for both; the agent waits for the approval, and the draft is kept
-                    Spacer(Modifier.navigationBarsPadding())
                 } else {
                     ChatComposer(
                         draft = draft,
@@ -813,7 +809,8 @@ fun ChatScreen(
 
     if (showModeSheet) {
         ModePickerSheet(
-            state = state,
+            modes = state.availableModes,
+            selectedModeId = state.currentModeId,
             onSelectMode = {
                 repo.updateActiveConfig(modeId = it)
                 showModeSheet = false
@@ -902,7 +899,6 @@ fun ChatScreen(
     }
 }
 
-private const val MIN_HEIGHT_FOR_CARD_AND_COMPOSER_DP = 480
 
 /** The messages that fit on the first screen, whatever they consist of. */
 private const val PREPARED_ITEMS = 16
@@ -1394,109 +1390,6 @@ private fun StreamingTurnBlock(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-            }
-        }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun ModePickerSheet(
-    state: ActiveChatState,
-    onSelectMode: (String) -> Unit,
-    onDismiss: () -> Unit,
-) {
-    val palette = LocalGrawdPalette.current
-    val s = LocalStrings.current
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-
-    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState, containerColor = palette.canvas) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp)
-                .padding(bottom = 28.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Text(s.executionMode, style = MaterialTheme.typography.titleLarge, color = palette.textPrimary)
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(palette.surface),
-            ) {
-                state.availableModes.forEachIndexed { idx, mode ->
-                    val selected = mode.id == state.currentModeId
-                    val desc = s.modeDescription(mode.id, mode.description)
-                    val isBypass = mode.id == "bypass"
-                    val icon = when (mode.id) {
-                        "bypass" -> Icons.Rounded.WarningAmber
-                        "plan" -> Icons.Rounded.AutoAwesome
-                        "auto", "accept-edits" -> Icons.Rounded.CheckCircle
-                        else -> Icons.Rounded.Shield
-                    }
-                    val iconTint = when {
-                        isBypass && selected -> palette.amber
-                        isBypass -> palette.amber.copy(alpha = 0.72f)
-                        selected -> palette.textPrimary
-                        else -> palette.textMuted
-                    }
-
-                    if (idx > 0) {
-                        HorizontalDivider(
-                            color = palette.border.copy(alpha = 0.45f),
-                            thickness = 0.6.dp,
-                            modifier = Modifier.padding(horizontal = 16.dp),
-                        )
-                    }
-
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(if (selected) palette.pill else Color.Transparent)
-                            .clickable { onSelectMode(mode.id) }
-                            .padding(horizontal = 16.dp, vertical = 14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(14.dp),
-                    ) {
-                        Icon(
-                            imageVector = icon,
-                            contentDescription = null,
-                            tint = iconTint,
-                            modifier = Modifier.size(19.dp),
-                        )
-                        Column(
-                            modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(2.dp),
-                        ) {
-                            Text(
-                                text = s.modeName(mode.id, mode.name),
-                                fontSize = 15.5.sp,
-                                fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
-                                color = if (isBypass && selected) palette.amber else palette.textPrimary,
-                            )
-                            if (desc.isNotBlank()) {
-                                Text(
-                                    text = desc,
-                                    fontSize = 13.sp,
-                                    lineHeight = 18.sp,
-                                    color = palette.textSecondary,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
-                        if (selected) {
-                            Icon(
-                                imageVector = Icons.Rounded.Check,
-                                contentDescription = s.selected,
-                                tint = if (isBypass) palette.amber else palette.textPrimary,
-                                modifier = Modifier.size(18.dp),
-                            )
-                        }
-                    }
-                }
             }
         }
     }

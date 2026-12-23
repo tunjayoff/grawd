@@ -4,6 +4,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { Screen } from '../../windows/screen.js';
 
 const PASTE_START = '\x1b[200~';
 const PASTE_END = '\x1b[201~';
@@ -119,6 +120,18 @@ test('Windows terminal bridge', { skip: process.platform !== 'win32' && 'needs C
   await t.test('queued messages are read from the screen', async () => {
     await bridge.sendRawKeys(id, 'queue');
     await waitFor(async () => (await bridge.findTerminalForSession(id)).queuedMessages[0] === 'queued message', 'the queue');
+  });
+
+  await t.test('a bare line feed keeps the column on the user terminal', async () => {
+    const seen = main.screen.length;
+    await bridge.sendRawKeys(id, 'stairs');
+    const shown = () => {
+      const screen = new Screen(25, 90);
+      screen.feed(main.screen.slice(seen));
+      return screen.lines().filter(Boolean).map((line) => line.trimEnd());
+    };
+    await waitFor(() => shown().some((line) => line.includes('two')) && shown().some((line) => line.startsWith('up')), 'the lines');
+    assert.ok(shown().some((line) => line.endsWith('   two') || line === 'up two'), shown().join('\n'));
   });
 
   await t.test('requests without the token are ignored', async () => {

@@ -68,11 +68,14 @@ export function detectModeFromCmdline(cmdline = '') {
 }
 
 const KNOWN_FOR_MS = 10_000;
+const SILENT = Symbol('silent');
 
 export class TerminalBridge {
   #stateMapCache = null;
   #stateMapCachedAt = 0;
   #stateMapInFlight = null;
+  #screensAsOf = 0;
+  #hasSilentTerminal = false;
   #scanLocks;
 
   constructor({ scanLocks = scanPresenceLocks } = {}) {
@@ -84,10 +87,11 @@ export class TerminalBridge {
     const files = fs.readdirSync(TERMINALS_DIR).filter((f) => ENDPOINT_FILE.test(f));
     // Asked all at once, so one stuck terminal costs its own timeout and not everybody else's
     const terminals = await Promise.all(files.map((file) => this.#queryTerminal(file)));
-    return terminals.filter(Boolean);
+    this.#hasSilentTerminal = terminals.some((term) => term === SILENT);
+    return terminals.filter((term) => term && term !== SILENT);
   }
 
-  /** Null when the terminal is gone or does not answer. */
+  /** Null when the terminal is gone, SILENT when it does not answer. */
   async #queryTerminal(file) {
     const sockPath = path.join(TERMINALS_DIR, file);
     const sockPid = Number(file.match(ENDPOINT_FILE)[1]);
@@ -108,6 +112,7 @@ export class TerminalBridge {
         args: Array.isArray(info.args) ? info.args : [],
         queuedMessages: Array.isArray(info.queuedMessages) ? info.queuedMessages : [],
         approvalOpen: Boolean(info.approvalOpen),
+        screen: Array.isArray(info.screen) ? info.screen.map(String) : null, // null: a bridge older than protocol 3
         focused: Boolean(info.focused),
         lastReadAt: Number(info.lastReadAt || 0),
       };
@@ -116,8 +121,9 @@ export class TerminalBridge {
       // quickly, but a missing pipe is proof enough there: it exists before its registration does.
       if ((isWindows || !isPidAlive(sockPid)) && (err?.code === 'ECONNREFUSED' || err?.code === 'ENOENT')) {
         removeEndpoint(sockPath);
+        return null;
       }
-      return null;
+      return SILENT;
     }
   }
 
@@ -126,13 +132,23 @@ export class TerminalBridge {
     if (this.#stateMapCache && Date.now() - this.#stateMapCachedAt < 800) {
       return this.#stateMapCache;
     }
-    this.#stateMapInFlight ??= this.listSyncedTerminals()
-      .then((syncedList) => this.#buildStateMap(syncedList))
-      .then(({ map }) => map)
-      .finally(() => {
-        this.#stateMapInFlight = null;
-      });
+    if (!this.#stateMapInFlight) {
+      const scan = this.listSyncedTerminals()
+        .then((syncedList) => this.#buildStateMap(syncedList))
+        .then(({ map }) => map)
+        .finally(() => {
+          if (this.#stateMapInFlight === scan) this.#stateMapInFlight = null;
+        });
+      this.#stateMapInFlight = scan;
+    }
     return this.#stateMapInFlight;
+  }
+
+  /** After typing: neither the cached scan nor one that is under way knows what the screen shows now. */
+  #forgetScreens() {
+    this.#stateMapCache = null;
+    this.#stateMapInFlight = null;
+    this.#screensAsOf += 1;
   }
 
   /** Whether a terminal has the conversation open, or null when nobody has looked lately. Never waits. */
@@ -142,6 +158,7 @@ export class TerminalBridge {
   }
 
   async #buildStateMap(syncedList, { fresh = false } = {}) {
+    const screensAsOf = this.#screensAsOf;
     const { locks, complete } = await this.#scanLocks({ fresh, syncedPids: syncedList.map((t) => t.pid) });
     const map = new Map();
 
@@ -158,6 +175,7 @@ export class TerminalBridge {
           mode: detectModeFromCmdline(term.args.join(' ')),
           queuedMessages: term.queuedMessages || [],
           approvalOpen: term.approvalOpen,
+          screen: term.screen,
           focused: Boolean(term.focused),
           lastReadAt: Number(term.lastReadAt || 0),
         });
@@ -178,12 +196,14 @@ export class TerminalBridge {
           mode: mode || detectModeFromCmdline(matched.args.join(' ')),
           queuedMessages: matched.queuedMessages || [],
           approvalOpen: matched.approvalOpen,
+          screen: matched.screen,
           focused: Boolean(matched.focused),
           lastReadAt: Number(matched.lastReadAt || 0),
         });
       } else {
+        // On a busy PC, a bridge can be too late with its answer. Then nobody knows whether this is its session
         map.set(convId, {
-          state: 'unbridged',
+          state: this.#hasSilentTerminal ? 'unknown' : 'unbridged',
           pid: lock.pid,
           cwd: lock.cwd,
           sockPath: null,
@@ -191,8 +211,10 @@ export class TerminalBridge {
         });
       }
     }
-    this.#stateMapCache = map;
-    this.#stateMapCachedAt = Date.now();
+    if (screensAsOf === this.#screensAsOf) {
+      this.#stateMapCache = map;
+      this.#stateMapCachedAt = Date.now();
+    }
     return { map, complete };
   }
 
@@ -214,6 +236,7 @@ export class TerminalBridge {
         mode: detectModeFromCmdline(direct.args.join(' ')),
         queuedMessages: direct.queuedMessages || [],
         approvalOpen: direct.approvalOpen,
+        screen: direct.screen,
         focused: Boolean(direct.focused),
         lastReadAt: Number(direct.lastReadAt || 0),
       };
@@ -288,10 +311,20 @@ export class TerminalBridge {
     return this.sendRawKeysToSocket(term.sockPath, keys);
   }
 
-  async sendRawKeysToSocket(sockPath, keys) {
+  /** With `expect`, the bridge types the keys only while these lines are on its screen. */
+  async sendRawKeysToSocket(sockPath, keys, { expect } = {}) {
     if (!sockPath) return { ok: false };
-    const res = await querySocket(sockPath, { action: 'send_keys', keys }, 2000);
-    return { ok: Boolean(res?.ok) };
+    const res = await querySocket(sockPath, { action: 'send_keys', keys, expect }, 2000);
+    this.#forgetScreens();
+    return { ok: Boolean(res?.ok), reason: res?.error };
+  }
+
+  /** What the terminal shows right now, or null when it does not answer. */
+  async readScreen(sockPath) {
+    const info = await querySocket(sockPath, { action: 'info' }, 1500).catch(() => null);
+    return info?.ok && Array.isArray(info.screen)
+      ? { lines: info.screen.map(String), approvalOpen: Boolean(info.approvalOpen) }
+      : null;
   }
 
   async closeTerminal(conversationId) {

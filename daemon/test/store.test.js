@@ -135,6 +135,21 @@ describe('transcript watcher', () => {
     watcher.closeAll();
   });
 
+  test('a turn that ended without a reply does not repeat an earlier one', async () => {
+    const id = addConversation({ running: true });
+    appendSteps(id, [userStep(1), replyStep(2), userStep(3)]);
+    const ends = [];
+    const watcher = new store.TranscriptWatcher({
+      onUpdate: async () => {}, onTurnEnd: (_, info) => ends.push(info.finalText), intervalMs: 20,
+    });
+    watcher.watch(id);
+    await sleep(80);
+    setRunning(id, false);
+    await waitFor(() => ends.length > 0, 'turn end');
+    watcher.closeAll();
+    assert.deepEqual(ends, ['']);
+  });
+
   test('a failing consumer does not stop later updates', async () => {
     const id = addConversation();
     let calls = 0;

@@ -18,6 +18,7 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onFirst
+import androidx.compose.ui.test.onLast
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -262,8 +263,8 @@ class ScreenStatesTest {
         compose.onNodeWithContentDescription(s.send).assertIsDisplayed()
         fun event(type: String, rest: String) = workstation.send("""{"type":"$type","sessionId":"$SESSION",$rest}""")
         event("permission_request", """"permission":{"requestId":"p","sessionId":"$SESSION","title":"rm","options":[{"optionId":"y","name":"Allow it"}]}""")
-        waitForText("Allow it")
-        compose.onNodeWithText("Allow it").assertIsDisplayed()
+        waitForText(s.allow)
+        compose.onNodeWithText(s.allow).assertIsDisplayed()
         compose.onNodeWithContentDescription(s.send).assertDoesNotExist()
         event("permission_resolved", """"requestId":"p"""")
         waitForDescription(s.send)
@@ -365,12 +366,13 @@ class ScreenStatesTest {
             compose.onNodeWithText(name).performClick()
             waitForText(s.useFolder(name))
             compose.onNodeWithText(s.useFolder(name)).performScrollTo().performClick()
+            waitForText(s.newSession)
             compose.onNodeWithText(name).assertIsDisplayed().assertIsSelected()
-            val first = compose.onNodeWithText("recent2").getUnclippedBoundsInRoot().left
-            assertTrue(compose.onNodeWithText(name).getUnclippedBoundsInRoot().left < first)
+            val first = compose.onNodeWithText("recent2").getUnclippedBoundsInRoot().top
+            assertTrue(compose.onNodeWithText(name).getUnclippedBoundsInRoot().top < first)
         }
         choose("fresh")
-        choose("recent10") // A recent one, but beyond those that fit into the row
+        choose("recent10") // A recent one, but beyond those that are listed
         compose.onNodeWithText("recent2").performClick()
         compose.onNodeWithText("recent2").assertIsSelected()
         compose.onNodeWithText("recent10").assertExists()
@@ -437,7 +439,52 @@ class ScreenStatesTest {
         compose.onNodeWithText(s.modeName("auto", "")).performClick()
         compose.onNodeWithText(s.modeName("plan", "")).performScrollTo().assertIsDisplayed().performClick()
         compose.onNodeWithContentDescription(s.moreOptions).performClick()
-        compose.onNodeWithText(s.openSession).performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("“hi”").assertExists()
+        compose.onNodeWithText(s.startSession).performScrollTo().assertIsDisplayed()
+    }
+
+    @Test
+    fun `everything about a new session is chosen on one sheet`() {
+        val models = listOf("Neon (Low)", "Neon (High)", "Solo").joinToString(",") { """{"modelId":"$it","name":"$it"}""" }
+        workstation.reply("GET /api/status", """{"ok":true,"machineName":"pc","models":[$models]}""")
+        workstation.reply("GET /api/workspaces", """{"workspaces":[{"path":"/home/me/app","name":"app"},{"path":"/home/me/web","name":"web"}]}""")
+        workstation.reply("POST /api/sessions", """{"error":"enough"}""", status = 500)
+        connect()
+        showHome()
+        compose.onNodeWithContentDescription(s.workspaceAndOptions).performClick()
+        waitForText("~/app")
+        compose.onNodeWithText("web").performClick().assertIsSelected()
+
+        compose.onNodeWithText("Neon", substring = true).performScrollTo().performClick()
+        waitForText("Solo")
+        compose.onNodeWithText("Solo").performClick() // It has no efforts to choose from, so this leads back
+        waitForText(s.modelAndMode)
+        compose.onNodeWithText(s.modeName("auto", "")).performScrollTo().performClick()
+        waitForText(s.modeName("plan", ""))
+        compose.onNodeWithText(s.modeName("plan", "")).performScrollTo().performClick()
+        waitForText(s.modelAndMode)
+        compose.onNodeWithText(s.modeName("plan", "")).assertExists()
+
+        compose.onNodeWithText(s.openSession).performScrollTo().performClick()
+        val body = eventually("request") { workstation.requests.firstOrNull { it.method == "POST" } }.body.readUtf8()
+        assertTrue(body, listOf("/home/me/web", "Solo", "plan").all { it in body })
+    }
+
+    @Test
+    fun `a model is only set once the finger has come to rest`() {
+        val models = listOf("Low", "Medium", "High").joinToString(",") { """{"modelId":"m-$it","name":"Neon ($it)"}""" }
+        workstation.reply("GET /api/status", """{"ok":true,"machineName":"pc","models":[$models]}""")
+        workstation.reply("POST /api/sessions/$SESSION/config", """{"state":{"currentModelId":"m-High","currentModeId":"plan"}}""")
+        showChat(live = """"currentModelId":"m-Low","currentModeId":"auto"""")
+        eventuallyTrue("models") { repo.models.value.size == 3 }
+        compose.onNodeWithText("Neon", substring = true).performClick()
+        waitForText(s.model)
+        compose.onAllNodesWithText("Neon").onLast().performClick()
+        for (effort in listOf("Medium", "High")) compose.onNodeWithText(s.effortLabel(effort)).performClick()
+        val sent = { workstation.requests.filter { it.path!!.endsWith("/config") } }
+        eventuallyTrue("change") { compose.mainClock.advanceTimeBy(100); sent().isNotEmpty() }
+        assertEquals(1, sent().size)
+        assertTrue("m-High" in sent().single().body.readUtf8())
     }
 
     // ---- Pairing ----------------------------------------------------------------------------

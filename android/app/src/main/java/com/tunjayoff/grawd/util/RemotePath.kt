@@ -37,3 +37,8 @@ fun buildPathBreadcrumbs(current: String, home: String): List<Pair<String, Strin
     }
     return out
 }
+
+private val HOME_FOLDER = Regex("""^(?:/home/[^/]+|/Users/[^/]+|/root|[A-Za-z]:\\Users\\[^\\]+)(?=[/\\]|$)""")
+
+/** The path with `~` for what looks like the home folder of the PC. */
+fun String.shortenHome(): String = replace(HOME_FOLDER, "~")

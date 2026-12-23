@@ -106,7 +106,7 @@ function readLastStepError(conversationId) {
   }
 }
 
-function formatSessionRow(row, liveMap, terminalMap, unarchivedSet = null, pendingQuestionSet = null) {
+function formatSessionRow(row, liveMap, terminalMap, unarchivedSet = null, pendingQuestionSet = null, pendingApprovalSet = null) {
   const cwd = parseWorkspaceUri(row.workspace_uris);
   const live = liveMap?.get(row.conversation_id) || null;
   const term = terminalMap?.get(row.conversation_id) || null;
@@ -115,13 +115,13 @@ function formatSessionRow(row, liveMap, terminalMap, unarchivedSet = null, pendi
     || (row.preview && row.preview.trim().slice(0, 80))
     || 'Untitled session';
   const hasPendingQuestion = Boolean(live?.pendingQuestion || pendingQuestionSet?.has(row.conversation_id));
-  const status = normalizeStatus(row, live);
+  const hasPendingPermission = Boolean(live?.pendingPermission || pendingApprovalSet?.has(row.conversation_id));
+  const status = hasPendingPermission ? 'waiting_approval' : normalizeStatus(row, live);
   const terminalState = term?.state || 'none';
   const isActive = status === 'running'
     || status === 'waiting_approval'
     || hasPendingQuestion
-    || terminalState === 'synced'
-    || terminalState === 'unbridged'
+    || terminalState !== 'none'
     || Boolean(live?.userInitiated)
     || Boolean(unarchivedSet?.has(row.conversation_id));
   const lastError = status === 'running'
@@ -137,7 +137,7 @@ function formatSessionRow(row, liveMap, terminalMap, unarchivedSet = null, pendi
     stepCount: Number(row.step_count || 0),
     status,
     updatedAt: row.last_modified_time || row.last_user_input_time || '',
-    hasPendingPermission: Boolean(live?.pendingPermission),
+    hasPendingPermission,
     hasPendingQuestion,
     hasError,
     lastError,
@@ -196,6 +196,7 @@ export function listConversations(
   terminalMap = null,
   unarchivedSet = null,
   pendingQuestionSet = null,
+  pendingApprovalSet = null,
 ) {
   const safeLimit = Math.min(Math.max(Number(limit) || 60, 1), 200);
   const safeOffset = Math.max(Number(offset) || 0, 0);
@@ -211,7 +212,7 @@ export function listConversations(
   const items = [];
   let skipped = 0;
   for (const row of iterateConversationRows(query)) {
-    const item = formatSessionRow(row, liveMap, terminalMap, unarchivedSet, pendingQuestionSet);
+    const item = formatSessionRow(row, liveMap, terminalMap, unarchivedSet, pendingQuestionSet, pendingApprovalSet);
     if (!matches(item)) continue;
     if (skipped < safeOffset) {
       skipped++;
@@ -1070,10 +1071,11 @@ export class TranscriptWatcher {
     const messages = readTranscriptMessages(conversationId, { isRunning: running });
     await this.handlers.onUpdate(conversationId, messages, running);
     if (wasRunning && !running) {
-      const lastReply = messages.findLast((m) => m.role === 'assistant' && m.text);
+      // A turn that was denied or stopped can end without a reply; an earlier one would be mistaken for it
+      const lastSaid = messages.findLast((m) => m.role === 'user' || (m.role === 'assistant' && m.text));
       await this.handlers.onTurnEnd?.(conversationId, {
         title: meta?.title || 'Antigravity',
-        finalText: lastReply?.text || '',
+        finalText: lastSaid?.role === 'assistant' ? lastSaid.text : '',
       });
     }
   }

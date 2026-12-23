@@ -28,8 +28,8 @@ from collections import deque
 
 SOCK_DIR = os.path.expanduser("~/.config/grawd/terminals")
 PRESENCE_MARKER = "/antigravity-cli/presence/"
-# Lets the daemon tell this bridge apart from older ones that truncated requests at 64 KB
-PROTOCOL_VERSION = 2
+# 2: requests longer than 64 KB. 3: reports the screen, and types keys only while the expected lines are on it
+PROTOCOL_VERSION = 3
 MAX_REQUEST_BYTES = 8 * 1024 * 1024  # keep in sync with terminal-bridge.js
 REQUEST_TIMEOUT_S = 1.0
 ATTACHMENT_SETTLE_S = 0.16
@@ -47,6 +47,8 @@ SENDING_ROW_RE = re.compile(r"^\s*⎿\s+Sending to agent")
 QUEUED_ROW_RE = re.compile(r"^\s*[▸▶]\s+(.+)$")
 # Every dialog of agy (approvals, questions, folder trust, pickers) ends with a row of keys: that of a list or of a text
 DIALOG_KEYS_RE = re.compile(r"^\s*(?:↑/↓ Navigate\b|enter Submit(?: All)? · esc Back)")
+# The list of agents beside the chat (agy 1.6): the keyboard belongs to it, and this key leads back
+AGENTS_VIEW_RE = re.compile(r"alt\+\] chat\s+│")
 RULE_RE = re.compile(r"^\s*─{10,}\s*$")
 TERMINAL_TOKEN_RE = re.compile(
     r"\x1b\[([0-9:;<=>?]*)([ -/]*)([@-~])"  # CSI
@@ -69,8 +71,10 @@ class Screen:
         self.cells = [self._blank() for _ in range(self.rows)]
         self.row = self.col = 0
         self.saved = (0, 0)
+        self.top, self.bottom = 0, self.rows  # The rows that scroll, without the last of these two
         self.main_cells = None  # The normal screen while a full-screen program covers it
         self.pending = ""
+        self.reports_keys = False  # Whether agy asked for the keyboard protocol of kitty
 
     def _blank(self) -> list[str]:
         return [" "] * self.cols
@@ -82,6 +86,7 @@ class Screen:
         rows, cols = max(1, rows), max(1, cols)
         surplus = max(0, self.row + 1 - rows)
         self.rows, self.cols = rows, cols
+        self.top, self.bottom = 0, rows
         fit = lambda cells: ([(r + [" "] * cols)[:cols] for r in cells[surplus:]] + [self._blank() for _ in range(rows)])[:rows]
         self.cells = fit(self.cells)
         self.main_cells = self.main_cells and fit(self.main_cells)
@@ -111,11 +116,16 @@ class Screen:
                 self._escape(escape)
 
     def _line_feed(self) -> None:
-        if self.row < self.rows - 1:
+        if self.row == self.bottom - 1:
+            self._scroll(self.top, 1)
+        elif self.row < self.rows - 1:
             self.row += 1
-        else:
-            self.cells.append(self._blank())
-            del self.cells[0]
+
+    def _scroll(self, top: int, count: int) -> None:
+        """Moves the rows from `top` to the end of the scrolling area up, or down if `count` is negative."""
+        area = self.cells[top : self.bottom]
+        blanks = [self._blank() for _ in range(min(abs(count), len(area)))]
+        self.cells[top : self.bottom] = area[len(blanks) :] + blanks if count > 0 else blanks + area[: len(area) - len(blanks)]
 
     def _print(self, text: str) -> None:
         for char in text:
@@ -144,11 +154,10 @@ class Screen:
 
     def _escape(self, final: str) -> None:
         if final == "M":
-            if self.row > 0:
+            if self.row == self.top:
+                self._scroll(self.top, -1)
+            elif self.row > 0:
                 self.row -= 1
-            else:
-                self.cells.insert(0, self._blank())
-                del self.cells[-1]
         elif final == "D":
             self._line_feed()
         elif final == "E":
@@ -168,6 +177,8 @@ class Screen:
         if params[:1] in ("?", "<", "=", ">"):
             if params in ("?1049", "?1047", "?47") and final in "hl":
                 self._full_screen(final == "h")
+            elif final == "u" and params[0] in "<>":
+                self.reports_keys = params[0] == ">"
             return
         numbers = [int(n) if n.isdigit() else 0 for n in params.split(";")]
         first = numbers[0]
@@ -217,12 +228,17 @@ class Screen:
             self.cells[row] = (line[:col] + line[col + count :] + self._blank())[: self.cols]
         elif final == "@":
             self.cells[row] = (line[:col] + [" "] * min(count, self.cols) + line[col:])[: self.cols]
-        elif final in "LMST":
-            top = row if final in "LM" else 0
-            count = min(count, self.rows - top)
-            blanks = [self._blank() for _ in range(count)]
-            area = self.cells[top:]
-            self.cells[top:] = blanks + area[:-count] if final in "LT" else area[count:] + blanks
+        elif final in "ST":
+            self._scroll(self.top, count if final == "S" else -count)
+        elif final in "LM":
+            if self.top <= row < self.bottom:
+                self._scroll(row, count if final == "M" else -count)
+        elif final == "r":
+            last = numbers[1] if len(numbers) > 1 else 0
+            top, bottom = count - 1, min(last or self.rows, self.rows)
+            if bottom - top > 1:
+                self.top, self.bottom = top, bottom
+                self._move(0, 0)
 
     def _full_screen(self, on: bool) -> None:
         if on and self.main_cells is None:
@@ -249,11 +265,22 @@ def extract_queued(lines: list[str]) -> list[str]:
 
 
 def is_dialog_open(lines: list[str]) -> bool:
-    """Whether agy shows a dialog, whose highlighted option the next Enter would confirm."""
+    """Whether the keyboard belongs to something else than the input box: mostly a dialog, which Enter would confirm."""
+    if any(AGENTS_VIEW_RE.search(line) for line in lines[-2:]):
+        return True
     keys = max((i for i, line in enumerate(lines) if DIALOG_KEYS_RE.match(line)), default=-1)
     # An open dialog replaces the input box; one further down means that the keys are only quoted in the chat
     composers = (i for i, line in enumerate(lines[1:], 1) if line.startswith(">") and RULE_RE.match(lines[i - 1]))
     return keys > max(composers, default=-1)
+
+
+def shows_lines(lines: list[str], expected: list) -> bool:
+    """Whether these lines are on the screen, one below the other, wherever the cursor of a dialog is."""
+    def plain(line):
+        return " " + line[1:] if line.startswith(">") else line
+
+    screen, wanted = [plain(line) for line in lines], [plain(str(line)) for line in expected]
+    return any(screen[i:i + len(wanted)] == wanted for i in range(len(screen) - len(wanted) + 1))
 
 
 def _open_files_procfs(pid: int):
@@ -436,6 +463,11 @@ def read_request(conn: socket.socket) -> dict:
 def encode_input(text: str) -> bytes:
     # JSON can carry half a surrogate pair, which has no UTF-8 form and must not end the user's terminal
     return text.encode("utf-8", errors="replace")
+
+
+def encode_keys(keys: str, reports_keys: bool) -> bytes:
+    # With that protocol, a bare escape character is only the beginning of a key, and agy waits for the rest
+    return b"\x1b[27u" if keys == "\x1b" and reports_keys else encode_input(keys)
 
 
 def bracketed_paste(text: str) -> bytes:
@@ -632,6 +664,7 @@ def main() -> int:
                             "args": agy_args[1:],
                             "queuedMessages": extract_queued(screen.lines()),
                             "approvalOpen": is_dialog_open(screen.lines()),
+                            "screen": screen.lines(),
                             "focused": is_focused,
                             "lastReadAt": int(last_read_at * 1000),
                         }
@@ -653,12 +686,15 @@ def main() -> int:
                                 resp["ok"] = False
                                 resp["error"] = "Empty prompt"
                         elif action == "cancel":
-                            pty_writer.send(b"\x1b")
+                            pty_writer.send(encode_keys("\x1b", screen.reports_keys))
                             resp["cancelled"] = True
                         elif action == "send_keys":
                             raw_keys = str(req.get("keys", ""))
-                            if raw_keys:
-                                pty_writer.send(encode_input(raw_keys))
+                            if not shows_lines(resp["screen"], req.get("expect") or []):
+                                resp["ok"] = False
+                                resp["error"] = "screen_changed"
+                            elif raw_keys:
+                                pty_writer.send(encode_keys(raw_keys, screen.reports_keys))
                         try:
                             conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
                         except OSError:

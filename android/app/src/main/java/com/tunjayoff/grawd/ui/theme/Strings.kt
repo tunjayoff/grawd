@@ -110,6 +110,8 @@ data class AppStrings(
     val workspace: String,
     val model: String,
     val mode: String,
+    val homeFolder: String,
+    val modelAndMode: String,
     val openSession: String,
     // ChatScreen
     val plan: String,
@@ -165,6 +167,9 @@ data class AppStrings(
     // PermissionCard
     val allow: String,
     val deny: String,
+    val allowOnPcOnly: String,
+    val collapseApproval: String,
+    val rememberAnswer: String,
     // ActivitySheet
     val thoughtProcess: String,
     val openFile: String,
@@ -230,6 +235,10 @@ data class AppStrings(
     val saveAndConnect: String,
     // Notifications
     val approvalNeededNotif: String,
+    val openToReview: String,
+    val sendingNotif: String,
+    val notSentNotif: String,
+    val replyAction: String,
     val taskCompletedNotif: String,
     val turnFailedNotif: String,
     val earlierMessagesOnPc: String,
@@ -278,6 +287,12 @@ data class AppStrings(
             "terminal_bridge_outdated" -> "Bu terminal sekmesi eski köprü sürümünü kullanıyor ve uzun mesajları kesiyor. Sekmeyi kapatıp yeniden aç."
             "terminal_no_response" -> "Terminal yanıt vermedi; PC'den kontrol et."
             "config_in_terminal" -> "Bu oturum PC terminalinde açık; mod ve modeli oradan değiştir."
+            "terminal_tab_outdated" -> "Bu terminal sekmesi Grawd'ın eski sürümüyle açılmış. Sekmeyi kapatıp oturumu agy -c ile yeniden aç."
+            "bypass_in_terminal" -> "İzinleri atlama, agy açılırken belirlenir. Oturumu PC'de --dangerously-skip-permissions ile (veya onsuz) yeniden aç."
+            "terminal_draft" -> "Terminalin yazı kutusunda gönderilmemiş bir metin var. Önce onu gönder veya sil."
+            "mode_not_offered" -> "Bu oturumda bu mod yok."
+            "terminal_busy" -> "Terminal şu anda kullanılıyor. Birazdan tekrar dene."
+            "config_unconfirmed" -> "Terminal değişikliği onaylamadı; PC'den kontrol et."
             "delete_in_terminal" -> "Bu oturum PC terminalinde açık. Önce sekmeyi kapat, sonra sil."
             "request_too_large" -> "Bir seferde göndermek için çok büyük (en fazla 16 MB). Daha az veya daha küçük görsel ekle."
             "prompt_too_long" -> "Mesaj terminale gönderilemeyecek kadar uzun (en fazla 8 MB)."
@@ -388,6 +403,31 @@ data class AppStrings(
 
     fun connectedToMachine(machine: String, transport: String): String =
         if (isTurkish) "$machine bağlantısı aktif ($transport)" else "Connected to $machine ($transport)"
+
+    /** The questions of agy's approvals, in the language of the app. */
+    fun approvalTitle(title: String): String = if (!isTurkish) title else when (title) {
+        "Run this command?" -> "Bu komut çalıştırılsın mı?"
+        "Accept this file edit?" -> "Bu dosya değişikliği kabul edilsin mi?"
+        "Allow creation of this file?" -> "Bu dosya oluşturulsun mu?"
+        "Allow access to this file?" -> "Bu dosyaya erişilsin mi?"
+        "Allow access to this URL?" -> "Bu adrese erişilsin mi?"
+        "Allow calling this tool?" -> "Bu araç çağrılsın mı?"
+        else -> title
+    }
+
+    /** What a lasting answer covers. agy says it in long sentences with the subject in quotes; others stay as they are. */
+    fun lastingAnswer(name: String): String {
+        val subject = QUOTED.find(name)?.groupValues?.get(1)?.replace(WHITE_SPACE, " ") ?: return name
+        val short = if (subject.length > MAX_SUBJECT_CHARS) subject.take(MAX_SUBJECT_CHARS).trimEnd() + "…" else subject
+        val isDenial = name.startsWith("No")
+        return when {
+            "in this conversation" in name && isDenial -> if (isTurkish) "Bu oturumda hep reddet: $short" else "Always deny in this session: $short"
+            "in this conversation" in name -> if (isTurkish) "Bu oturumda hep izin ver: $short" else "Always allow in this session: $short"
+            "settings.json" in name && isDenial -> if (isTurkish) "Her zaman reddet: $short" else "Always deny: $short"
+            "settings.json" in name -> if (isTurkish) "Her zaman izin ver: $short" else "Always allow: $short"
+            else -> name
+        }
+    }
 
     fun approvalsWaiting(count: Int): String =
         if (isTurkish) "$count onay bekliyor" else if (count == 1) "1 approval waiting" else "$count approvals waiting"
@@ -677,6 +717,8 @@ val EnglishStrings = AppStrings(
     workspace = "Workspace",
     model = "Model",
     mode = "Mode",
+    homeFolder = "Home folder",
+    modelAndMode = "Model & mode",
     openSession = "Open session",
     plan = "Plan",
     tasks = "Tasks",
@@ -729,6 +771,9 @@ val EnglishStrings = AppStrings(
     selected = "Selected",
     allow = "Allow",
     deny = "Deny",
+    allowOnPcOnly = "Grawd could not verify this request. To allow it, answer on the PC.",
+    collapseApproval = "Fold the approval away",
+    rememberAnswer = "Always do this…",
     thoughtProcess = "Thought process",
     openFile = "Open file",
     noBackgroundTasks = "No background tasks running",
@@ -787,6 +832,10 @@ val EnglishStrings = AppStrings(
     enterEndpointAndToken = "Enter at least one endpoint, the fingerprint and a token.",
     saveAndConnect = "Save & connect",
     approvalNeededNotif = "Approval needed",
+    openToReview = "Open to see all of it",
+    sendingNotif = "Sending…",
+    notSentNotif = "Not sent",
+    replyAction = "Reply",
     taskCompletedNotif = "Task completed",
     turnFailedNotif = "Turn failed",
     earlierMessagesOnPc = "Earlier messages are only shown on the PC",
@@ -901,6 +950,8 @@ val TurkishStrings = AppStrings(
     workspace = "Çalışma alanı",
     model = "Model",
     mode = "Mod",
+    homeFolder = "Ev klasörü",
+    modelAndMode = "Model ve mod",
     openSession = "Oturumu aç",
     plan = "Plan",
     tasks = "Görevler",
@@ -953,6 +1004,9 @@ val TurkishStrings = AppStrings(
     selected = "Seçili",
     allow = "İzin ver",
     deny = "Reddet",
+    allowOnPcOnly = "Grawd bu isteği doğrulayamadı. İzin vermek için PC'de yanıtla.",
+    collapseApproval = "Onayı küçült",
+    rememberAnswer = "Hep böyle yap…",
     thoughtProcess = "Düşünme süreci",
     openFile = "Dosyayı aç",
     noBackgroundTasks = "Çalışan arka plan görevi yok",
@@ -1011,6 +1065,10 @@ val TurkishStrings = AppStrings(
     enterEndpointAndToken = "En az bir uç nokta, parmak izi ve anahtar gir.",
     saveAndConnect = "Kaydet ve bağlan",
     approvalNeededNotif = "Onay gerekiyor",
+    openToReview = "Tamamını görmek için aç",
+    sendingNotif = "Gönderiliyor…",
+    notSentNotif = "Gönderilemedi",
+    replyAction = "Yanıtla",
     taskCompletedNotif = "Görev tamamlandı",
     turnFailedNotif = "Tur başarısız oldu",
     earlierMessagesOnPc = "Daha eski mesajlar yalnızca PC'de görünür",
@@ -1037,3 +1095,7 @@ val TurkishStrings = AppStrings(
 )
 
 val LocalStrings = staticCompositionLocalOf { EnglishStrings }
+
+private val QUOTED = Regex("""'(.+)'""", RegexOption.DOT_MATCHES_ALL)
+private val WHITE_SPACE = Regex("""\s+""")
+private const val MAX_SUBJECT_CHARS = 48
