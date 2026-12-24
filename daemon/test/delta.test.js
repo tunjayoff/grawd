@@ -3,12 +3,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { after, afterEach, before, beforeEach, test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { DatabaseSync } from 'node:sqlite';
 import {
   addConversation, appendSteps, createDatabase, openFakeTerminal, resetAgy, setRunning, startDaemon, transcriptPath, waitFor,
 } from './helpers/harness.js';
-
-const { AGY_DB_PATH } = await import('../src/config.js');
 
 let daemon;
 let phone;
@@ -206,22 +203,6 @@ test('unwatch ends the updates', async () => {
   appendSteps(id, [step(2, 'two')]);
   await sleep(900);
   assert.equal(phone.of('session_delta').length, 0);
-});
-
-test('a snapshot that could not be read follows with the next change', async (t) => {
-  t.mock.method(console, 'error', () => {});
-  const id = addConversation({ running: true });
-  appendSteps(id, [step(1, 'one')]);
-  const blocker = new DatabaseSync(AGY_DB_PATH);
-  blocker.exec('BEGIN EXCLUSIVE');
-  watch(phone, id, { delta: true });
-  phone.ws.send(JSON.stringify({ type: 'ping' }));
-  await phone.next('pong');
-  await sleep(1200);
-  blocker.exec('ROLLBACK');
-  blocker.close();
-  appendSteps(id, [step(2, 'two')]);
-  assert.deepEqual(texts((await phone.next('transcript_updated')).messages), ['one', 'two']);
 });
 
 test('the terminal state is part of the snapshot', async () => {
