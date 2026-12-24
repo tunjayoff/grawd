@@ -12,7 +12,32 @@
 
 Approvals and questions can be answered on either side, whether the session was started on the phone or in a terminal. The first answer counts, and the other side follows.
 
-For a session in a terminal, the bridge reads the approval from the screen and types the number of the option you chose. It does so only while the very same dialog is still open, so a late answer never ends up somewhere else. What the phone shows is not the text of the screen, which `agy` cuts off for long commands, but the tool call from the session's own records. If the two do not match beyond doubt, the phone only offers to deny.
+For a session in a terminal, the bridge reads the approval from the screen and types the number of the option you chose. It does so only while the dialog on the screen is still the same. What the phone shows is not the text of the screen, which `agy` cuts off for long commands, but the tool call from the session's own records.
+
+The phone offers to allow only if exactly one call that is still waiting for its result agrees with everything the dialog shows. This is checked again right before an *Allow* is typed. What is compared:
+
+- **Commands:** the whole text, or the lines shown and the number of hidden ones.
+- **New and changed files:** the full path, the number of added and removed lines, and every line shown with its line number.
+- **MCP tools:** server and tool. `agy` does not show the arguments.
+- **Subagents:** the command, or the path of a file. `agy` does not show the content of the file here.
+
+In any other case the phone only offers to deny, and you can still allow on the PC. That happens, for example, when
+
+- the call is not in the records yet, or several waiting calls look the same in the dialog
+- the path of a file reaches the right edge of the terminal, where `agy` cuts it off without a sign. A wider terminal helps
+- the dialog is taller than the terminal, or the command is so long that it ends in `...`. A taller terminal helps
+- the file is empty, `agy` asks to read a file, or the text contains control characters
+- a subagent wants to write a file: always with `agy` 1.6, and below your home directory with 1.5, because of how the path is shown
+
+A subagent's request that is taller than the terminal does not reach the phone at all.
+
+Some differences cannot be seen in the dialog, so they are not compared:
+
+- the content of lines that `agy` leaves out, and in a long edit also how many are missing at the end
+- white space, and whether a file is replaced or appended to
+- the arguments of an MCP tool, what a subagent writes into a file, and the end of a subagent's command if `agy` cuts it off with `...`
+
+The phone shows all of this as the records have it. It would show the wrong call only if `agy` opened a dialog before recording its call, while an earlier call that looks the same still had no result in the records. For a file whose path goes on after two spaces and a `+` or `-`, a path that ends there can look the same in a narrow terminal. In tests with `agy` 1.5.32 and 1.6.3 on Linux, the call was always recorded first; this has not been measured on macOS and Windows.
 
 In a notification, *Allow* asks you to unlock the phone first, and it is missing when the command is too long to be read there.
 

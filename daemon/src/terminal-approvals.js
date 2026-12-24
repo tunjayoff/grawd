@@ -9,9 +9,15 @@ const ESCAPE = '\x1b';
 const POLL_MS = 200;
 const POLLS = 10;
 const ESCAPES = 4;
-// A redraw can hide a dialog for a moment, a busy terminal can miss a question, and agy may write down a call only after it has asked about it
+// A redraw can hide or half-draw a dialog for one frame, and the transcript may lag behind a fresh screen
 const MISSES_UNTIL_GONE = 2;
 const LOOKS_FOR_CALL = 3;
+
+const MORE_LINES = /^\s*(?:…|\.\.\.)\s*\d+ more lines?\b/;
+const HIDDEN_LINES = /^\s*⋯ \((\d+) lines? hidden\)$/;
+const TRAILING_ELLIPSIS = /\.\.\.\s*$/;
+const AUTO_APPROVE_HINT = /^\s*shift\+tab to auto-approve file edits\s*$/;
+const OPTION_CURSOR = /^> (?=\d{1,2}\. )/;
 
 const SUBAGENT_OPTIONS = [
   { optionId: '1', name: 'Yes, approve', kind: 'allow_once' },
@@ -24,6 +30,57 @@ const notPending = () => new HttpError(409, 'This approval is no longer waiting;
 
 const read = (lines) => readApproval(lines) ?? readSubagentApproval(lines);
 const isReject = ({ kind }) => kind.startsWith('reject');
+const squash = (text) => String(text ?? '').replace(/\s+/g, '');
+const eitherPrefix = (a, b) => Boolean(a && b) && (a.startsWith(b) || b.startsWith(a));
+const callKey = (approval, call) => JSON.stringify([approval.question ?? approval.tool, call.agentId ?? null, call.id]);
+
+function fileBody(rows) {
+  const body = [...rows];
+  if (AUTO_APPROVE_HINT.test(body.at(-1) ?? '')) body.pop();
+  while (body.length && !body.at(-1).trim()) body.pop();
+  if (MORE_LINES.test(body.at(-1) ?? '')) body.pop();
+  return squash(body.join(''));
+}
+
+function commandBody(rows) {
+  const last = rows.at(-1) ?? '';
+  const hidden = last.match(HIDDEN_LINES)?.[1] ?? null;
+  if (hidden) return { text: squash(rows.slice(0, -1).join('')), isCut: true, hidden };
+  if (TRAILING_ELLIPSIS.test(last)) {
+    return { text: squash([...rows.slice(0, -1), last.replace(TRAILING_ELLIPSIS, '')].join('')), isCut: true, hidden: null };
+  }
+  return { text: squash(rows.join('')), isCut: false, hidden: null };
+}
+
+/** Unverified commands only allow prefix matching when a terminal cut one off; an uncut command cannot be shorter. */
+function isSameCommand(rowsA, rowsB) {
+  if (squash(rowsA.join('')) === squash(rowsB.join(''))) return true;
+  const a = commandBody(rowsA);
+  const b = commandBody(rowsB);
+  if (!a.isCut && !b.isCut) return false;
+  if (a.hidden && b.hidden) return a.hidden === b.hidden && a.text === b.text;
+  if (a.isCut && b.isCut) return eitherPrefix(a.text, b.text);
+  const [cut, full] = a.isCut ? [a.text, b.text] : [b.text, a.text];
+  return Boolean(cut) && full.length > cut.length && full.startsWith(cut);
+}
+
+/** Whether two unverified approvals still show the same dialog, ignoring cursor moves and terminal resizes. */
+function isSameUnverified(a, b) {
+  if (a.question !== b.question || a.tool !== b.tool || Boolean(a.isCommand) !== Boolean(b.isCommand)) return false;
+  if (a.tool) return squash(a.shown) === squash(b.shown);
+  if (a.shown.length === 0 || b.shown.length === 0) {
+    if (a.shown.length !== b.shown.length) return false;
+    const strip = (lines) => squash(lines.map((line) => line.replace(OPTION_CURSOR, '  ')).join(''));
+    return strip(a.lines) === strip(b.lines);
+  }
+  if (a.isCommand) return isSameCommand(a.shown, b.shown);
+  const [headA, ...restA] = a.shown;
+  const [headB, ...restB] = b.shown;
+  const [headerA, headerB] = [squash(headA), squash(headB)];
+  const [bodyA, bodyB] = [fileBody(restA), fileBody(restB)];
+  if (!bodyA && !bodyB) return headerA === headerB;
+  return eitherPrefix(headerA, headerB) && eitherPrefix(bodyA, bodyB);
+}
 
 /** Approvals that agy shows in terminals, offered to the phone in the same form as those of `agy acp`. */
 export class TerminalApprovals {
@@ -60,13 +117,21 @@ export class TerminalApprovals {
       return;
     }
     const call = findCall(approval, this.readCalls(sessionId, Boolean(approval.tool)));
-    const key = JSON.stringify([approval.question ?? approval.tool, call?.id ?? approval.shown]);
-    if (entry?.key === key) {
-      Object.assign(entry, { approval, sockPath: term.sockPath, misses: 0 });
-      if (!entry.permission && ++entry.looks >= LOOKS_FOR_CALL) this.#announce(sessionId, entry);
-      return;
+    const key = call ? callKey(approval, call) : null;
+    if (entry) {
+      if (key && entry.key === key) {
+        Object.assign(entry, { approval, call, sockPath: term.sockPath, misses: 0 });
+        return;
+      }
+      if (!key && !entry.key && isSameUnverified(entry.approval, approval)) {
+        Object.assign(entry, { approval, sockPath: term.sockPath, misses: 0 });
+        if (!entry.permission && ++entry.looks >= LOOKS_FOR_CALL) this.#announce(sessionId, entry);
+        return;
+      }
+      // Tolerate one mismatching frame on a verified dialog (e.g. a half-drawn redraw) before closing it
+      if (entry.key && !key && ++entry.misses < MISSES_UNTIL_GONE) return;
+      this.#close(sessionId, null);
     }
-    if (entry) this.#close(sessionId, null);
     const opened = { key, approval, call, sockPath: term.sockPath, permission: null, misses: 0, looks: 1, isAnswering: false };
     this.#open.set(sessionId, opened);
     if (call) this.#announce(sessionId, opened);
@@ -112,6 +177,13 @@ export class TerminalApprovals {
     const { options } = entry.permission;
     const option = cancelled ? options.find(isReject) : options.find((o) => o.optionId === optionId);
     if (!option) throw new HttpError(400, 'Unknown permission option');
+    if (!isReject(option)) {
+      const current = findCall(entry.approval, this.readCalls(sessionId, Boolean(entry.approval.tool)));
+      if (!current || callKey(entry.approval, current) !== entry.key) {
+        this.#close(sessionId, null);
+        throw notPending();
+      }
+    }
     entry.isAnswering = true;
     try {
       if (!entry.approval.tool) await this.#press(entry, option.optionId);

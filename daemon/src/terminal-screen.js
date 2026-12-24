@@ -6,7 +6,7 @@ const RULE = /^─{10,}$/;
 // Only approvals have a list of keys without Enter: questions and pickers name it
 const APPROVAL_KEYS = /^\s*↑\/↓ Navigate\b(?!.*\benter\b)/;
 const OPTION = /^[> ] (\d{1,2})\. (.+)$/;
-const HIDDEN_LINES = /^\s*⋯ \(\d+ lines? hidden\)$/;
+const HIDDEN_LINES = /^\s*⋯ \((\d+) lines? hidden\)$/;
 const COMMAND_INTRO = 'Requesting permission for:';
 const STRIP = /^\s*┃ ?(.*)$/;
 const STRIP_KEYS = 'ctrl+k approve · alt+j manage';
@@ -16,8 +16,8 @@ const ORCHESTRATOR = 'Orchestrator';
 const MODEL_SET = /⎿\s+Model (?:already )?set to (.+)$/;
 
 const collapse = (text) => text.replace(/\s+/g, ' ').trim();
-/** The terminal breaks long lines anywhere, so texts are only compared without their white space. */
-const squash = (text) => String(text ?? '').replace(/\s+/g, '');
+/** Texts are only compared without white space, since long lines break anywhere, and without signs that the bridge gives no cell. */
+const squash = (text) => String(text ?? '').replace(/[\s\p{Mn}\p{Me}\u200d]+/gu, '');
 
 const trimBlank = (lines) => {
   const from = lines.findIndex((line) => line.trim());
@@ -65,9 +65,10 @@ export function readApproval(lines) {
 
   const rule = lines.slice(0, questionRow).findLastIndex((line) => RULE.test(line));
   const body = trimBlank(lines.slice(rule + 1, questionRow));
-  let reason = '';
-  if (body.length > 1 && /^Reason: /.test(body.at(-1)) && !body.at(-2).trim()) reason = body.pop().trim();
   const isCommand = body[0]?.trim() === COMMAND_INTRO;
+  let reason = '';
+  // Only a command can have a line of its own that begins like that; agy sets the reason apart from it
+  if (body.length > 1 && /^Reason: /.test(body.at(-1)) && !(isCommand && body.at(-2).trim())) reason = body.pop().trim();
   const shown = trimBlank(isCommand ? body.slice(1) : body);
   return {
     question,
@@ -96,43 +97,154 @@ export function readSubagentApproval(lines) {
 }
 
 const PATH_KEY = /path|file|dir|url|uri/i;
+const EDIT_QUESTION = 'Accept this file edit?';
+const AUTO_APPROVE = '  shift+tab to auto-approve file edits';
+const MORE_ROWS = /^ {2}… (\d+) more lines? \(f for full diff\)$/;
+const HIDDEN_CONTEXT = /^(\d+) lines? hidden @@$/;
+
+/** A line break at the end begins no further line. */
+function linesOf(text) {
+  const lines = text.split('\n');
+  if (!lines.at(-1)) lines.pop();
+  return lines;
+}
+
+/** The lines that a call takes away and puts in, place by place; none when it does not name them in a form known here. */
+function editsOf({ name, args }) {
+  const edits = name === 'write_file' ? [{ Target: '', Replacement: args.Content }] : args.Edits ?? [args];
+  const isKnown = Array.isArray(edits) && edits.every((edit) => typeof edit?.Target === 'string' && typeof edit.Replacement === 'string');
+  return isKnown ? edits.map(({ Target, Replacement }) => ({ before: linesOf(Target), after: linesOf(Replacement) })) : [];
+}
+
+/** The rows of a drawn difference, "  12  +  text", in which a wrapped line goes on below its text; none when they look otherwise. */
+function readDiff(rows) {
+  const edge = rows.find((row) => /^ +\d/.test(row))?.match(/^ +\d+/)[0].length; // The numbers are aligned to the right
+  const diff = [];
+  for (const row of edge ? rows : []) {
+    const [number, sign, text] = [row.slice(0, edge).trim(), row.slice(edge, edge + 5).trim(), row.slice(edge + 5)];
+    if (number || sign) diff.push({ number: Number(number), sign, text });
+    else if (text && diff.length > 0) diff.at(-1).text += text;
+    else return [];
+  }
+  return diff;
+}
+
+const isSameLine = (line, text) => line !== undefined && squash(line) === squash(text);
+
+/** Whether the rows of a difference, as far as they are drawn, are what these edits do. */
+function isDiffOf(edits, diff, isCut) {
+  const rest = [...edits];
+  let { before, after } = rest.shift();
+  let [first, old, now] = [1, 0, 0]; // The number of the first line of this edit, and how many of its lines are done
+  /** Passes lines that are left out of the difference because they stay as they are. */
+  const skip = (count) => {
+    if (!(count >= 0)) return false;
+    const [left, right] = [before.slice(old, old + count), after.slice(now, now + count)];
+    old += count;
+    now += count;
+    return left.length === count && right.length === count && left.every((line, i) => line === right[i]);
+  };
+  const isComplete = () => before.length - old === after.length - now && skip(before.length - old);
+
+  for (const { number, sign, text } of diff) {
+    if (sign === '···') {
+      if (text || rest.length === 0 || !isComplete()) return false;
+      first += Math.max(before.length, after.length);
+      ({ before, after } = rest.shift());
+      [old, now] = [0, 0];
+    } else if (sign === '@@') {
+      if (!skip(Number(text.match(HIDDEN_CONTEXT)?.[1]))) return false;
+    } else {
+      // Nothing is drawn for lines left out before the first change and after the last one
+      if (old + now === 0 && !skip(number - first)) return false;
+      if (!['', '+', '-'].includes(sign) || number !== first + (sign === '-' ? old : now)) return false;
+      if (sign !== '+' && !isSameLine(before[old++], text)) return false;
+      if (sign !== '-' && !isSameLine(after[now++], text)) return false;
+    }
+  }
+  return isCut || (rest.length === 0 && isComplete());
+}
+
+/** A new or changed file: its path with the number of added and removed lines, then the difference. */
+function matchesChange({ question, shown: [header = '', ...body], lines }, call) {
+  if ((call.name === 'edit_file') !== (question === EDIT_QUESTION)) return false;
+  const path = call.args.Path;
+  const rows = trimBlank(body.at(-1) === AUTO_APPROVE ? body.slice(0, -1) : body);
+  const more = rows.at(-1)?.match(MORE_ROWS);
+  const isCut = Boolean(more);
+  const diff = readDiff(isCut ? rows.slice(0, -1) : rows);
+  const edits = editsOf(call);
+  if (typeof path !== 'string' || diff.length === 0 || edits.length === 0 || !isDiffOf(edits, diff, isCut)) return false;
+
+  // agy cuts a long header off at the edge of the terminal, where the rule above it ends
+  const headerOf = (added, removed) => (
+    `${path}  ${[added && `+${added}`, removed && `-${removed}`].filter(Boolean).join(' ')}`.slice(0, lines[0].length).trimEnd()
+  );
+  const drawn = (sign) => diff.filter((row) => row.sign === sign).length;
+  const total = edits.reduce((sum, { after }) => sum + after.length, 0);
+  const growth = edits.reduce((sum, { before, after }) => sum + after.length - before.length, 0);
+  // A written file has all its lines added, so those that are not drawn are known by number
+  if (isCut && call.name === 'write_file' && drawn('+') + Number(more[1]) !== total) return false;
+  // Below a difference that is cut off, any further line can be a changed one: agy does not look for the fewest changes
+  const least = Math.max(drawn('+'), drawn('-') + growth);
+  const most = isCut ? total : least;
+  for (let added = least; added <= most; added++) {
+    if (header === headerOf(added, added - growth)) return true;
+  }
+  return false;
+}
+
+/** Whether a changed file's header shows where its path ends: only the first sign behind it tells that no more of it is cut off. */
+const isPathComplete = ({ shown: [header] }, { args }) => header.length > args.Path.length + 2;
+
+function matchesCommand({ shown }, { CommandLine }) {
+  if (typeof CommandLine !== 'string') return false;
+  // Lines are hidden as the call has them, however many rows the terminal needs for one
+  const hidden = Number(shown.at(-1)?.match(HIDDEN_LINES)?.[1] ?? 0);
+  const text = squash((hidden ? shown.slice(0, -1) : shown).join(''));
+  const source = CommandLine.split('\n');
+  return text !== '' && hidden < source.length && squash(source.slice(0, source.length - hidden).join('')) === text;
+}
+
+const isChange = (approval, { name }) => !approval.tool && !approval.isCommand && (name === 'write_file' || name === 'edit_file');
 
 function matches(approval, { args = {}, name }) {
-  const shown = approval.shown;
-  if (approval.isCommand) {
-    if (typeof args.CommandLine !== 'string') return false;
-    const isCut = HIDDEN_LINES.test(shown.at(-1) ?? '');
-    const text = squash((isCut ? shown.slice(0, -1) : shown).join(''));
-    if (!text) return false;
-    return isCut ? squash(args.CommandLine).startsWith(text) : squash(args.CommandLine) === text;
-  }
-  const text = squash(shown.join(''));
+  if (approval.isCommand) return matchesCommand(approval, args);
+  if (isChange(approval, { name })) return matchesChange(approval, { args, name });
+  const text = squash(approval.shown.join(''));
   if (name === 'call_mcp_tool') return text === squash(`${args.ServerName}/${args.ToolName}`);
-  // The path or address comes first; a changed file is followed by its difference
   return Object.entries(args).some(([key, value]) => (
-    PATH_KEY.test(key) && typeof value === 'string' && /[/\\]/.test(value) && text.startsWith(squash(value))
+    PATH_KEY.test(key) && typeof value === 'string' && /[/\\]/.test(value) && text === squash(value)
   ));
 }
 
-function matchesSubagent({ shown }, { args = {} }) {
-  const cut = shown.match(/^([\s\S]+?)(?:\.\.\.|…)$/)?.[1];
-  const targets = Object.entries(args)
-    .filter(([key, value]) => typeof value === 'string' && value && (key === 'CommandLine' || PATH_KEY.test(key)))
-    .map(([, value]) => squash(value));
-  return targets.some((target) => target === squash(shown) || (cut !== undefined && target.startsWith(squash(cut))));
+/** The arguments that agy shows without numbering their lines. */
+const plainArguments = (args) => Object.entries(args ?? {})
+  .filter(([key, value]) => typeof value === 'string' && value && (key === 'CommandLine' || PATH_KEY.test(key)))
+  .map(([, value]) => squash(value));
+
+function matchesSubagent({ shown }, { args }) {
+  if (plainArguments(args).includes(squash(shown))) return true;
+  // The strip has nothing else to tell what a command that is cut off goes on with. A path has to be there in full
+  const start = squash(shown.match(/^([\s\S]+?)(?:\.\.\.|…)$/)?.[1]);
+  return start !== '' && squash(args?.CommandLine).startsWith(start);
 }
 
+/** Ten of these in a row can pass for the edge of a dialog. agy leaves control characters out, and with them what they hide. */
+const DRAWS_RULE = /─{10}|\p{Cc}/u;
+
 /**
- * The tool call that an approval is about, out of those the agent has made last; null when that is not certain.
+ * The tool call that an approval is about, out of those that still wait for their result; null when that is not certain.
  * What the phone shows must come from the call: the terminal cuts long ones off, and a command can contain text
- * that looks like a dialog of its own.
+ * that looks like a dialog of its own. The lines of a file cannot, because agy numbers them.
  */
 export function findCall(approval, calls) {
-  const drawsRules = calls.some(({ args }) => JSON.stringify(args ?? {}).includes('─'.repeat(10)));
-  if (drawsRules) return null;
+  if (calls.some(({ args }) => plainArguments(args).some((text) => DRAWS_RULE.test(text)))) return null;
   const found = calls.filter((call) => (approval.tool ? matchesSubagent(approval, call) : matches(approval, call)));
   const distinct = new Set(found.map((call) => JSON.stringify([call.agentId, call.name, call.args])));
-  return distinct.size === 1 ? found[0] : null;
+  if (distinct.size !== 1) return null;
+  // Calls whose path is cut off are dropped only here, since one of them makes another call with the same header uncertain
+  return !isChange(approval, found[0]) || isPathComplete(approval, found[0]) ? found[0] : null;
 }
 
 /**

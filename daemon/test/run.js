@@ -5,8 +5,9 @@ import path from 'node:path';
 
 // The others need Unix sockets, Python, bash or a scripted `agy` that starts through its shebang line
 const WINDOWS_SUITES = new Set([
-  'conversation-db.test.js', 'jsonl-tail.test.js', 'network.test.js', 'platform.test.js', 'profile-line.test.js', 'session-revisions.test.js',
-  'terminal-screen.test.js', 'terminal-tui.test.js', 'tls-identity.test.js', 'tui-queue.test.js', 'windows-bridge.test.js',
+  'approval-content.test.js', 'conversation-db.test.js', 'jsonl-tail.test.js', 'network.test.js', 'platform.test.js',
+  'profile-line.test.js', 'session-revisions.test.js', 'terminal-screen.test.js', 'terminal-tui.test.js', 'tls-identity.test.js',
+  'tui-queue.test.js', 'waiting-calls.test.js', 'windows-bridge.test.js',
 ]);
 
 const dir = import.meta.dirname;

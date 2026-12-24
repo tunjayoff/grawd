@@ -671,17 +671,24 @@ function getFullTranscriptPath(conversationId) {
 }
 
 const FULL_TRANSCRIPT_TAIL_BYTES = 6 * 1024 * 1024;
+const FULL_CALLS_FIRST_CHUNK_BYTES = 256 * 1024;
 const TRANSCRIPT_TAIL_BYTES = 900_000;
 const TRANSCRIPT_TAIL_STEPS = 250;
 
 // Each entry holds up to TRANSCRIPT_TAIL_BYTES of text, so only the conversations being looked at are kept
 const transcriptTails = new BoundedMap(12); // conversationId -> JsonlTail of entries, see parseTranscriptLine
 
-function isTruncated(step) {
+function isTextTruncated(step) {
   if (step.type !== 'PLANNER_RESPONSE' && step.type !== 'USER_INPUT') return false;
   if (typeof step.step_index !== 'number') return false;
-  if (Array.isArray(step.truncated_fields) && step.truncated_fields.length > 0) return true;
+  if (Array.isArray(step.truncated_fields) && step.truncated_fields.some((f) => f !== 'tool_calls')) return true;
   return [step.content, step.thinking].some((v) => typeof v === 'string' && v.includes('<truncated '));
+}
+
+function hasTruncatedToolCalls(step) {
+  if (step.type !== 'PLANNER_RESPONSE' || !Number.isInteger(step.step_index) || step.step_index < 0) return false;
+  if (!Array.isArray(step.tool_calls) || step.tool_calls.length === 0) return false;
+  return Array.isArray(step.truncated_fields) && step.truncated_fields.includes('tool_calls');
 }
 
 /** An entry keeps its raw step only while the untruncated text is still to be found. */
@@ -695,7 +702,17 @@ function parseTranscriptLine(text, offset) {
   if (!step || typeof step !== 'object') return null;
   // step_index repeats after a rewind; the position in the append-only file never changes or repeats
   const uid = `step-${step.step_index}-${offset.toString(36)}`;
-  return isTruncated(step) ? { uid, truncatedStep: step, part: null } : { uid, truncatedStep: null, part: digestStep(step, uid) };
+  const truncatedText = isTextTruncated(step);
+  const fullCallsKey = hasTruncatedToolCalls(step) ? stepKey(step.step_index, step.created_at) : null;
+  return {
+    uid,
+    truncatedStep: truncatedText ? step : null,
+    part: truncatedText ? null : digestStep(step, uid),
+    fullCallsKey,
+    fullCallsIndex: fullCallsKey ? step.step_index : null,
+    fullCalls: null,
+    fullCallsTriedSig: '',
+  };
 }
 
 /** Names a step in both transcript files. After a rewind its index is used again, but at another time. */
@@ -834,6 +851,83 @@ function applyToolResult(target, { output, exitCode, status }) {
 export function hasEarlierMessages(conversationId) {
   const [first] = getTranscriptEntries(conversationId);
   return Boolean(first) && !first.uid.endsWith('-0'); // The line at the very beginning of the file
+}
+
+function loadFullToolCalls(filePath, wantedKey, wantedIndex) {
+  const indexRe = new RegExp(`"step_index"\\s*:\\s*${wantedIndex}(?!\\d)`);
+  try {
+    const size = fs.statSync(filePath).size;
+    let end = size;
+    let chunk = FULL_CALLS_FIRST_CHUNK_BYTES;
+    while (end > 0 && size - end < FULL_TRANSCRIPT_TAIL_BYTES) {
+      const lines = readLinesBefore(filePath, end, { maxBytes: chunk });
+      for (let i = lines.length - 1; i >= 0; i--) {
+        const { text } = lines[i];
+        if (!indexRe.test(text)) continue;
+        try {
+          const step = JSON.parse(text);
+          if (stepKey(step.step_index, step.created_at) !== wantedKey) continue;
+          return Array.isArray(step.tool_calls) ? step.tool_calls : null;
+        } catch {
+          // Still being written; the next call retries once the file grows
+        }
+      }
+      const nextEnd = lines[0]?.offset ?? 0;
+      if (nextEnd >= end) break;
+      end = nextEnd;
+      chunk = FULL_TRANSCRIPT_TAIL_BYTES;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function loadEntryFullCalls(conversationId, entry) {
+  if (entry.fullCalls) return entry.fullCalls;
+  const filePath = getFullTranscriptPath(conversationId);
+  const sig = fileSignature(filePath);
+  if (!sig || sig === entry.fullCallsTriedSig) return null;
+  const rawCalls = loadFullToolCalls(filePath, entry.fullCallsKey, entry.fullCallsIndex);
+  if (!rawCalls) {
+    entry.fullCallsTriedSig = sig;
+    return null;
+  }
+  // transcript_full.jsonl already stores native argument types; JSON-parsing them would turn JSON file content into objects
+  entry.fullCalls = rawCalls.map((tc, idx) => ({
+    id: `${entry.uid}-tc-${idx}`,
+    name: tc.name || 'tool',
+    args: tc.args && typeof tc.args === 'object' && !Array.isArray(tc.args) ? { ...tc.args } : {},
+  }));
+  entry.fullCallsTriedSig = '';
+  return entry.fullCalls;
+}
+
+/**
+ * Tool calls from the latest calling step that do not have a recorded result yet, with untruncated arguments.
+ * Results are appended in call order without ids, so every result after the step consumes its leading call.
+ */
+export function readWaitingCalls(conversationId) {
+  const entries = getTranscriptEntries(conversationId);
+  let results = 0;
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i];
+    const { part } = entry;
+    if (!part) continue;
+    if (part.kind === 'toolResult') {
+      results++;
+      continue;
+    }
+    if (part.kind === 'user') return [];
+    if (part.kind !== 'assistant' || part.toolCalls.length === 0) continue;
+    if (results >= part.toolCalls.length) return [];
+    if (!entry.fullCallsKey) {
+      return part.toolCalls.slice(results).map(({ id, name, args }) => ({ id, name, args }));
+    }
+    const calls = loadEntryFullCalls(conversationId, entry);
+    return calls ? calls.slice(results).map(({ id, name, args }) => ({ id, name, args })) : [];
+  }
+  return [];
 }
 
 export function readTranscriptMessages(conversationId, { isRunning = null } = {}) {

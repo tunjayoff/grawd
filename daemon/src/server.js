@@ -32,6 +32,7 @@ import {
   readAgyDefaultSettings,
   readEarlierMessages,
   readTranscriptMessages,
+  readWaitingCalls,
   setAbandonedCheck,
   TranscriptWatcher,
 } from './store.js';
@@ -255,16 +256,14 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
     return fromPhone.map(({ id, text, imageCount }) => ({ id, text, imageCount }));
   }
 
-  /** The tool calls that the agent of this session, or its running subagents, have made last. */
+  /** The tool calls that the agent of this session, or its running subagents, are still waiting on. */
   function readLastCalls(sessionId, ofSubagents) {
     if (ofSubagents) {
       return listSubagents(sessionId, acp.getLiveMap())
         .filter((agent) => agent.status === 'running' && !agent.killed)
-        .flatMap((agent) => readLastCalls(agent.id, false).map((call) => ({ ...call, agentId: agent.id, agentTitle: agent.title })));
+        .flatMap((agent) => readWaitingCalls(agent.id).map((call) => ({ ...call, agentId: agent.id, agentTitle: agent.title })));
     }
-    const messages = readTranscriptMessages(sessionId, { isRunning: true });
-    const last = messages.findLast((m) => m.role === 'user' || m.toolCalls?.length > 0);
-    return (last?.toolCalls ?? []).map(({ id, name, args }) => ({ id, name, args }));
+    return readWaitingCalls(sessionId);
   }
 
   const terminalApprovals = new TerminalApprovals({ bridge: terminalBridge, broadcast, readCalls: readLastCalls, sleep });
