@@ -68,8 +68,9 @@ data class ActiveChatState(
     val subagents: List<SubagentSummary> = emptyList(),
     val backgroundTasks: List<BackgroundTaskInfo> = emptyList(),
     val artifacts: List<ArtifactInfo> = emptyList(),
-    /** The workstation only sends the end of a long conversation. */
+    /** The workstation only sends the end of a long conversation: whether something comes before [messages]. */
     val hasEarlierMessages: Boolean = false,
+    val earlier: EarlierMessages = EarlierMessages(),
     val queuedMessages: List<QueuedMessageItem> = emptyList(),
     val pendingQuestion: PendingQuestion? = null,
     val terminalState: String = "none",
@@ -79,6 +80,10 @@ data class ActiveChatState(
     /** A reply is arriving piece by piece; transcripts do not contain it until it is finished. */
     val isStreaming: Boolean
         get() = hasStreamingText || hasStreamingThinking || streamingToolCalls.isNotEmpty()
+
+    /** Whether the conversation began before everything that is known of it here. */
+    val hasMoreEarlier: Boolean
+        get() = earlier.hasMore ?: hasEarlierMessages
 }
 
 /**
@@ -725,6 +730,7 @@ class GrawdRepository(
                 backgroundTasks = cached.backgroundTasks,
                 artifacts = cached.artifacts,
                 hasEarlierMessages = cached.hasEarlierMessages,
+                earlier = _activeChat.value?.earlierThan(cached.messages) ?: EarlierMessages(),
                 queuedMessages = live?.queuedMessages.orEmpty(),
                 pendingQuestion = live?.pendingQuestion,
                 terminalState = summary?.terminalState ?: cached.meta.terminalState,
@@ -871,6 +877,7 @@ class GrawdRepository(
             if (streaming != null) streamed.catchUpWith(streaming.text) else streamed.clear()
         }
         updateChat(sessionId) { prev ->
+            val earlier = prev.earlierThan(detail.messages)
             val knownCallIds = knownChat?.streamingToolCalls.orEmpty().mapTo(HashSet()) { it.id }
             streaming?.toolCalls?.mapTo(knownCallIds) { it.id }
             val newCalls = if (streaming != null) prev.streamingToolCalls.filter { it.id !in knownCallIds } else emptyList()
@@ -901,6 +908,8 @@ class GrawdRepository(
                 backgroundTasks = detail.backgroundTasks,
                 artifacts = detail.artifacts,
                 hasEarlierMessages = detail.hasEarlierMessages,
+                // Whatever kept them from loading may be over
+                earlier = if (earlier.status == EarlierMessages.Status.FAILED) earlier.copy(status = EarlierMessages.Status.IDLE) else earlier,
                 queuedMessages = live?.queuedMessages.orEmpty(),
                 // An event that overtook this response is the newer information
                 pendingQuestion = if (prev.pendingQuestion != knownChat?.pendingQuestion) prev.pendingQuestion else live?.pendingQuestion,
@@ -909,6 +918,31 @@ class GrawdRepository(
                 error = error,
             )
             if (prev.isNewerThan(detail.rev)) reported.withTranscriptOf(prev) else reported
+        }
+    }
+
+    /** Loads the messages before the oldest one that the open chat shows. */
+    fun loadEarlierMessages() {
+        val sessionId: String
+        val before: String
+        synchronized(chatLock) {
+            val chat = _activeChat.value ?: return
+            if (!chat.hasMoreEarlier || chat.earlier.status == EarlierMessages.Status.LOADING) return
+            sessionId = chat.sessionId
+            before = chat.oldestMessageId ?: return
+            updateChat(sessionId) { it.withEarlierStatus(EarlierMessages.Status.LOADING) }
+        }
+        scope.launch {
+            try {
+                val page = api.getEarlierMessages(sessionId, before)
+                updateChat(sessionId) { it.withEarlierPage(before, page) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val isUnsupported = (e as? ApiException)?.statusCode == HTTP_NOT_FOUND
+                val status = if (isUnsupported) EarlierMessages.Status.UNSUPPORTED else EarlierMessages.Status.FAILED
+                updateChat(sessionId) { it.withEarlierStatus(status) }
+            }
         }
     }
 

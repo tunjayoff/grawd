@@ -1,10 +1,11 @@
 import './helpers/env.js';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { after, afterEach, before, beforeEach, test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { DatabaseSync } from 'node:sqlite';
 import {
-  addConversation, appendSteps, createDatabase, openFakeTerminal, resetAgy, setRunning, startDaemon, waitFor,
+  addConversation, appendSteps, createDatabase, openFakeTerminal, resetAgy, setRunning, startDaemon, transcriptPath, waitFor,
 } from './helpers/harness.js';
 
 const { AGY_DB_PATH } = await import('../src/config.js');
@@ -88,6 +89,53 @@ test('messages that leave the window are named', async () => {
   assert.ok(JSON.stringify(payload).length < JSON.stringify(snapshot).length / 4);
   const { body } = await daemon.get(`/api/sessions/${id}`);
   assert.equal(body.hasEarlierMessages, true);
+});
+
+test('what came before the window is read page by page, without gaps or repetitions', async () => {
+  const id = addConversation();
+  const run = { tool_calls: [{ name: 'run_command', args: { CommandLine: '"ls"' } }] };
+  const result = (i) => ({ step_index: i, type: 'GENERIC', source: 'MODEL', content: `out${i}` });
+  const steps = [user(0, 'the task')];
+  // Three lines per round, so that windows also begin between a call and its result
+  for (let i = 1; i < 700; i += 3) steps.push(step(i, `r${i}`, run), result(i + 1), { step_index: i + 2, type: 'OTHER' });
+  steps.splice(100, 0, ...Array.from({ length: 600 }, (_, i) => ({ step_index: 1000 + i, type: 'OTHER' })));
+  appendSteps(id, steps);
+
+  let { messages, hasEarlierMessages } = (await daemon.get(`/api/sessions/${id}`)).body;
+  const all = [...messages];
+  for (let pages = 0; hasEarlierMessages; pages++) {
+    assert.ok(pages < 20);
+    const page = await daemon.get(`/api/sessions/${id}/earlier?before=${all[0].id}`);
+    assert.equal(page.status, 200);
+    ({ messages, hasEarlierMessages } = page.body);
+    assert.ok(messages.length > 0);
+    all.unshift(...messages);
+  }
+  assert.deepEqual(texts(all), ['the task', ...Array.from({ length: 233 }, (_, i) => `r${1 + 3 * i}`)]);
+  assert.ok(all.slice(1).every((m) => m.toolCalls[0].status === 'completed' && m.toolCalls[0].output.startsWith('out')));
+  assert.equal(new Set(all.map((m) => m.id)).size, all.length);
+
+  assert.deepEqual((await daemon.get(`/api/sessions/${id}/earlier?before=${all[0].id}`)).body, { messages: [], hasEarlierMessages: false });
+  for (const before of ['', 'local-1', 'step-1-zzzzzz', `${all[5].id}1`]) {
+    assert.equal((await daemon.get(`/api/sessions/${id}/earlier?before=${before}`)).status, 409, before);
+  }
+});
+
+test('shortened messages are shown in full, however old, and not mixed up after a rewind', async () => {
+  const id = addConversation();
+  const filler = (n) => Array.from({ length: n }, (_, i) => step(10 + i, `r${i}`));
+  const steps = (cut) => [
+    { ...user(1, cut('the first task')), created_at: 't1' },
+    { ...user(1, cut('the second task')), created_at: 't2' },
+    ...filler(300),
+  ];
+  appendSteps(id, steps((text) => `${text.slice(0, 5)}<truncated 9 bytes>`));
+  const full = steps((text) => text);
+  full.push(step(900, 'x'.repeat(7 * 1024 * 1024))); // Pushes everything else out of the part that is read for the window
+  fs.writeFileSync(transcriptPath(id).replace('transcript.jsonl', 'transcript_full.jsonl'), full.map((s) => `${JSON.stringify(s)}\n`).join(''));
+  const { body } = await daemon.get(`/api/sessions/${id}`);
+  const page = (await daemon.get(`/api/sessions/${id}/earlier?before=${body.messages[0].id}`)).body;
+  assert.deepEqual(texts(page.messages).slice(0, 3), ['the first task', 'the second task', 'r0']);
 });
 
 test('a client that already holds the current revision skips the snapshot', async () => {

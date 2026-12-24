@@ -30,6 +30,7 @@ import {
   listSessionArtifacts,
   listSubagents,
   readAgyDefaultSettings,
+  readEarlierMessages,
   readTranscriptMessages,
   setAbandonedCheck,
   TranscriptWatcher,
@@ -851,6 +852,13 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
           messages: state.messages,
           hasEarlierMessages: state.hasEarlierMessages,
         }, { revalidate: true });
+      }
+
+      if (action === 'earlier' && method === 'GET') {
+        const page = readEarlierMessages(sessionId, url.searchParams.get('before') || '');
+        // Not 404: that is how a daemon without this route answers
+        if (!page) throw new HttpError(409, 'The transcript has changed, load the session again.');
+        return sendJson(res, 200, page);
       }
 
       if (!action && method === 'DELETE') {

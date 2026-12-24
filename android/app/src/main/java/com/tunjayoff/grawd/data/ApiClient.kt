@@ -62,6 +62,7 @@ sealed interface ByteRange {
 
 private const val HTTP_NOT_MODIFIED = 304
 private const val HTTP_UNAUTHORIZED = 401
+internal const val HTTP_NOT_FOUND = 404
 private const val HTTP_PARTIAL_CONTENT = 206
 private const val HTTP_RANGE_NOT_SATISFIABLE = 416
 private const val HTTP_SERVER_ERROR = 500
@@ -233,6 +234,10 @@ class ApiClient {
         if (reply.code == HTTP_NOT_MODIFIED) return null
         return SessionSnapshot(decode(reply.body), reply.etag)
     }
+
+    /** The messages right before the one with the id [before]. */
+    suspend fun getEarlierMessages(sessionId: String, before: String): EarlierMessagesResponse =
+        get("/api/sessions/$sessionId/earlier?before=${encode(before)}")
 
     suspend fun createSession(
         cwd: String,

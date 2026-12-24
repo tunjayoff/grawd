@@ -1,6 +1,6 @@
 {
   "name": "grawd-daemon",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "license": "MIT",
   "type": "module",
   "description": "Local bridge daemon for Grawd (ACP + Conversation Store + Git/Workspace API)",

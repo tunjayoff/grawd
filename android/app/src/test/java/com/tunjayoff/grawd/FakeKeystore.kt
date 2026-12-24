@@ -23,7 +23,9 @@ object FakeKeystore {
 
     fun install() {
         keys.clear()
-        if (Security.getProvider(NAME) == null) Security.addProvider(FakeProvider())
+        // Robolectric loads this class once per configuration, but the JVM has only one list of providers
+        Security.removeProvider(NAME)
+        Security.addProvider(FakeProvider())
     }
 
     private const val NAME = "AndroidKeyStore"

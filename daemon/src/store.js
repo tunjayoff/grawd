@@ -5,7 +5,7 @@ import { BoundedMap } from './bounded-map.js';
 import { AGY_BRAIN_DIR, AGY_DB_PATH } from './config.js';
 import { ConversationDb } from './conversation-db.js';
 import { isDatabaseBusy } from './errors.js';
-import { JsonlFollower, JsonlTail, readTailLines } from './jsonl-reader.js';
+import { JsonlFollower, JsonlTail, isLineStart, readLinesBefore } from './jsonl-reader.js';
 import { planFromToolCall } from './plan.js';
 import { fileUriToPath } from './platform.js';
 
@@ -698,49 +698,60 @@ function parseTranscriptLine(text, offset) {
   return isTruncated(step) ? { uid, truncatedStep: step, part: null } : { uid, truncatedStep: null, part: digestStep(step, uid) };
 }
 
+/** Names a step in both transcript files. After a rewind its index is used again, but at another time. */
+const stepKey = (index, createdAt) => `${index}@${createdAt || ''}`;
+
 /** Replaces truncated text with the original from transcript_full.jsonl, reading that file only for new steps. */
-function hydrateTruncatedSteps(conversationId, entries) {
+function hydrateTruncatedSteps(conversationId, entries, { wholeFile = false } = {}) {
   const truncated = entries.filter((entry) => entry.truncatedStep);
   if (truncated.length === 0) return;
-  const found = loadFullSteps(conversationId, new Set(truncated.map((e) => e.truncatedStep.step_index)));
+  const wanted = new Map(truncated.map(({ truncatedStep: step }) => [stepKey(step.step_index, step.created_at), step.step_index]));
+  const found = loadFullSteps(conversationId, wanted, wholeFile);
   for (const entry of truncated) {
     const step = entry.truncatedStep;
-    const full = found.get(step.step_index);
+    const full = found.get(stepKey(step.step_index, step.created_at));
     entry.part = digestStep({ ...step, ...full }, entry.uid);
     // Without an answer yet the next refresh tries again
     if (full !== undefined) entry.truncatedStep = null;
   }
 }
 
-/** Maps a step index to its full text fields, or to null when they are out of reach for good. */
-function loadFullSteps(conversationId, wanted) {
+/**
+ * Maps the keys of `wanted` (step key -> step index) to their full text fields, or to null when they are out of
+ * reach for good. Only the end of the file is searched unless `wholeFile` is set.
+ */
+function loadFullSteps(conversationId, wanted, wholeFile) {
   const found = new Map();
-  let lines;
+  const filePath = getFullTranscriptPath(conversationId);
+  let oldestSeen = Infinity;
   try {
-    lines = readTailLines(getFullTranscriptPath(conversationId), FULL_TRANSCRIPT_TAIL_BYTES);
+    let end = fs.statSync(filePath).size;
+    do {
+      const lines = readLinesBefore(filePath, end, { maxBytes: FULL_TRANSCRIPT_TAIL_BYTES });
+      for (const { text } of lines.reverse()) {
+        const index = text.match(/"step_index"\s*:\s*(\d+)/)?.[1];
+        if (index === undefined) continue;
+        oldestSeen = Math.min(oldestSeen, Number(index));
+        const key = stepKey(index, text.match(/"created_at"\s*:\s*"([^"]*)"/)?.[1]);
+        if (!wanted.has(key) || found.has(key)) continue;
+        try {
+          const { content, thinking } = JSON.parse(text);
+          found.set(key, {
+            ...(typeof content === 'string' && { content }),
+            ...(typeof thinking === 'string' && { thinking }),
+          });
+        } catch {
+          // Still being written; the next refresh retries it
+        }
+      }
+      end = lines.at(-1)?.offset ?? 0; // The oldest one, they are reversed
+    } while (wholeFile && end > 0 && found.size < wanted.size);
   } catch {
     return found; // The full transcript is optional; the truncated text stays visible
   }
-  let oldestSeen = Infinity;
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const match = lines[i].text.match(/"step_index"\s*:\s*(\d+)/);
-    if (!match) continue;
-    const idx = Number(match[1]);
-    oldestSeen = Math.min(oldestSeen, idx);
-    if (!wanted.has(idx) || found.has(idx)) continue;
-    try {
-      const { content, thinking } = JSON.parse(lines[i].text);
-      found.set(idx, {
-        ...(typeof content === 'string' && { content }),
-        ...(typeof thinking === 'string' && { thinking }),
-      });
-    } catch {
-      // Still being written; the next refresh retries it
-    }
-  }
   // Steps older than the tail will never be found, so do not reread megabytes for them on every update
-  for (const idx of wanted) {
-    if (!found.has(idx) && idx < oldestSeen) found.set(idx, null);
+  for (const [key, index] of wanted) {
+    if (!found.has(key) && index < oldestSeen) found.set(key, null);
   }
   return found;
 }
@@ -819,7 +830,6 @@ function applyToolResult(target, { output, exitCode, status }) {
   }
 }
 
-/** Joins the already parsed steps into fresh message objects; only this cheap part runs on every update. */
 /** Whether the conversation began before the part of it that `readTranscriptMessages` returns. */
 export function hasEarlierMessages(conversationId) {
   const [first] = getTranscriptEntries(conversationId);
@@ -827,12 +837,36 @@ export function hasEarlierMessages(conversationId) {
 }
 
 export function readTranscriptMessages(conversationId, { isRunning = null } = {}) {
+  return joinEntries(getTranscriptEntries(conversationId), isRunning);
+}
+
+/**
+ * The messages right before the one with the id `messageId`, about as many as `readTranscriptMessages` returns.
+ * Returns null when the transcript does not contain that message (any more).
+ */
+export function readEarlierMessages(conversationId, messageId) {
+  const filePath = getTranscriptPath(conversationId);
+  let end = parseInt(messageId.match(/^step-.*-([0-9a-z]+)$/)?.[1], 36); // See parseTranscriptLine
+  if (!Number.isSafeInteger(end) || !isLineStart(filePath, end)) return null;
+  for (;;) {
+    const lines = readLinesBefore(filePath, end, { maxBytes: TRANSCRIPT_TAIL_BYTES, maxLines: TRANSCRIPT_TAIL_STEPS });
+    const entries = lines.map(({ text, offset }) => parseTranscriptLine(text, offset)).filter(Boolean);
+    hydrateTruncatedSteps(conversationId, entries, { wholeFile: true });
+    const messages = joinEntries(entries, false);
+    end = lines[0]?.offset ?? 0;
+    // Steps that show nothing must not look like the beginning of the conversation
+    if (messages.length > 0 || end === 0) return { messages, hasEarlierMessages: end > 0 };
+  }
+}
+
+/** Joins the already parsed steps into fresh message objects; only this cheap part runs on every update. */
+function joinEntries(entries, isRunning) {
   const messages = [];
   const allToolCalls = [];
   let pendingToolCards = [];
   const runningTaskCards = new Map(); // taskId -> toolCall ref
 
-  for (const { uid, part } of getTranscriptEntries(conversationId)) {
+  for (const { uid, part } of entries) {
     if (part?.kind === 'user') {
       // Any earlier in-progress tool without a live task finishes when a new user turn starts
       finishToolCalls(allToolCalls);

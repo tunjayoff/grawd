@@ -49,6 +49,38 @@ class LiveUpdateTest {
         assertEquals("new", next[1].text)
     }
 
+    private fun window(vararg ids: String) = ids.map { message(it) }
+    private fun ActiveChatState.ids() = (earlier.messages + messages).map { it.id }
+
+    @Test
+    fun `messages that leave the window are kept in front of it`() {
+        val running = message("1").copy(toolCalls = listOf(ToolCallItem(id = "c", status = "in_progress")))
+        var chat = ActiveChatState("s", messages = listOf(running) + window("2", "3"))
+        val update = TranscriptUpdate(hasEarlierMessages = true)
+        chat = chat.withTranscript(update, 2, window("2", "3", "4"))
+        assertEquals(listOf("1", "2", "3", "4"), chat.ids())
+        assertEquals("nobody would report its end", "completed", chat.earlier.messages.single().toolCalls.single().status)
+        assertFalse("the conversation is known from its beginning", chat.hasMoreEarlier)
+
+        chat = chat.withTranscript(update, 3, window("8", "9"))
+        assertEquals("there may be others in between", listOf("8", "9"), chat.ids())
+        assertTrue(chat.hasMoreEarlier)
+    }
+
+    @Test
+    fun `a page goes in front of the message it was requested for`() {
+        val chat = ActiveChatState("s", messages = window("5", "6"), hasEarlierMessages = true)
+            .withEarlierStatus(EarlierMessages.Status.LOADING)
+        val page = EarlierMessagesResponse(window("3", "4"), hasEarlierMessages = true)
+        val moved = chat.withTranscript(TranscriptUpdate(), 2, window("6", "7")).withEarlierPage("5", page)
+        assertEquals(listOf("3", "4", "5", "6", "7"), moved.ids())
+        assertTrue(moved.hasMoreEarlier)
+        assertEquals("arrived twice", moved, moved.withEarlierPage("5", page))
+        val complete = moved.withEarlierPage("3", EarlierMessagesResponse())
+        assertFalse(complete.hasMoreEarlier)
+        assertFalse(complete.withTranscript(TranscriptUpdate(hasEarlierMessages = true), 3, window("7")).hasMoreEarlier)
+    }
+
     @Test
     fun `an answered question is told apart from one that is not mentioned`() {
         val json = Json { ignoreUnknownKeys = true }

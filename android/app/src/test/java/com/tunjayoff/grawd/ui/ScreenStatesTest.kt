@@ -60,6 +60,7 @@ import org.robolectric.annotation.GraphicsMode
 import org.robolectric.shadows.ShadowToast
 
 private const val SESSION = "3f2504e0-4f89-11d3-9a0c-0305e82c3301"
+private const val EARLIER = "/api/sessions/$SESSION/earlier"
 private const val GIT = """"git":{"isRepo":true,"branch":"main","dirty":true,"changedCount":1,"files":[{"status":"?","path":"new.txt"}]}"""
 
 /** What the screens show while something loads, after it failed, and when there is little room. */
@@ -303,9 +304,73 @@ class ScreenStatesTest {
     }
 
     @Test
-    fun `a chat that is not shown from its beginning says so`() {
+    fun `a workstation that cannot send earlier messages is not asked again`() {
         showChat(extra = """"hasEarlierMessages":true,""")
         waitForText(s.earlierMessagesOnPc)
+        assertEquals(1, workstation.count("GET $EARLIER"))
+    }
+
+    @Test
+    fun `scrolling to the top loads what came before and keeps the place`() {
+        fun page(ids: IntRange, more: Boolean) =
+            """{"messages":[${ids.joinToString(",") { message(it).replace("message $it", "older $it") }}],"hasEarlierMessages":$more}"""
+        val isMeasured = CountDownLatch(1)
+        workstation.handle("GET $EARLIER") { request ->
+            isMeasured.await()
+            val before = request.requestUrl!!.queryParameter("before")
+            workstation.json(200, if (before == "1") page(-30..0, more = true) else page(-31..-31, more = false))
+        }
+        showChat(extra = """"hasEarlierMessages":true,""", messages = 40)
+        compose.waitForIdle()
+        assertEquals("not before it is needed", 0, workstation.count("GET $EARLIER"))
+
+        val list = compose.onNode(hasScrollToIndexAction())
+        list.performScrollToIndex(0)
+        val before = compose.onNodeWithText("message 1").getUnclippedBoundsInRoot().top
+        isMeasured.countDown()
+        eventuallyTrue("page") { repo.activeChat.value!!.earlier.messages.size == 31 }
+        compose.waitForIdle()
+        assertEquals(before.value, compose.onNodeWithText("message 1").getUnclippedBoundsInRoot().top.value, 1f)
+        assertEquals("one page at a time", 1, workstation.count("GET $EARLIER"))
+
+        list.performScrollToIndex(0)
+        eventuallyTrue("beginning") { !repo.activeChat.value!!.hasMoreEarlier }
+        compose.waitForIdle()
+        compose.onNodeWithText("older -30").assertIsDisplayed()
+        list.performScrollToIndex(0)
+        compose.onNodeWithText("older -31").assertIsDisplayed()
+        assertEquals(2, workstation.count("GET $EARLIER"))
+    }
+
+    @Test
+    fun `the task of an agent that has only used tools since is shown without scrolling`() {
+        fun call(i: Int) = """{"id":"$i","role":"assistant","toolCalls":[{"id":"c$i","name":"run_command","kind":"execute","status":"completed"}]}"""
+        workstation.reply(
+            "GET $EARLIER",
+            """{"messages":[{"id":"0","role":"user","text":"the task"},${call(1)},${call(2)}],"hasEarlierMessages":false}""",
+        )
+        workstation.reply(
+            "GET /api/sessions/$SESSION",
+            """{"rev":1,"meta":{"id":"$SESSION","title":"t","cwd":"/w","isActive":true},"live":{"running":true},""" +
+                """"hasEarlierMessages":true,"messages":[${call(3)},${call(4)}]}""",
+        )
+        connect()
+        repo.openSession(SESSION)
+        show { ChatScreen(repo, onBack = {}) }
+        waitForText("the task")
+        compose.onNodeWithText("the task").assertIsDisplayed()
+        compose.onNodeWithText("4", substring = true).assertIsDisplayed() // One row for all four commands
+    }
+
+    @Test
+    fun `earlier messages that could not be loaded can be asked for again`() {
+        workstation.reply("GET $EARLIER", """{"error":"busy"}""", status = 503)
+        showChat(extra = """"hasEarlierMessages":true,""")
+        waitForText(s.earlierMessagesFailed)
+        workstation.reply("GET $EARLIER", """{"messages":[${message(0)}],"hasEarlierMessages":false}""")
+        compose.onNodeWithText(s.earlierMessagesFailed, substring = true).performClick()
+        waitForText("message 0")
+        compose.onNodeWithText(s.earlierMessagesFailed, substring = true).assertDoesNotExist()
     }
 
     @Test

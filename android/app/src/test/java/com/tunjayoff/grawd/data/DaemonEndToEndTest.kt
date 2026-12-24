@@ -116,6 +116,23 @@ class DaemonEndToEndTest {
     }
 
     @Test
+    fun `a long conversation is loaded back to its beginning`() {
+        val logs = File(started.home, ".gemini/antigravity-cli/brain/${started.sessionId}/.system_generated/logs").apply { mkdirs() }
+        File(logs, "transcript.jsonl").writeText(
+            """{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"the task"}""" + "\n" +
+                (1..600).joinToString("") { """{"step_index":$it,"type":"PLANNER_RESPONSE","content":"r$it"}""" + "\n" },
+        )
+        repo.openSession(started.sessionId)
+        eventuallyTrue("end") { chat.messages.lastOrNull()?.text == "r600" && !chat.isLoading }
+        while (chat.hasMoreEarlier) {
+            val oldest = chat.oldestMessageId
+            repo.loadEarlierMessages()
+            eventuallyTrue("page") { chat.oldestMessageId != oldest }
+        }
+        assertEquals(listOf("the task") + (1..600).map { "r$it" }, (chat.earlier.messages + chat.messages).map { it.text })
+    }
+
+    @Test
     fun `files are read with ranges over the pinned connection`() = runBlocking {
         val log = File(started.home, "task çıktı.log").apply { writeText("begin\n" + "x".repeat(5000) + "\nend") }
         assertEquals("begin", String(repo.api.readFileBytes(log.path, "", 5)))

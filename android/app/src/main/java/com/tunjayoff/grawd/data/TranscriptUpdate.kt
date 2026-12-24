@@ -59,6 +59,7 @@ internal fun List<ChatMessage>.reusing(known: List<ChatMessage>): List<ChatMessa
 internal fun ActiveChatState.withTranscript(update: TranscriptUpdate, rev: Long?, messages: List<ChatMessage>) = copy(
     rev = rev,
     messages = messages,
+    earlier = earlierThan(messages),
     hasEarlierMessages = update.hasEarlierMessages ?: hasEarlierMessages,
     title = update.title?.ifBlank { null } ?: title,
     terminalState = update.terminalState?.ifBlank { null } ?: terminalState,
@@ -103,6 +104,7 @@ internal fun ActiveChatState.promptsMissingIn(
 internal fun ActiveChatState.withTranscriptOf(newer: ActiveChatState) = copy(
     rev = newer.rev,
     messages = newer.messages,
+    earlier = newer.earlier,
     hasEarlierMessages = newer.hasEarlierMessages,
     title = newer.title,
     terminalState = newer.terminalState,

@@ -43,6 +43,7 @@ What mattered to me while building it:
 ## What it does
 
 - **Live sessions:** streaming replies, thinking, tool calls and plans
+- **Whole conversations:** scroll up to the first message, however long the session is
 - **Questions:** answer with a tap or in your own words, also when they were asked in the terminal
 - **Approvals:** allow or deny commands, file changes and tools, also when `agy` asks in the terminal, for itself or for a subagent
 - **Model and mode:** switch them from the message box, also while the session is open in a terminal

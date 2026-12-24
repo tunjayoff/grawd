@@ -14,25 +14,46 @@ function readFully(fd, position, length) {
   return buf.subarray(0, filled);
 }
 
-/** Reads the last `maxBytes` of a JSONL file as `{ offset, text }` lines; offsets are absolute file positions. */
-export function readTailLines(filePath, maxBytes) {
+/**
+ * The lines right before the position `end` as `{ offset, text }`, at most `maxLines` within `maxBytes`. A line that
+ * alone is larger is returned nevertheless, so only the beginning of the file has nothing before it.
+ */
+export function readLinesBefore(filePath, end, { maxBytes, maxLines = Infinity }) {
   const fd = fs.openSync(filePath, 'r');
   try {
-    const { size } = fs.fstatSync(fd);
-    const start = Math.max(0, size - maxBytes);
-    const data = readFully(fd, start, size - start);
-    // When starting mid-file the first line is almost certainly cut in half
-    let lineStart = start === 0 ? 0 : data.indexOf(NEWLINE) + 1;
-    const lines = [];
-    while (lineStart < data.length) {
-      const newlineAt = data.indexOf(NEWLINE, lineStart);
-      const lineEnd = newlineAt === -1 ? data.length : newlineAt;
-      if (lineEnd > lineStart) {
-        lines.push({ offset: start + lineStart, text: data.toString('utf8', lineStart, lineEnd) });
-      }
-      lineStart = lineEnd + 1;
+    for (let reach = maxBytes; ; reach *= 2) {
+      const windowStart = Math.max(0, end - reach);
+      // One byte earlier tells whether a line starts exactly at the window
+      const start = Math.max(0, windowStart - 1);
+      const data = readFully(fd, start, end - start);
+      const firstNewline = windowStart === 0 ? -1 : data.indexOf(NEWLINE);
+      const isInsideLine = windowStart > 0 && firstNewline === -1;
+      const lines = isInsideLine ? [] : splitLines(data, start, firstNewline + 1);
+      if (lines.length > 0 || windowStart === 0) return lines.slice(-maxLines);
     }
-    return lines;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function splitLines(data, start, from) {
+  const lines = [];
+  let lineStart = from;
+  while (lineStart < data.length) {
+    const newlineAt = data.indexOf(NEWLINE, lineStart);
+    const lineEnd = newlineAt === -1 ? data.length : newlineAt;
+    if (lineEnd > lineStart) lines.push({ offset: start + lineStart, text: data.toString('utf8', lineStart, lineEnd) });
+    lineStart = lineEnd + 1;
+  }
+  return lines;
+}
+
+/** Whether a line of the file starts at the position `offset`. */
+export function isLineStart(filePath, offset) {
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    if (offset >= fs.fstatSync(fd).size) return false;
+    return offset === 0 || readFully(fd, offset - 1, 1)[0] === NEWLINE;
   } finally {
     fs.closeSync(fd);
   }

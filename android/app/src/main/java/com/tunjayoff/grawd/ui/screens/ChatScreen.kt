@@ -64,6 +64,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -100,6 +101,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.tunjayoff.grawd.data.ActiveChatState
 import com.tunjayoff.grawd.data.ApiClient
 import com.tunjayoff.grawd.data.ChatMessage
+import com.tunjayoff.grawd.data.EarlierMessages
 import com.tunjayoff.grawd.data.GitSummary
 import com.tunjayoff.grawd.data.GrawdRepository
 import com.tunjayoff.grawd.data.ToolCallItem
@@ -135,6 +137,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 
@@ -151,6 +154,7 @@ private sealed interface DisplayItem {
     data class SystemNote(override val key: String, val text: String) : DisplayItem
     data class ActivityGroup(
         override val key: String,
+        val messageIds: List<String>,
         val toolCalls: List<ToolCallItem>,
         val thoughts: List<String>,
     ) : DisplayItem
@@ -161,11 +165,13 @@ private sealed interface DisplayItem {
     data class AssistantReply(override val key: String, val text: String) : DisplayItem
 }
 
+private fun activityKey(firstMessageId: String) = "act-$firstMessageId"
+
 private fun buildDisplayItems(messages: List<ChatMessage>): List<DisplayItem> {
     val out = mutableListOf<DisplayItem>()
     val pendingTools = mutableListOf<ToolCallItem>()
     val pendingThoughts = mutableListOf<String>()
-    var groupFirstId = ""
+    val groupIds = mutableListOf<String>()
     val usedKeys = HashMap<String, Int>()
 
     // Positions must not be part of a key: a long session loses its oldest messages, which moves all the others up
@@ -178,14 +184,15 @@ private fun buildDisplayItems(messages: List<ChatMessage>): List<DisplayItem> {
         if (pendingTools.isNotEmpty() || pendingThoughts.isNotEmpty()) {
             out.add(
                 DisplayItem.ActivityGroup(
-                    key = unique("act-$groupFirstId"),
+                    key = unique(activityKey(groupIds.first())),
+                    messageIds = groupIds.toList(),
                     toolCalls = pendingTools.toList(),
                     thoughts = pendingThoughts.toList(),
                 )
             )
             pendingTools.clear()
             pendingThoughts.clear()
-            groupFirstId = ""
+            groupIds.clear()
         }
     }
 
@@ -201,14 +208,14 @@ private fun buildDisplayItems(messages: List<ChatMessage>): List<DisplayItem> {
             }
             else -> {
                 if (msg.thinking.isNotBlank()) {
-                    if (groupFirstId.isEmpty()) groupFirstId = msg.id
+                    groupIds.add(msg.id)
                     pendingThoughts.add(msg.thinking)
                 }
                 if (msg.toolCalls.isNotEmpty()) {
                     val answeredQa = msg.toolCalls.filter { it.name == "ask_question" && it.qaPairs.isNotEmpty() }
                     val regularTools = msg.toolCalls.filterNot { it.name == "ask_question" && it.qaPairs.isNotEmpty() }
                     if (regularTools.isNotEmpty()) {
-                        if (groupFirstId.isEmpty()) groupFirstId = msg.id
+                        if (groupIds.lastOrNull() != msg.id) groupIds.add(msg.id)
                         pendingTools.addAll(regularTools)
                     }
                     if (answeredQa.isNotEmpty()) {
@@ -300,7 +307,9 @@ fun ChatScreen(
         }
     }
 
-    val displayItems = remember(state.messages) { buildDisplayItems(state.messages) }
+    val displayItems = remember(state.earlier.messages, state.messages) {
+        buildDisplayItems(state.earlier.messages + state.messages)
+    }
 
     val listState = rememberLazyListState(
         initialFirstVisibleItemIndex = (displayItems.size).coerceAtLeast(0),
@@ -337,6 +346,14 @@ fun ChatScreen(
         }
     }
 
+    HoldPlace(listState, displayItems, firstIndex = if (state.hasMoreEarlier) 1 else 0)
+    if (didInitialScroll && state.hasMoreEarlier && state.earlier.status == EarlierMessages.Status.IDLE) {
+        LaunchedEffect(state.sessionId) {
+            withFrameNanos {} // Until then the list still looks like before the page that has just arrived
+            snapshotFlow { listState.layoutInfo.visibleItemsInfo.any { it.key == EARLIER_KEY } }.first { it }
+            repo.loadEarlierMessages()
+        }
+    }
     if (didInitialScroll) FollowTail(listState, isRunning = state.isRunning, isStreaming = state.isStreaming)
     val listAlpha by animateFloatAsState(
         targetValue = if (didInitialScroll) 1f else 0f,
@@ -583,15 +600,9 @@ fun ChatScreen(
                             contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 20.dp, bottom = 20.dp),
                             verticalArrangement = Arrangement.spacedBy(18.dp),
                         ) {
-                            if (state.hasEarlierMessages) {
-                                item(key = "earlier") {
-                                    Text(
-                                        text = s.earlierMessagesOnPc,
-                                        fontSize = 13.sp,
-                                        color = palette.textMuted,
-                                        textAlign = TextAlign.Center,
-                                        modifier = Modifier.fillMaxWidth(),
-                                    )
+                            if (state.hasMoreEarlier) {
+                                item(key = EARLIER_KEY) {
+                                    EarlierMessagesRow(state.earlier.status, onRetry = repo::loadEarlierMessages)
                                 }
                             }
                             items(displayItems, key = { it.key }) { item ->
@@ -902,6 +913,62 @@ fun ChatScreen(
 
 /** The messages that fit on the first screen, whatever they consist of. */
 private const val PREPARED_ITEMS = 16
+
+private const val EARLIER_KEY = "earlier"
+
+/** Stands above the oldest message that is shown while there are older ones. */
+@Composable
+private fun EarlierMessagesRow(status: EarlierMessages.Status, onRetry: () -> Unit) {
+    val palette = LocalGrawdPalette.current
+    val s = LocalStrings.current
+    Box(modifier = Modifier.fillMaxWidth().heightIn(min = 24.dp), contentAlignment = Alignment.Center) {
+        when (status) {
+            EarlierMessages.Status.IDLE, EarlierMessages.Status.LOADING ->
+                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = palette.textMuted)
+            EarlierMessages.Status.FAILED -> Text(
+                text = "${s.earlierMessagesFailed} · ${s.tapToRetry}",
+                fontSize = 13.sp,
+                color = palette.textSecondary,
+                textAlign = TextAlign.Center,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable(onClick = onRetry)
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+            )
+            EarlierMessages.Status.UNSUPPORTED -> Text(
+                text = s.earlierMessagesOnPc,
+                fontSize = 13.sp,
+                color = palette.textMuted,
+                textAlign = TextAlign.Center,
+            )
+        }
+    }
+}
+
+/**
+ * What is being read stays where it is when older messages appear above it. The list does that by itself, but only
+ * as long as its first visible item remains: not at the very top, and not for activity that an older one absorbs.
+ * [firstIndex] is the position of the first of the [items] in the list.
+ */
+@Composable
+private fun HoldPlace(listState: LazyListState, items: List<DisplayItem>, firstIndex: Int) {
+    val oldestKey = items.firstOrNull()?.key
+    val shownOldestKey = remember(listState) { arrayOf(oldestKey) }
+    SideEffect {
+        if (shownOldestKey[0] == oldestKey) return@SideEffect
+        shownOldestKey[0] = oldestKey
+        // Still the layout from before this change
+        val visible = listState.layoutInfo.visibleItemsInfo
+        val top = visible.firstOrNull() ?: return@SideEffect
+        if (top.key != EARLIER_KEY && items.any { it.key == top.key }) return@SideEffect
+        val anchor = visible.firstOrNull { it.key != EARLIER_KEY } ?: return@SideEffect
+        val position = items.indexOfFirst { item ->
+            item.key == anchor.key ||
+                (item is DisplayItem.ActivityGroup && item.messageIds.any { activityKey(it) == anchor.key })
+        }
+        if (position >= 0) listState.requestScrollToItem(firstIndex + position, -anchor.offset)
+    }
+}
 
 /**
  * Keeps the end of the chat in view while messages arrive, unless the user has scrolled away from it. A reply

@@ -9,7 +9,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { addConversation, appendSteps, createDatabase, setRunning, transcriptPath, waitFor } from './helpers/harness.js';
 
 const store = await import('../src/store.js');
-const { JsonlFollower, readTailLines } = await import('../src/jsonl-reader.js');
+const { JsonlFollower, isLineStart, readLinesBefore } = await import('../src/jsonl-reader.js');
 const { getGitDiff, getGitSummary, parseGitStatus } = await import('../src/system.js');
 
 before(createDatabase);
@@ -71,8 +71,15 @@ describe('transcript', () => {
   test('the tail starts at a line boundary with true offsets', () => {
     const file = path.join(home, 'tail.jsonl');
     fs.writeFileSync(file, 'aaaa\nbbbb\ncccc\n');
-    assert.deepEqual(readTailLines(file, 7), [{ offset: 10, text: 'cccc' }]);
-    assert.deepEqual(readTailLines(file, 99).map((l) => l.offset), [0, 5, 10]);
+    const offsets = (end, limits) => readLinesBefore(file, end, limits).map((l) => l.offset);
+    const { size } = fs.statSync(file);
+    assert.deepEqual(readLinesBefore(file, size, { maxBytes: 7 }), [{ offset: 10, text: 'cccc' }]);
+    assert.deepEqual(offsets(size, { maxBytes: 99 }), [0, 5, 10]);
+    assert.deepEqual(offsets(size, { maxBytes: 99, maxLines: 2 }), [5, 10]);
+    assert.deepEqual(offsets(10, { maxBytes: 5 }), [5], 'a line that starts exactly at the window');
+    assert.deepEqual(offsets(10, { maxBytes: 1 }), [5], 'a line larger than the window');
+    assert.deepEqual(offsets(0, { maxBytes: 5 }), []);
+    assert.deepEqual([0, 5, 6, 10, size].map((at) => isLineStart(file, at)), [true, true, false, true, false]);
   });
 
   test('background tasks are tracked incrementally', () => {
