@@ -298,7 +298,8 @@ const transcriptIndexes = new BoundedMap(32); // conversationId -> TranscriptInd
 class TranscriptIndex {
   #follower;
   #tasks = new Map();
-  #pendingTools = [];
+  #timers = new Map(); // task -> what ends it, for tasks of the `schedule` tool
+  #tools = new BoundedMap(256); // step index of the reply -> the tool call it answers
   #pendingRoles = [];
 
   constructor(filePath) {
@@ -311,7 +312,8 @@ class TranscriptIndex {
       this.#follower.readNewLines({
         onRestart: () => {
           this.#tasks.clear();
-          this.#pendingTools = [];
+          this.#timers.clear();
+          this.#tools.clear();
           this.#pendingRoles = [];
           this.subagentRoles.clear();
         },
@@ -333,7 +335,11 @@ class TranscriptIndex {
   }
 
   listTasks() {
-    const list = [...this.#tasks.values()].reverse();
+    const now = Date.now();
+    // A timer whose agy was killed never reports back, but it cannot outlast its duration either
+    const list = [...this.#tasks.values()].reverse().map((task) => (
+      task.status === 'running' && this.#timers.get(task)?.endsAt < now ? { ...task, status: 'completed' } : task
+    ));
     return [
       ...list.filter((t) => t.status === 'running'),
       ...list.filter((t) => t.status !== 'running').slice(0, 20),
@@ -359,44 +365,62 @@ class TranscriptIndex {
 
   #recordTasks(step) {
     if (step.type === 'PLANNER_RESPONSE' && Array.isArray(step.tool_calls)) {
-      this.#pendingTools = step.tool_calls.map((tc) => {
-        const args = tc.args || {};
-        return {
+      step.tool_calls.forEach((tc, i) => {
+        const arg = (name) => String(parseArgString(tc.args?.[name]) || '').trim();
+        // Replies can come late, out of order or twice, but each keeps the step index that follows from its call
+        this.#tools.set(step.step_index + 1 + i, {
           name: tc.name || '',
-          summary: String(parseArgString(args.toolSummary) || '').trim(),
-          command: String(parseArgString(args.CommandLine) || '').trim(),
-          action: String(parseArgString(args.Action) || '').trim(),
-          taskId: String(parseArgString(args.TaskId) || '').trim(),
-        };
+          summary: arg('toolSummary'),
+          command: arg('CommandLine'),
+          prompt: arg('Prompt'),
+          cron: arg('CronExpression'),
+          durationSeconds: Number(arg('DurationSeconds')),
+          timerCondition: arg('TimerCondition'),
+          maxIterations: Number(arg('MaxIterations')),
+        });
+        const killed = tc.name === 'manage_task' && arg('Action') === 'kill' ? this.#tasks.get(arg('TaskId')) : null;
+        if (killed?.status === 'running') killed.status = 'stopped';
       });
-      for (const tc of this.#pendingTools) {
-        const task = tc.name === 'manage_task' && tc.action === 'kill' ? this.#tasks.get(tc.taskId) : null;
-        if (task) task.status = 'stopped';
-      }
     } else if (step.type === 'GENERIC' && step.source === 'MODEL') {
-      this.#recordStartedTask(step, this.#pendingTools.shift());
+      this.#recordStartedTask(step, this.#tools.get(step.step_index));
     } else if (step.type === 'SYSTEM_MESSAGE') {
-      this.#recordTaskEnd(String(step.content || ''));
+      const content = String(step.content || '');
+      this.#recordTaskEnd(content);
+      this.#recordTimerEnd(content);
     }
   }
 
   #recordStartedTask(step, tool) {
     if (tool && tool.name !== 'run_command' && tool.name !== 'schedule') return;
     const content = String(step.content || '');
-    const idMatch = content.match(/Tool is running as a background task with task id:\s*([0-9a-f-]+\/task-\d+)/i);
+    // Only at the start: the output of a command or a file may quote the same words
+    const idMatch = content.match(/^(?:Created At:.*\n)?Tool is running as a background task with task id:\s*([0-9a-f-]+\/task-\d+)/i);
     if (!idMatch) return;
     const id = idMatch[1];
     const shortId = id.split('/').pop();
-    const command = tool?.command || '';
-    this.#tasks.set(id, {
+    const description = content.split('\nTask Description: ')[1]?.split('\nTask logs are available at:')[0].trim() || '';
+    const [schedule, kind] = description.match(/^(Timer|Cron): .*?, Prompt: /) || [];
+    const isSchedule = tool ? tool.name === 'schedule' : Boolean(schedule);
+    const command = tool?.command || (isSchedule ? '' : description);
+    const subject = isSchedule ? tool?.prompt || description.slice(schedule?.length) : command;
+    const task = {
       id,
       shortId,
-      title: tool?.summary || command.split('\n')[0].slice(0, 80) || shortId,
+      title: tool?.summary || subject.split('\n')[0].slice(0, 80) || shortId,
       command: command.slice(0, 4000),
       status: 'running',
       exitCode: null,
       createdAt: step.created_at || '',
       logPath: parseTaskLogPath(content),
+    };
+    this.#timers.delete(this.#tasks.get(id)); // The same step can be written twice
+    this.#tasks.set(id, task);
+    if (!isSchedule) return;
+    const isRecurring = tool?.cron || kind === 'Cron';
+    this.#timers.set(task, isRecurring ? { firesLeft: tool?.maxIterations || Infinity } : {
+      firesLeft: 1,
+      condition: tool?.timerCondition,
+      endsAt: Date.parse(step.created_at) + (tool?.durationSeconds || NaN) * 1000,
     });
   }
 
@@ -408,6 +432,21 @@ class TranscriptIndex {
     } else if (content.includes('All your subagents and background tasks have been stopped')) {
       for (const task of this.#tasks.values()) {
         if (task.status === 'running') task.status = 'stopped';
+      }
+    }
+  }
+
+  /** agy never says that a timer ended: it fires as a message of its own, or the message it waited for cancels it. */
+  #recordTimerEnd(content) {
+    const sender = content.match(/^\[Message\] .*?\bsender=(\S+)/m)?.[1];
+    if (!sender) return;
+    for (const [task, timer] of this.#timers) {
+      if (task.status !== 'running') continue;
+      if (task.id === sender) {
+        timer.firesLeft--;
+        if (timer.firesLeft <= 0) task.status = 'completed';
+      } else if (timer.condition === 'any' || timer.condition === sender) {
+        task.status = 'stopped';
       }
     }
   }

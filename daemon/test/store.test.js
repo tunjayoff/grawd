@@ -96,6 +96,187 @@ describe('transcript', () => {
     assert.deepEqual(store.listBackgroundTasks(id).map((t) => [t.status, t.exitCode]), [['failed', 2]]);
   });
 
+  describe('background tasks', () => {
+    /** A conversation whose steps are written the way agy writes them. */
+    function startConversation() {
+      const id = crypto.randomUUID();
+      let next = 1;
+      const append = (step) => appendSteps(id, [{ step_index: next++, created_at: new Date().toISOString(), ...step }]);
+      const conversation = {
+        id,
+        taskId: (n) => `${id}/task-${n}`,
+        /** Returns the step index of the first reply. agy encodes every argument as JSON. */
+        call(...tools) {
+          append({
+            type: 'PLANNER_RESPONSE',
+            tool_calls: tools.map(([name, args]) => ({
+              name, args: Object.fromEntries(Object.entries(args).map(([k, v]) => [k, JSON.stringify(v)])),
+            })),
+          });
+          return next;
+        },
+        reply: (content, extra) => append({ type: 'GENERIC', source: 'MODEL', content: `Created At: 2026-12-25T19:49:45+03:00\n${content}`, ...extra }),
+        started: (description, { step = next, ...extra } = {}) => {
+          conversation.reply([
+            `Tool is running as a background task with task id: ${id}/task-${step}`,
+            `Task Description: ${description}`,
+            `Task logs are available at: file:///tmp/task-${step}.log`,
+          ].join('\n'), { step_index: step, ...extra });
+          next = Math.max(next, step + 1);
+          return `${id}/task-${step}`;
+        },
+        schedule(args, extra) {
+          conversation.call(['schedule', args]);
+          const when = args.CronExpression ? `Cron: ${args.CronExpression}` : `Timer: ${args.DurationSeconds}s`;
+          return conversation.started(`${when}, Prompt: ${args.Prompt}`, extra);
+        },
+        message: (sender, content) => append({
+          type: 'SYSTEM_MESSAGE', source: 'SYSTEM',
+          content: 'The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n'
+            + `[Message] timestamp=2026-12-25T16:59:45Z sender=${sender} priority=MESSAGE_PRIORITY_HIGH content=${content}\n</SYSTEM_MESSAGE>`,
+        }),
+        task: (taskId) => store.listBackgroundTasks(id).find((t) => t.id === taskId),
+        status: (taskId) => conversation.task(taskId)?.status,
+      };
+      return conversation;
+    }
+
+    test('a one-shot timer is completed once it fires', () => {
+      const c = startConversation();
+      const timer = c.schedule({ DurationSeconds: 600, Prompt: 'Check the build', TimerCondition: 'any' });
+      assert.deepEqual(c.task(timer), {
+        id: timer, shortId: 'task-2', title: 'Check the build', command: '', status: 'running', exitCode: null,
+        createdAt: c.task(timer).createdAt, logPath: '/tmp/task-2.log',
+      });
+      c.message(timer, 'Check the build');
+      assert.equal(c.status(timer), 'completed');
+      c.message(c.taskId(99), 'something else');
+      assert.equal(c.status(timer), 'completed', 'a later message no longer cancels it');
+    });
+
+    test('a message cancels the timers that wait for it', () => {
+      const c = startConversation();
+      const subagent = crypto.randomUUID();
+      const timer = (condition) => c.schedule({ DurationSeconds: 600, Prompt: 'Check', ...(condition && { TimerCondition: condition }) });
+      const [any, forTask, forSubagent, unconditional] = [timer('any'), timer(c.taskId(151)), timer(subagent), timer()];
+      const statuses = () => [any, forTask, forSubagent, unconditional].map(c.status);
+      appendSteps(c.id, [userStep(90)]);
+      assert.deepEqual(statuses(), ['running', 'running', 'running', 'running'], 'the user is not a sender');
+      c.message(c.taskId(15), 'Background command is still running after 120s: sleep 999');
+      assert.deepEqual(statuses(), ['stopped', 'running', 'running', 'running']);
+      c.message(c.taskId(151), `Task id "${c.taskId(151)}" finished with result:\nCommand exited with code 0.`);
+      assert.deepEqual(statuses(), ['stopped', 'stopped', 'running', 'running']);
+      c.message(subagent, 'I am done');
+      assert.deepEqual(statuses(), ['stopped', 'stopped', 'stopped', 'running']);
+    });
+
+    test('a stopped timer stays stopped when its message still arrives', () => {
+      const c = startConversation();
+      const timer = (condition) => c.schedule({ DurationSeconds: 600, Prompt: 'Check', TimerCondition: condition });
+      const [killed, cancelled] = [timer(c.taskId(98)), timer(c.taskId(99))];
+      c.call(['manage_task', { Action: 'kill', TaskId: killed }]);
+      c.message(c.taskId(99), 'done');
+      assert.deepEqual([killed, cancelled].map(c.status), ['stopped', 'stopped']);
+      for (const id of [killed, cancelled]) c.message(id, 'Check');
+      assert.deepEqual([killed, cancelled].map(c.status), ['stopped', 'stopped']);
+    });
+
+    test('a timer whose step is written twice is one timer', () => {
+      const c = startConversation();
+      const twice = (args) => {
+        const id = c.schedule({ Prompt: 'Check', ...args });
+        const when = args.CronExpression ? `Cron: ${args.CronExpression}` : `Timer: ${args.DurationSeconds}s`;
+        assert.equal(c.started(`${when}, Prompt: Check`, { step: Number(id.split('-').pop()) }), id);
+        return id;
+      };
+      const waiting = twice({ DurationSeconds: 600, TimerCondition: 'any' });
+      const cron = twice({ CronExpression: '*/5 * * * *', MaxIterations: 2 });
+      assert.deepEqual(store.listBackgroundTasks(c.id).map((t) => [t.id, t.status]), [[cron, 'running'], [waiting, 'running']]);
+      c.message(cron, 'Check');
+      assert.deepEqual([waiting, cron].map(c.status), ['stopped', 'running'], 'one message is one iteration');
+      c.message(cron, 'Check');
+      assert.deepEqual([waiting, cron].map(c.status), ['stopped', 'completed']);
+    });
+
+    test('a timer does not outlast its duration when agy never reports back', () => {
+      const c = startConversation();
+      const at = (secondsAgo) => ({ created_at: new Date(Date.now() - secondsAgo * 1000).toISOString() });
+      const expired = c.schedule({ DurationSeconds: 60, Prompt: 'Check' }, at(90));
+      const pending = c.schedule({ DurationSeconds: 600, Prompt: 'Check' }, at(90));
+      const cron = c.schedule({ CronExpression: '*/5 * * * *', Prompt: 'Check' }, at(90_000));
+      assert.deepEqual([expired, pending, cron].map(c.status), ['completed', 'running', 'running']);
+    });
+
+    test('a recurring schedule runs until its last iteration or until it is killed', () => {
+      const c = startConversation();
+      const cron = (args) => c.schedule({ CronExpression: '*/5 * * * *', IsDaemon: false, Prompt: 'Report progress', ...args });
+      const [limited, endless] = [cron({ MaxIterations: 3 }), cron()];
+      assert.equal(c.task(limited).title, 'Report progress');
+      const seen = [];
+      for (let i = 0; i < 3; i++) {
+        for (const id of [limited, endless]) c.message(id, 'Report progress');
+        seen.push([limited, endless].map(c.status));
+      }
+      assert.deepEqual(seen, [['running', 'running'], ['running', 'running'], ['completed', 'running']]);
+
+      c.call(['manage_task', { Action: 'status', TaskId: endless }]);
+      c.reply(`Task: ${endless}\nStatus: RUNNING`);
+      assert.equal(c.status(endless), 'running');
+      c.call(['manage_task', { Action: 'kill', TaskId: limited }], ['manage_task', { Action: 'kill', TaskId: endless }]);
+      c.reply(`Task "${limited}" is not running (status: DONE); nothing to kill.`);
+      c.reply(`Task "${endless}" cancelled.`);
+      assert.deepEqual([limited, endless].map(c.status), ['completed', 'stopped'], 'killing a finished task changes nothing');
+    });
+
+    test('tools called together keep their own replies', () => {
+      const c = startConversation();
+      const first = c.call(
+        ['read_file', { Path: '/tmp/a' }],
+        ['run_command', { CommandLine: 'npm test\necho done', toolSummary: 'Run the tests' }],
+        ['schedule', { DurationSeconds: 240, Prompt: 'Check the tests', TimerCondition: 'any' }],
+      );
+      // As agy does it: a slow step is written twice, and the replies need not arrive in order
+      c.reply('Step is still running', { step_index: first + 1 });
+      const timer = c.started('Timer: 4m, Prompt: Check the tests', { step: first + 2 });
+      const command = c.started('npm test\necho done', { step: first + 1 });
+      c.reply('OK', { step_index: first });
+      const summary = () => [command, timer].map((id) => [c.task(id).title, c.task(id).command, c.task(id).status]);
+      assert.deepEqual(summary(), [['Run the tests', 'npm test\necho done', 'running'], ['Check the tests', '', 'running']]);
+
+      c.message(command, 'Background command is still running after 120s: npm test');
+      assert.deepEqual(summary().map((t) => t[2]), ['running', 'stopped']);
+      c.message(command, `Task id "${command}" finished with result:\nDuration: 3m\nCommand exited with code 2.`);
+      assert.deepEqual([c.status(command), c.task(command).exitCode], ['failed', 2]);
+    });
+
+    test('a task whose call is unknown is described by its reply', () => {
+      const c = startConversation();
+      const command = c.started('npm test\necho done');
+      const timer = c.started('Timer: 1h 2m, Prompt: Check the tests');
+      const cron = c.started('Cron: 0,30 * * * *, Prompt: Report progress');
+      assert.deepEqual([command, timer, cron].map((id) => c.task(id).title), ['npm test', 'Check the tests', 'Report progress']);
+      assert.equal(c.task(command).command, 'npm test\necho done');
+      for (const id of [timer, cron]) c.message(id, 'fired');
+      assert.deepEqual([command, timer, cron].map(c.status), ['running', 'completed', 'running']);
+    });
+
+    test('a server restart stops what is still running', () => {
+      const c = startConversation();
+      const fired = c.schedule({ DurationSeconds: 600, Prompt: 'Check' });
+      c.message(fired, 'Check');
+      const pending = c.schedule({ DurationSeconds: 600, Prompt: 'Check' });
+      c.message('system', '[Notice] All your subagents and background tasks have been stopped due to server restart.');
+      assert.deepEqual([fired, pending].map(c.status), ['completed', 'stopped']);
+    });
+
+    test('output that quotes a started task does not start one', () => {
+      const c = startConversation();
+      c.call(['run_command', { CommandLine: 'cat transcript.jsonl' }]);
+      c.reply(`Command output:\nTool is running as a background task with task id: ${c.taskId(61)}`);
+      assert.deepEqual(store.listBackgroundTasks(c.id), []);
+    });
+  });
+
   test('refreshing a large transcript does not read it again', () => {
     const id = crypto.randomUUID();
     const filler = 'x'.repeat(100_000);
