@@ -56,11 +56,21 @@ describe('grawd-bridge.py', () => {
     assert.equal(typed().split('\x1b').length - 1, 2, 'only the bridge\'s own escape sequences');
   });
 
+  test('types a key only while the cursor is where it was seen, if that is asked for', async () => {
+    fs.truncateSync(recordPath);
+    const { screen, cols } = await send({ action: 'info' });
+    assert.equal(cols, 120);
+    const keys = (extra) => send({ action: 'send_keys', keys: 'x', ...extra });
+    assert.equal((await keys({ expect: ['> a'], exact: true })).error, 'screen_changed');
+    assert.equal((await keys({ expect: screen, exact: true })).ok, true);
+    await waitFor(() => typed().endsWith('x'), 'the one key that was expected');
+  });
+
   test('reports malformed and incomplete requests instead of acting on them', async () => {
     assert.equal((await exchange('{"action": "inject_prompt", "text": "cut', { end: true })).ok, false);
     assert.equal((await exchange('[]\n')).ok, false);
     assert.equal((await exchange('{"action":"info"')).ok, false, 'never finished');
     const info = await send({ action: 'info' });
-    assert.deepEqual([info.ok, info.protocol], [true, 3]);
+    assert.deepEqual([info.ok, info.protocol], [true, 4]);
   });
 });

@@ -64,7 +64,8 @@ import { TerminalBridge, detectModeFromCmdline } from './terminal-bridge.js';
 import { TerminalApprovals } from './terminal-approvals.js';
 import { configureTerminal, renameInTerminal } from './terminal-config.js';
 import { answerTerminalQuestion } from './terminal-question.js';
-import { isOrchestrator, readStatusRow, readTerminalState } from './terminal-screen.js';
+import { isOrchestrator, readStatusRow, readSubagentApproval, readTerminalState, readTerminalView } from './terminal-screen.js';
+import { notRunning, stopAgentInTerminal, stopTaskInTerminal, unconfirmed } from './terminal-tasks.js';
 import { LocalTitles, cleanTitle } from './titles.js';
 import { searchTranscript } from './transcript-search.js';
 import { searchWorkspaceFiles } from './workspace-files.js';
@@ -77,8 +78,16 @@ const MAX_WS_BACKLOG_BYTES = 32 * 1024 * 1024; // A frozen phone must not grow t
 const WS_CLOSE_REVOKED = 4001;
 const ESCAPE_GAP_MS = 1500; // Between two Escapes: in quick succession, they open agy's list for rewinding
 const TURN_START_MS = 5000; // Until agy's database says so, a prompt that was just typed counts as a running turn
+const UNKNOWN_SETTLES_MS = 1500;
 const REDRAW_POLL_MS = 100;
 const REDRAW_POLLS = 6;
+const STOP_PATIENCE_MS = 5000;
+const STOP_POLL_MS = 100;
+/** The bridge protocol that types a key only while the cursor of a list is where it was seen. */
+const EXACT_KEYS_PROTOCOL = 4;
+/** Every key that a phone can press in a terminal. It names one of them; which screens take it, readTerminalView decides. */
+const TERMINAL_KEYS = new Map([['escape', '\x1b']]);
+const KEY_TRIES = 5; // Clocks on the screen tick, and then the bridge does not find what was read a moment ago
 
 async function readJsonBody(req) {
   const chunks = [];
@@ -152,7 +161,7 @@ const INJECTION_ERRORS = {
 const isPanel = (kind) => kind === 'panel' || kind === 'unknown';
 
 /** What an app cannot tell from the version of the daemon. Apps that know a feature hide it when it is missing here. */
-const CAPABILITIES = ['rename', 'fork', 'search'];
+const CAPABILITIES = ['rename', 'fork', 'search', 'terminal_panel', 'stop_tasks'];
 
 const CLIENT_ID_RE = /^[A-Za-z0-9-]{1,64}$/;
 
@@ -330,9 +339,30 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
     return state;
   }
 
-  /** What only the screen of a terminal tells: approvals, mode and model. */
+  const terminalPanels = new Map(); // sessionId -> { kind, title, keys } of what has the keyboard instead of the input box
+  const unknownSince = new Map(); // sessionId -> epoch ms
+
+  /** Tells the phone that a panel or another program is open. What the screen shows is only sent to those who ask. */
+  function syncTerminalPanel(sessionId, term) {
+    if (typing.has(sessionId)) return; // The panels that the daemon opens itself are closed again in a moment
+    const kind = term?.screen ? readTerminalState(term.screen).kind : 'composer';
+    if (kind !== 'unknown') unknownSince.delete(sessionId);
+    else if (!unknownSince.has(sessionId)) unknownSince.set(sessionId, Date.now());
+    // In the middle of a redraw, or while agy starts, nothing is recognised for a moment
+    if (kind === 'unknown' && Date.now() - unknownSince.get(sessionId) < UNKNOWN_SETTLES_MS) return;
+    const view = isPanel(kind) ? readTerminalView(term.screen) : null;
+    // The list of commands or files at the input box is not worth a word
+    const panel = view && view.kind !== 'composer' ? { kind, title: view.title, keys: view.keys } : null;
+    if (JSON.stringify(panel) === JSON.stringify(terminalPanels.get(sessionId) ?? null)) return;
+    if (panel) terminalPanels.set(sessionId, panel);
+    else terminalPanels.delete(sessionId);
+    publishSessionState(sessionId).catch(() => {}); // The next change of the session brings it along
+  }
+
+  /** What only the screen of a terminal tells: approvals, mode and model, and open panels. */
   function syncTerminalScreen(sessionId, term) {
     terminalApprovals.sync(sessionId, term);
+    syncTerminalPanel(sessionId, term);
     publishTerminalConfig(sessionId, term);
   }
 
@@ -373,9 +403,19 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
   }
 
   /** What can be done with a session right now. */
-  function readActions(meta, termInfo) {
-    if (meta?.isSubagent) return { fork: false, rename: 'none' };
-    return { fork: isForkVersion(getAgyVersion()), rename: termInfo?.state === 'synced' ? 'agy' : 'grawd' };
+  function readActions(meta, termInfo, live) {
+    if (meta?.isSubagent) return { fork: false, rename: 'none', stopTasks: 'none' };
+    return {
+      fork: isForkVersion(getAgyVersion()),
+      rename: termInfo?.state === 'synced' ? 'agy' : 'grawd',
+      stopTasks: readStopSupport(termInfo, live),
+    };
+  }
+
+  /** Whether background tasks and subagents can be stopped one by one, only "all" at once, or not from here. */
+  function readStopSupport(termInfo, live) {
+    if (termInfo?.state === 'synced' && !live?.running) return termInfo.protocol >= EXACT_KEYS_PROTOCOL ? 'each' : 'none';
+    return live?.attached ? 'all' : 'none';
   }
 
   /** What the chat screen shows of a session. HTTP and WebSocket clients both get it from here. */
@@ -395,17 +435,18 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
       hasEarlierMessages: hasEarlierMessages(sessionId),
       title: meta?.title || titles.get(sessionId) || live?.title || 'New session',
       forkedFrom: readForkedFrom(sessionId),
-      actions: readActions(meta, termInfo),
+      actions: readActions(meta, termInfo, live),
       status: meta?.status || (live?.running ? 'running' : 'idle'),
       isRunning,
       terminalState: termInfo?.state || 'none',
       terminalMode: termInfo?.mode || '',
+      terminalPanel: terminalPanels.get(sessionId) ?? null,
       liveStatus: liveActivity,
       liveActivity, // the name used by transcript_updated and the HTTP response
       queuedMessages,
       // Once a turn is over the transcript knows best which steps got done
       plan: live?.running && live.plan.length > 0 ? live.plan : extractLatestPlan(messages),
-      backgroundTasks: listBackgroundTasks(sessionId),
+      backgroundTasks: listBackgroundTasks(sessionId, acp.getLiveMap()),
       subagents: listSubagents(sessionId, acp.getLiveMap()),
       artifacts: listSessionArtifacts(sessionId),
       pendingApproval: live?.pendingPermissions[0] || terminalApprovals.find(sessionId),
@@ -472,7 +513,7 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
         liveActivity: extractLiveActivity(messages, runningNow),
         usage: extractLastContextUsage(messages),
         subagents: listSubagents(sessionId, acp.getLiveMap()),
-        backgroundTasks: listBackgroundTasks(sessionId),
+        backgroundTasks: listBackgroundTasks(sessionId, acp.getLiveMap()),
         artifacts: listSessionArtifacts(sessionId),
         queuedMessages,
         pendingQuestion,
@@ -656,16 +697,16 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
     if (conflict) throw conflict;
   }
 
+  const outdatedTab = () => new HttpError(409, 'This terminal tab was opened with an older version of Grawd. Close it and open the session again with agy -c.', {
+    code: 'terminal_tab_outdated',
+  });
+
   const typing = new Map(); // sessionId -> Promise of what is typed last
 
   /** What the phone changes in a terminal is typed one after the other: the keys of two changes must not mix. */
   function inTerminal(sessionId, term, task) {
     const change = (typing.get(sessionId) ?? Promise.resolve()).then(async () => {
-      if (!term.screen) {
-        throw new HttpError(409, 'This terminal tab was opened with an older version of Grawd. Close it and open the session again with agy -c.', {
-          code: 'terminal_tab_outdated',
-        });
-      }
+      if (!term.screen) throw outdatedTab();
       return task(async () => {
         const current = await terminalBridge.readScreen(term.sockPath);
         await requireNoDialog(sessionId, { ...term, screen: current?.lines ?? term.screen, approvalOpen: current?.approvalOpen });
@@ -698,6 +739,126 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
       const screen = (await terminalBridge.readScreen(term.sockPath))?.lines ?? term.screen;
       return publishTerminalConfig(sessionId, { ...term, screen });
     });
+  }
+
+  /** The terminal of a session, for looking at it and typing into it. */
+  async function requireTerminal(sessionId) {
+    const term = await terminalBridge.findTerminalForSession(sessionId, { fresh: true });
+    if (term?.state !== 'synced') {
+      throw new HttpError(409, 'No live terminal was found for this session.', { code: 'terminal_not_synced' });
+    }
+    if (!term.screen) throw outdatedTab();
+    return term;
+  }
+
+  async function readTerminalScreen({ sockPath }) {
+    const screen = await terminalBridge.readScreen(sockPath);
+    if (screen) return screen;
+    throw new HttpError(502, 'The terminal did not respond; check it on the PC.', { code: 'terminal_no_response' });
+  }
+
+  /** The screen of a terminal as it is right now. Only for the phone that asks: it is neither logged nor broadcast. */
+  async function showTerminal(sessionId) {
+    const { lines, cols } = await readTerminalScreen(await requireTerminal(sessionId));
+    const { kind, title, screenId, keys } = readTerminalView(lines);
+    return { kind, title, lines, cols, screenId, keys };
+  }
+
+  /**
+   * Presses one key in the terminal, if what is open there still is what the phone has seen, and takes that key. This is
+   * no way to answer an approval or a question, nor to type anything: see `readTerminalView` and `TERMINAL_KEYS`.
+   */
+  async function pressTerminalKey(sessionId, { key, screenId }) {
+    const sequence = TERMINAL_KEYS.get(key);
+    const notAllowed = () => new HttpError(409, 'This key cannot be pressed from the phone here.', { code: 'key_not_allowed' });
+    if (!sequence) throw notAllowed();
+    const hasChanged = () => new HttpError(409, 'The terminal shows something else by now. Look at it again.', { code: 'terminal_screen_changed' });
+    const term = await requireTerminal(sessionId);
+    const pressed = await inTerminal(sessionId, term, async () => {
+      for (let i = 0; i < KEY_TRIES; i++) {
+        const { lines } = await readTerminalScreen(term);
+        const view = readTerminalView(lines);
+        const isAsked = view.kind === 'approval' || view.kind === 'question' || readTerminalQuestion(sessionId);
+        if (isAsked) throw new HttpError(...INJECTION_ERRORS.approval_open);
+        if (view.screenId !== screenId) throw hasChanged();
+        if (!view.keys.includes(key)) throw notAllowed();
+        const sent = await terminalBridge.sendRawKeysToSocket(term.sockPath, sequence, { expect: view.block }).catch(() => ({ ok: false }));
+        if (sent.ok) return waitForOtherScreen(term, screenId);
+        if (sent.reason !== 'screen_changed') {
+          throw new HttpError(502, 'The terminal did not respond; check it on the PC.', { code: 'terminal_no_response' });
+        }
+      }
+      throw hasChanged();
+    });
+    await refreshTerminalPanel(sessionId, term);
+    return { ok: true, kind: pressed };
+  }
+
+  /** The same as `syncTerminalPanel` without waiting for the next look at all terminals. */
+  async function refreshTerminalPanel(sessionId, term) {
+    await typing.get(sessionId);
+    const screen = await terminalBridge.readScreen(term.sockPath);
+    if (screen) syncTerminalPanel(sessionId, { ...term, screen: screen.lines });
+  }
+
+  /** What is open once the terminal has reacted to a key, or still is if it does not. */
+  async function waitForOtherScreen(term, screenId) {
+    let view;
+    for (let i = 0; i < REDRAW_POLLS; i++) {
+      await sleep(REDRAW_POLL_MS);
+      view = readTerminalView((await readTerminalScreen(term)).lines);
+      if (view.screenId !== screenId && view.kind !== 'unknown') break;
+    }
+    return view.kind;
+  }
+
+  const findTask = (sessionId, id) => listBackgroundTasks(sessionId, acp.getLiveMap()).find((task) => task.id === id);
+  const findAgent = (sessionId, id) => listSubagents(sessionId, acp.getLiveMap()).find((agent) => agent.id === id);
+  const isAtWork = (item) => item?.status === 'running' && !item.killed;
+
+  /**
+   * Stops a background task ("task") or a subagent ("agent") in the terminal of the session, or everything that an agent
+   * of the phone does ("all"). It is always agy that stops them: the daemon ends no process of theirs itself.
+   */
+  async function stopTasks(sessionId, { kind, id }) {
+    if (!['task', 'agent', 'all'].includes(kind)) throw new HttpError(400, 'Unknown kind of task');
+    const term = await terminalBridge.findTerminalForSession(sessionId, { fresh: true });
+    const support = readStopSupport(term, acp.getSessionState(sessionId));
+    if (kind === 'all' && support === 'all') return stopAllOverAcp(sessionId);
+    if (kind !== 'all' && term?.state === 'synced' && term.protocol < EXACT_KEYS_PROTOCOL) throw outdatedTab();
+    if (kind === 'all' || support !== 'each' || getConversationMeta(sessionId)?.isSubagent) {
+      throw new HttpError(409, 'This cannot be stopped from the phone. Stop it on the PC.', { code: 'stop_not_supported' });
+    }
+    await inTerminal(sessionId, term, async (requireInput) => {
+      const find = () => (kind === 'task' ? findTask(sessionId, id) : findAgent(sessionId, id));
+      const item = find();
+      if (!isAtWork(item)) throw notRunning();
+      const { lines } = await readTerminalScreen(term);
+      // A subagent asks above the input box, but the same on the page that would have to be opened
+      if (readSubagentApproval(lines)) throw new HttpError(...INJECTION_ERRORS.approval_open);
+      await requireInput();
+      const terminal = { sockPath: term.sockPath, bridge: terminalBridge, sleep, isRunning: () => isAtWork(find()) };
+      if (kind === 'agent') await stopAgentInTerminal({ ...terminal, agent: item });
+      else if (item.command) await stopTaskInTerminal({ ...terminal, task: item });
+      // Neither the terminal nor agy's files would tell for sure what has become of a timer
+      else throw new HttpError(409, 'Timers can only be stopped on the PC.', { code: 'stop_not_supported' });
+    });
+    await publishSessionState(sessionId);
+    return { ok: true, via: 'terminal' };
+  }
+
+  async function stopAllOverAcp(sessionId) {
+    const isAnythingAtWork = () => acp.isBusy(sessionId)
+      || listBackgroundTasks(sessionId, acp.getLiveMap()).some(isAtWork)
+      || listSubagents(sessionId, acp.getLiveMap()).some(isAtWork);
+    if (!isAnythingAtWork()) throw notRunning();
+    if (!acp.stopAll(sessionId).ok) throw unconfirmed();
+    for (const end = Date.now() + STOP_PATIENCE_MS; isAnythingAtWork();) {
+      if (Date.now() > end) throw unconfirmed();
+      await sleep(STOP_POLL_MS);
+    }
+    await publishSessionState(sessionId);
+    return { ok: true, via: 'acp' };
   }
 
   const stillRunning = () => new HttpError(409, 'The agent is still working in this session. Try again when it is done.', {
@@ -756,7 +917,7 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
     watcher.unwatch(sessionId);
     forgetConversation(sessionId);
     revisions.forget(sessionId);
-    for (const map of [terminalQueuedBySession, terminalQueueSuppressTuiUntil, lastBroadcastQueueSig, lastPendingQuestionId, questionAskedAt]) {
+    for (const map of [terminalPanels, unknownSince, terminalQueuedBySession, terminalQueueSuppressTuiUntil, lastBroadcastQueueSig, lastPendingQuestionId, questionAskedAt]) {
       map.delete(sessionId);
     }
     if (unarchivedSet.delete(sessionId)) saveUnarchivedSet();
@@ -1043,6 +1204,7 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
           hasEarlierMessages: state.hasEarlierMessages,
           forkedFrom: state.forkedFrom,
           actions: state.actions,
+          terminalPanel: state.terminalPanel,
         }, { revalidate: true });
       }
 
@@ -1134,6 +1296,18 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
         if (acp.respondQuestion(requestId, answers, cancelled)) return sendJson(res, 200, { ok: true, via: 'acp' });
         await answerInTerminal(sessionId, { requestId, answers, cancelled });
         return sendJson(res, 200, { ok: true, via: 'terminal' });
+      }
+
+      if (action === 'terminal' && method === 'GET') {
+        return sendJson(res, 200, await showTerminal(sessionId));
+      }
+
+      if (action === 'terminal' && method === 'POST') {
+        return sendJson(res, 200, await pressTerminalKey(sessionId, await readJsonBody(req)));
+      }
+
+      if (action === 'tasks-stop' && method === 'POST') {
+        return sendJson(res, 200, await stopTasks(sessionId, await readJsonBody(req)));
       }
 
       if (action === 'config' && method === 'POST') {
@@ -1313,7 +1487,7 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
     for (const sessionId of watched) {
       const overview = {
         subagents: listSubagents(sessionId, acp.getLiveMap()),
-        backgroundTasks: listBackgroundTasks(sessionId),
+        backgroundTasks: listBackgroundTasks(sessionId, acp.getLiveMap()),
         artifacts: listSessionArtifacts(sessionId),
       };
       const json = JSON.stringify(overview);
@@ -1362,7 +1536,11 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
           }
         }
       }
-      terminalApprovals.keepOnly(new Set(terms.map((t) => t.conversationId)));
+      const open = new Set(terms.map((t) => t.conversationId));
+      terminalApprovals.keepOnly(open);
+      for (const sessionId of new Set([...terminalPanels.keys(), ...unknownSince.keys()])) {
+        if (!open.has(sessionId)) syncTerminalPanel(sessionId, null);
+      }
       for (const { watchedSessionId } of clients) {
         if (watchedSessionId) watcher.watch(watchedSessionId);
       }

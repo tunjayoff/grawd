@@ -3,8 +3,9 @@ package com.tunjayoff.grawd.data
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonPrimitive
 
-/** Stands for "not mentioned", which is different from `null`: that means there is no question any more. */
+/** Stand for "not mentioned", which is different from `null`: that means there is no question or panel any more. */
 private val QUESTION_NOT_MENTIONED = PendingQuestion(requestId = "\u0000")
+private val PANEL_NOT_MENTIONED = TerminalPanel(kind = "\u0000")
 
 /** What the workstation reports about a transcript: all of its messages, or in a delta only the changed ones. */
 @Serializable
@@ -18,6 +19,7 @@ data class TranscriptUpdate(
     val forkedFrom: ForkedFrom? = null,
     val actions: SessionActions? = null,
     val terminalState: String? = null,
+    val terminalPanel: TerminalPanel? = PANEL_NOT_MENTIONED,
     val isRunning: Boolean? = null,
     val plan: List<PlanEntry>? = null,
     val liveActivity: String? = null,
@@ -30,6 +32,9 @@ data class TranscriptUpdate(
 ) {
     fun questionOr(current: PendingQuestion?): PendingQuestion? =
         if (pendingQuestion == QUESTION_NOT_MENTIONED) current else pendingQuestion
+
+    fun panelOr(current: TerminalPanel?): TerminalPanel? =
+        if (terminalPanel == PANEL_NOT_MENTIONED) current else terminalPanel
 }
 
 /** The changes from [baseRev] to [rev]. They only make sense on top of exactly that revision. */
@@ -67,6 +72,7 @@ internal fun ActiveChatState.withTranscript(update: TranscriptUpdate, rev: Long?
     forkedFrom = update.forkedFrom ?: forkedFrom,
     actions = update.actions ?: actions,
     terminalState = update.terminalState?.ifBlank { null } ?: terminalState,
+    terminalPanel = update.panelOr(terminalPanel),
     isRunning = update.isRunning ?: isRunning,
     plan = update.plan ?: plan,
     liveActivity = update.liveActivity ?: liveActivity,
@@ -119,6 +125,7 @@ internal fun ActiveChatState.withTranscriptOf(newer: ActiveChatState) = copy(
     forkedFrom = newer.forkedFrom,
     actions = newer.actions,
     terminalState = newer.terminalState,
+    terminalPanel = newer.terminalPanel,
     isRunning = newer.isRunning,
     plan = newer.plan,
     liveActivity = newer.liveActivity,
@@ -136,6 +143,7 @@ internal fun SessionDetailResponse.withTranscriptOf(chat: ActiveChatState) = cop
     hasEarlierMessages = chat.hasEarlierMessages,
     forkedFrom = chat.forkedFrom,
     actions = chat.actions,
+    terminalPanel = chat.terminalPanel,
     meta = meta.copy(title = chat.title, terminalState = chat.terminalState),
     live = live?.copy(
         running = chat.isRunning,

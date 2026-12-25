@@ -51,6 +51,10 @@ import com.tunjayoff.grawd.data.RenameResponse
 import com.tunjayoff.grawd.data.QuestionAnswerInput
 import com.tunjayoff.grawd.data.QuestionItem
 import com.tunjayoff.grawd.data.SlashCommandInfo
+import com.tunjayoff.grawd.data.StopTarget
+import com.tunjayoff.grawd.data.TerminalKeyReceipt
+import com.tunjayoff.grawd.data.TerminalPanel
+import com.tunjayoff.grawd.data.TerminalScreen
 import com.tunjayoff.grawd.data.ThemeMode
 import com.tunjayoff.grawd.data.WorkspaceFile
 import com.tunjayoff.grawd.ui.components.ChatComposer
@@ -64,7 +68,11 @@ import com.tunjayoff.grawd.ui.components.ChatSearchBar
 import com.tunjayoff.grawd.ui.components.MAX_TITLE_CHARS
 import com.tunjayoff.grawd.ui.components.RenameDialog
 import com.tunjayoff.grawd.ui.components.SheetCommand
+import com.tunjayoff.grawd.ui.components.StopDialog
+import com.tunjayoff.grawd.ui.components.StopRequest
 import com.tunjayoff.grawd.ui.components.StreamingMarkdownView
+import com.tunjayoff.grawd.ui.components.TerminalPanelBanner
+import com.tunjayoff.grawd.ui.components.TerminalScreenSheet
 import com.tunjayoff.grawd.ui.components.permissionDetails
 import com.tunjayoff.grawd.ui.components.speechIntent
 import com.tunjayoff.grawd.ui.theme.EnglishStrings
@@ -461,11 +469,114 @@ class CardsTest {
         assertEquals("Komutlar için /, dosyalar için @", TurkishStrings.composerHint)
         val pairs = listOf(EnglishStrings, TurkishStrings).map {
             listOf(it.rename, it.renameSession, it.sessionName, it.renamedOnlyInGrawd, it.renameCommandHint, it.sessionActions, it.forkFromHere, it.forking,
-                it.forkSharesFolder, it.searchInChat, it.olderMatch, it.newerMatch, it.closeSearch, it.noMatches, it.searchUnsupported)
+                it.forkSharesFolder, it.searchInChat, it.olderMatch, it.newerMatch, it.closeSearch, it.noMatches, it.searchUnsupported,
+                it.terminalProgramOpen, it.showTerminal, it.closePanel, it.terminalIsEmpty, it.stopAll, it.stopAllTitle, it.stopAllBody)
         }
         assertTrue(pairs[0].zip(pairs[1]).none { (en, tr) -> en == tr })
         assertEquals("Bu ad yalnızca Grawd’da görünür", TurkishStrings.renamedOnlyInGrawd)
         assertTrue(EnglishStrings.fallbackCommands.zip(TurkishStrings.fallbackCommands).none { (en, tr) -> en.description == tr.description })
+    }
+
+    @Test
+    fun `what is written while something else has the keyboard waits in the message box`() {
+        val draft = ChatDraft()
+        val sent = mutableListOf<String>()
+        val opened = mutableListOf<SheetCommand>()
+        var isBlocked by mutableStateOf(true)
+        show {
+            ChatComposer(
+                draft, emptyList(), false, "auto", "Neon", "High", {}, {}, {}, {}, {}, { text, _, _ -> sent += text },
+                onOpenSheet = { opened += it }, isSendingBlocked = isBlocked,
+            )
+        }
+        val send = compose.onNodeWithContentDescription(EnglishStrings.send)
+        draft.text.setTextAndPlaceCursorAtEnd("half a thought")
+        send.performClick()
+        assertEquals("half a thought", draft.text.text.toString())
+        draft.text.setTextAndPlaceCursorAtEnd("/tasks")
+        send.performClick()
+        assertEquals("a sheet of the phone is no matter of the terminal", listOf(SheetCommand.TASKS), opened)
+        draft.text.setTextAndPlaceCursorAtEnd("go on")
+        isBlocked = false
+        compose.waitForIdle()
+        send.performClick()
+        assertEquals(listOf("go on"), sent)
+    }
+
+    @Test
+    fun `the banner names what is open, and only closes what can be closed`() {
+        var panel by mutableStateOf(TerminalPanel("panel", "Tasks", listOf("escape")))
+        var isClosing by mutableStateOf(false)
+        val pressed = mutableListOf<String>()
+        show { TerminalPanelBanner(panel, isClosing, onClose = { pressed += "close" }, onShow = { pressed += "show" }) }
+        compose.onNodeWithText("A panel is open on PC: Tasks").assertIsDisplayed()
+        compose.onNodeWithText(EnglishStrings.close).performClick()
+        compose.onNodeWithText(EnglishStrings.showTerminal).performClick()
+        assertEquals(listOf("close", "show"), pressed)
+        isClosing = true
+        compose.waitForIdle()
+        compose.onNodeWithText(EnglishStrings.close).assertIsNotEnabled()
+        isClosing = false
+        for (other in listOf(TerminalPanel("unknown"), TerminalPanel("panel", "Agents"))) {
+            panel = other
+            compose.waitForIdle()
+            compose.onNodeWithText(EnglishStrings.close).assertDoesNotExist()
+            compose.onNodeWithText(EnglishStrings.showTerminal).assertIsDisplayed()
+        }
+        panel = TerminalPanel("unknown")
+        compose.waitForIdle()
+        compose.onNodeWithText("Another program is open in the terminal. Close it on the PC.").assertIsDisplayed()
+    }
+
+    @Test
+    fun `the terminal is shown as it is, and looked at again before anything else is pressed`() {
+        val panel = TerminalScreen("panel", "Tasks", listOf("", "Tasks", "> npm run dev   running", ""), 80, "id-1", listOf("escape"))
+        val screens = ArrayDeque(listOf(panel, panel.copy(title = "Agents", screenId = "id-2"), TerminalScreen("unknown", lines = listOf("~"), screenId = "id-3")))
+        val pressed = mutableListOf<String>()
+        var closed = 0
+        show {
+            TerminalScreenSheet(
+                load = { screens.removeFirst() },
+                close = { screen ->
+                    pressed += screen.screenId
+                    if (pressed.size == 1) throw ApiException(409, "The terminal shows something else by now.", "terminal_screen_changed")
+                    TerminalKeyReceipt("panel")
+                },
+                onDismiss = { closed++ },
+            )
+        }
+        val close = compose.onNodeWithText(EnglishStrings.closePanel)
+        compose.onNodeWithText("Tasks\n> npm run dev   running").assertIsDisplayed()
+        close.performClick()
+        compose.waitUntil(30_000) { compose.onAllNodesWithText("Agents").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("The terminal shows something else by now.").assertIsDisplayed()
+        close.performClick()
+        compose.waitUntil(30_000) { compose.onAllNodesWithText("~").fetchSemanticsNodes().isNotEmpty() }
+        assertEquals("each time only what has just been seen", listOf("id-1", "id-2"), pressed)
+        close.assertDoesNotExist()
+        compose.onNodeWithText(EnglishStrings.terminalScreen).assertIsDisplayed()
+        assertEquals(0, closed)
+    }
+
+    @Test
+    fun `stopping waits for the workstation, and says why it did not work`() {
+        val asked = mutableListOf<StopTarget>()
+        var answer = CompletableDeferred<Unit>()
+        var closed = 0
+        val target = StopTarget.Task("s/task-1")
+        show { StopDialog(StopRequest(target, "npm run dev"), stop = { asked += it; answer.await() }, onDismiss = { closed++ }) }
+        compose.onNodeWithText("Stop \"npm run dev\"?").assertIsDisplayed()
+        val stop = compose.onNodeWithText(EnglishStrings.stop)
+        stop.performClick()
+        compose.waitForIdle()
+        stop.assertIsNotEnabled().performClick()
+        assertEquals(listOf<StopTarget>(target) to 0, asked to closed)
+        answer.completeExceptionally(ApiException(409, "This has already ended.", "task_not_running"))
+        compose.waitUntil(30_000) { compose.onAllNodesWithText("This has already ended.").fetchSemanticsNodes().isNotEmpty() }
+        answer = CompletableDeferred(Unit)
+        stop.performClick()
+        compose.waitUntil(30_000) { closed == 1 }
+        assertEquals(2, asked.size)
     }
 
     @Test

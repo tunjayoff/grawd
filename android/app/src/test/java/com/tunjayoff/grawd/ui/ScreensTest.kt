@@ -14,14 +14,19 @@ import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotFocused
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.assertTextEquals
+import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasAnyDescendant
+import androidx.compose.ui.test.hasAnySibling
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.longClick
+import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onLast
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -43,6 +48,8 @@ import com.tunjayoff.grawd.ui.screens.ChatScreen
 import com.tunjayoff.grawd.ui.screens.SessionsScreen
 import com.tunjayoff.grawd.ui.theme.EnglishStrings
 import com.tunjayoff.grawd.ui.theme.GrawdTheme
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -479,6 +486,189 @@ class ScreensTest {
             .firstNotNullOf { it.config.getOrNull(SemanticsActions.CustomActions) }.map { it.label }
         assertTrue(EnglishStrings.forkFromHere in actionsOf("message 1"))
         assertFalse(EnglishStrings.forkFromHere in actionsOf("just sent"))
+    }
+
+    /** What a coroutine of the screen has loaded is last written on another thread, which only an idle screen notices. */
+    private fun awaitShown(text: String, isShown: Boolean) = eventuallyTrue("$text: $isShown") {
+        compose.waitForIdle()
+        compose.onAllNodesWithText(text).fetchSemanticsNodes().isNotEmpty() == isShown
+    }
+
+    private fun awaitLoaded(text: String) = awaitShown(text, true)
+    private fun awaitGone(text: String) = awaitShown(text, false)
+
+    private val panelJson = """"terminalPanel":{"kind":"panel","title":"Tasks","keys":["escape"]},"""
+
+    private fun screenJson(kind: String, title: String, id: String, keys: String = "") =
+        """{"kind":"$kind","title":"$title","lines":["$title is here"],"cols":80,"screenId":"$id","keys":[$keys]}"""
+
+    @Test
+    fun `a panel that is open on the PC is named, and closed from the message box`() {
+        session(SESSION, "Main", message(1), panelJson)
+        workstation.reply("POST /api/sessions/$SESSION/prompt", """{"ok":true}""")
+        workstation.reply("GET /api/sessions/$SESSION/terminal", screenJson("panel", "Tasks", "id-1", "\"escape\""))
+        workstation.handle("POST /api/sessions/$SESSION/terminal") {
+            session(SESSION, "Main", message(1))
+            workstation.json(200, """{"ok":true,"kind":"composer"}""")
+        }
+        openChat()
+        awaitLoaded("A panel is open on PC: Tasks")
+        val input = compose.onNode(hasSetTextAction())
+        input.performTextInput("written meanwhile")
+        compose.onNodeWithContentDescription("Send").performClick()
+        input.assertTextEquals("written meanwhile")
+        assertEquals(0, workstation.count("POST /api/sessions/$SESSION/prompt"))
+
+        compose.onNodeWithText(EnglishStrings.close).performClick()
+        awaitGone("A panel is open on PC: Tasks")
+        val pressed = workstation.requests.single { it.method == "POST" && it.path.orEmpty().endsWith("/terminal") }.body.readUtf8()
+        assertEquals("""{"key":"escape","screenId":"id-1"}""", pressed)
+        input.assertTextEquals("written meanwhile")
+        compose.mainClock.autoAdvance = false // The spinners of a running turn never come to rest
+        compose.onNodeWithContentDescription("Send").performClick()
+        eventuallyTrue("prompt") { workstation.count("POST /api/sessions/$SESSION/prompt") == 1 }
+    }
+
+    @Test
+    fun `nothing is pressed when something else is open by now`() {
+        session(SESSION, "Main", message(1), panelJson)
+        workstation.reply("GET /api/sessions/$SESSION/terminal", screenJson("panel", "Rewind Conversation", "id-1", "\"escape\""))
+        openChat()
+        awaitLoaded("A panel is open on PC: Tasks")
+        val before = workstation.count("GET /api/sessions/$SESSION")
+        compose.onNodeWithText(EnglishStrings.close).performClick()
+        eventuallyTrue("another look") { workstation.count("GET /api/sessions/$SESSION") > before }
+        assertEquals(0, workstation.count("POST /api/sessions/$SESSION/terminal"))
+    }
+
+    @Test
+    fun `another program in the terminal can only be looked at`() {
+        session(SESSION, "Main", message(1), """"terminalPanel":{"kind":"unknown","title":"","keys":[]},""")
+        val isSheetDrawn = CountDownLatch(1)
+        workstation.handle("GET /api/sessions/$SESSION/terminal") {
+            isSheetDrawn.await(30, TimeUnit.SECONDS)
+            workstation.json(200, screenJson("unknown", "vim", "id-1"))
+        }
+        openChat()
+        awaitLoaded(EnglishStrings.terminalProgramOpen)
+        compose.onNodeWithText(EnglishStrings.close).assertDoesNotExist()
+        assertEquals("nobody has asked for the screen", 0, workstation.count("GET /api/sessions/$SESSION/terminal"))
+        compose.onNodeWithText(EnglishStrings.showTerminal).performClick()
+        compose.onNodeWithContentDescription(EnglishStrings.loading).assertExists()
+        isSheetDrawn.countDown()
+        awaitLoaded("vim is here")
+        compose.onNodeWithText(EnglishStrings.closePanel).assertDoesNotExist()
+        workstation.reply("GET /api/sessions/$SESSION/terminal", screenJson("panel", "Tasks", "id-2", "\"escape\""))
+        compose.onNodeWithContentDescription(EnglishStrings.refresh).performClick()
+        awaitLoaded("Tasks is here")
+        workstation.reply("POST /api/sessions/$SESSION/terminal", """{"ok":true,"kind":"composer"}""")
+        compose.onNodeWithText(EnglishStrings.closePanel).performClick()
+        awaitGone("Tasks is here")
+        assertEquals(1, workstation.count("POST /api/sessions/$SESSION/terminal"))
+    }
+
+    private fun work(stopTasks: String, status: String = "running") = """"actions":{"stopTasks":"$stopTasks"},"backgroundTasks":[""" +
+        """{"id":"$SESSION/task-1","shortId":"task-1","title":"Dev server","command":"npm run dev","status":"$status"},""" +
+        """{"id":"$SESSION/task-2","shortId":"task-2","title":"Wake up","command":"","status":"running"}],""" +
+        """"subagents":[{"id":"a-1","title":"Runner","agentName":"self","status":"$status"}],"""
+
+    private fun openSheet(command: String) {
+        compose.onNode(hasSetTextAction()).performTextInput(command)
+        compose.onNodeWithContentDescription("Send").performClick()
+    }
+
+    /** The chat behind the sheet has such a button as well. */
+    private fun leaveDetails() = compose.onAllNodesWithContentDescription(EnglishStrings.back).onLast().performClick()
+
+    private fun stopBodies() = workstation.requests.filter { it.path.orEmpty().endsWith("/tasks-stop") }.map { it.body.readUtf8() }
+
+    @Test
+    fun `a running command is stopped from its details, once the workstation has confirmed it`() {
+        session(SESSION, "Main", message(1), work("each"))
+        workstation.reply("POST /api/sessions/$SESSION/tasks-stop", """{"error":"Nothing was stopped.","code":"stop_ambiguous"}""", status = 409)
+        openChat()
+        awaitLoaded("message 1")
+        openSheet("/tasks")
+        awaitLoaded("Dev server")
+        compose.onNodeWithText(EnglishStrings.stop).assertDoesNotExist() // Nothing to hit by mistake in the list
+        compose.onNodeWithText(EnglishStrings.stopAll).assertDoesNotExist()
+        compose.onNodeWithText("Wake up").performClick()
+        awaitLoaded("task-2 · ${EnglishStrings.running}")
+        compose.onNodeWithText(EnglishStrings.stop).assertDoesNotExist() // A timer
+        leaveDetails()
+        compose.onNodeWithText("Dev server").performClick()
+        awaitLoaded(EnglishStrings.stop)
+        compose.onNodeWithText(EnglishStrings.stop).performClick()
+        awaitLoaded("Stop \"Dev server\"?")
+        assertEquals("only after it is confirmed", 0, workstation.count("POST /api/sessions/$SESSION/tasks-stop"))
+        val confirm = compose.onNode(hasText(EnglishStrings.stop) and hasClickAction() and hasAnyAncestor(isDialog()) and hasAnySibling(hasText(EnglishStrings.cancel)))
+        confirm.performClick()
+        awaitLoaded("Nothing was stopped.")
+        compose.onNodeWithText("task-1 · ${EnglishStrings.running}").assertExists()
+
+        workstation.handle("POST /api/sessions/$SESSION/tasks-stop") {
+            session(SESSION, "Main", message(1), work("each", status = "stopped"))
+            workstation.json(200, """{"ok":true,"via":"terminal"}""")
+        }
+        confirm.performClick()
+        awaitLoaded("task-1 · ${EnglishStrings.stopped}")
+        awaitGone(EnglishStrings.stop)
+        assertEquals("""{"kind":"task","id":"$SESSION/task-1"}""", stopBodies().last())
+    }
+
+    @Test
+    fun `a running subagent is stopped from its row`() {
+        session(SESSION, "Main", message(1), work("each"))
+        workstation.handle("POST /api/sessions/$SESSION/tasks-stop") {
+            session(SESSION, "Main", message(1), work("each", status = "idle"))
+            workstation.json(200, """{"ok":true,"via":"terminal"}""")
+        }
+        openChat()
+        awaitLoaded("message 1")
+        openSheet("/agents")
+        awaitLoaded("Runner")
+        compose.onNodeWithContentDescription("Stop Runner").performClick()
+        awaitLoaded("Stop \"Runner\"?")
+        compose.onNodeWithText(EnglishStrings.stop).performClick()
+        awaitLoaded(EnglishStrings.noActiveSubagents)
+        assertEquals(listOf("""{"kind":"agent","id":"a-1"}"""), stopBodies())
+        compose.onNodeWithContentDescription("Stop Runner").assertDoesNotExist()
+    }
+
+    @Test
+    fun `an agent of the phone only stops everything together, and says so`() {
+        session(SESSION, "Main", message(1), work("all"))
+        workstation.handle("POST /api/sessions/$SESSION/tasks-stop") {
+            session(SESSION, "Main", message(1), """"actions":{"stopTasks":"all"},""")
+            workstation.json(200, """{"ok":true,"via":"acp"}""")
+        }
+        openChat()
+        awaitLoaded("message 1")
+        openSheet("/agents")
+        awaitLoaded(EnglishStrings.stopAllBody)
+        compose.onNodeWithContentDescription("Stop Runner").assertDoesNotExist()
+        compose.onNodeWithText(EnglishStrings.stopAll).performClick()
+        awaitLoaded(EnglishStrings.stopAllTitle)
+        compose.onNodeWithText(EnglishStrings.stop).performClick()
+        awaitGone(EnglishStrings.stopAll)
+        assertEquals(listOf("""{"kind":"all"}"""), stopBodies())
+    }
+
+    @Test
+    fun `where nothing can be stopped, nothing offers it`() {
+        session(SESSION, "Main", message(1), work("none"))
+        openChat()
+        awaitLoaded("message 1")
+        openSheet("/tasks")
+        awaitLoaded("Dev server")
+        compose.onNodeWithText(EnglishStrings.stopAll).assertDoesNotExist()
+        compose.onNodeWithText("Dev server").performClick()
+        awaitLoaded("npm run dev")
+        compose.onNodeWithText(EnglishStrings.stop).assertDoesNotExist()
+        leaveDetails()
+        compose.onNodeWithText(EnglishStrings.agents).performClick()
+        awaitLoaded("Runner")
+        compose.onNodeWithContentDescription("Stop Runner").assertDoesNotExist()
     }
 
     @Test

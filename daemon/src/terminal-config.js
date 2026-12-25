@@ -9,12 +9,12 @@ const PATIENCE_MS = 8000; // A busy PC can take seconds to draw
 const unconfirmed = () => new HttpError(409, 'The terminal did not confirm the change; check it on the PC.', {
   code: 'config_unconfirmed',
 });
-const isBusy = () => new HttpError(409, 'The terminal is in use right now. Try again in a moment.', { code: 'terminal_busy' });
+export const isBusy = () => new HttpError(409, 'The terminal is in use right now. Try again in a moment.', { code: 'terminal_busy' });
 
 const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
 
 /** The input box of an agy that runs in a terminal. Every key is only typed while the box looks as it did a moment ago. */
-function terminalInput({ sockPath, bridge, models = [], sleep }) {
+export function terminalInput({ sockPath, bridge, models = [], sleep }) {
   /** What the terminal shows once `check` accepts it, or null. A redraw can be half done, so it has to look the same twice. */
   async function waitFor(check) {
     let before = '';

@@ -39,6 +39,21 @@ class ErrorTextTest {
     }
 
     @Test
+    fun `stopping and looking at the terminal explain themselves in both languages`() {
+        val codes = listOf(
+            "terminal_screen_changed", "key_not_allowed", "task_not_running", "stop_not_supported", "stop_ambiguous", "stop_unconfirmed",
+            "terminal_approval_open", "terminal_panel_open", "terminal_tab_outdated",
+        )
+        val texts = codes.map { TurkishStrings.errorText(ApiException(409, "English", it)) }
+        assertEquals(codes.size, (texts - "English").distinct().size)
+        assertEquals("Bu zaten sona ermiş.", texts[2])
+        assertEquals("\"npm run dev\" durdurulsun mu?" to "Stop \"npm run dev\"?", TurkishStrings.stopTitle("npm run dev") to EnglishStrings.stopTitle("npm run dev"))
+        assertEquals("PC'de bir panel açık: Tasks" to "A panel is open on PC: Tasks", TurkishStrings.terminalPanelOpen("Tasks") to EnglishStrings.terminalPanelOpen("Tasks"))
+        assertEquals("A panel is open on PC", EnglishStrings.terminalPanelOpen(""))
+        assertEquals("Stops the current turn, background tasks, and subagents of this session.", EnglishStrings.stopAllBody)
+    }
+
+    @Test
     fun `a translation keeps the details`() {
         val folder = ApiException(400, "Folder not found: /a", "folder_not_found", buildJsonObject { put("path", "/a") })
         assertEquals("Klasör bulunamadı: /a", TurkishStrings.errorText(folder))

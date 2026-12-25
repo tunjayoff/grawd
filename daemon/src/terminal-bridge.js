@@ -320,10 +320,13 @@ export class TerminalBridge {
     return this.sendRawKeysToSocket(term.sockPath, keys);
   }
 
-  /** With `expect`, the bridge types the keys only while these lines are on its screen. */
-  async sendRawKeysToSocket(sockPath, keys, { expect } = {}) {
+  /**
+   * With `expect`, the bridge types the keys only while these lines are on its screen. With `exact`, the cursor of a list
+   * has to be where they have it, too. Bridges older than protocol 4 ignore that without a word, so ask for it only there.
+   */
+  async sendRawKeysToSocket(sockPath, keys, { expect, exact } = {}) {
     if (!sockPath) return { ok: false };
-    const res = await querySocket(sockPath, { action: 'send_keys', keys, expect }, 2000);
+    const res = await querySocket(sockPath, { action: 'send_keys', keys, expect, exact }, 2000);
     this.#forgetScreens();
     return { ok: Boolean(res?.ok), reason: res?.error };
   }
@@ -331,9 +334,10 @@ export class TerminalBridge {
   /** What the terminal shows right now, or null when it does not answer. */
   async readScreen(sockPath) {
     const info = await querySocket(sockPath, { action: 'info' }, 1500).catch(() => null);
-    return info?.ok && Array.isArray(info.screen)
-      ? { lines: info.screen.map(String), approvalOpen: Boolean(info.approvalOpen) }
-      : null;
+    if (!info?.ok || !Array.isArray(info.screen)) return null;
+    const lines = info.screen.map(String);
+    const cols = Number(info.cols) || Math.max(0, ...lines.map((line) => line.length)); // Named since protocol 4
+    return { lines, cols, approvalOpen: Boolean(info.approvalOpen) };
   }
 
   async closeTerminal(conversationId) {

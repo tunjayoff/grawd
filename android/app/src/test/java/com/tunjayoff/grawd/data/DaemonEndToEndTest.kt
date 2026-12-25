@@ -25,7 +25,7 @@ import java.io.IOException
 @Config(application = Application::class)
 class DaemonEndToEndTest {
     @Serializable
-    private data class Started(val link: String, val home: String, val sessionId: String, val threeTurnsId: String)
+    private data class Started(val link: String, val home: String, val sessionId: String, val threeTurnsId: String, val terminalId: String)
 
     private lateinit var daemon: Process
     private lateinit var started: Started
@@ -189,6 +189,46 @@ class DaemonEndToEndTest {
         val gone = runCatching { runBlocking { repo.forkSession(started.threeTurnsId, "step-9-zz") } }.exceptionOrNull()
         assertEquals("fork_target_gone", (gone as ApiException).code)
         assertTrue(repo.forkingMessageIds.value.isEmpty())
+    }
+
+    @Test
+    fun `a task is stopped in the terminal, and a panel there is seen and closed`() {
+        eventuallyTrue("capabilities") { repo.capabilities.value.containsAll(setOf("terminal_panel", "stop_tasks")) }
+        val sessionId = started.terminalId
+        open(sessionId)
+        assertTrue(chat.actions.canStopEach && !chat.actions.canStopAll)
+        val task = chat.backgroundTasks.single()
+        assertTrue(task.isRunning && task.isCommand)
+        runBlocking { repo.stopTasks(sessionId, StopTarget.Task(task.id)) }
+        eventuallyTrue("the stopped task") { chat.backgroundTasks.single().status == "stopped" }
+        val again = runCatching { runBlocking { repo.stopTasks(sessionId, StopTarget.Task(task.id)) } }.exceptionOrNull()
+        assertEquals("task_not_running", (again as ApiException).code)
+        val everything = runCatching { runBlocking { repo.stopTasks(sessionId, StopTarget.Everything) } }.exceptionOrNull()
+        assertEquals("stop_not_supported", (everything as ApiException).code)
+
+        fun openPanel() = daemon.outputStream.run {
+            write("panel\n".toByteArray())
+            flush()
+        }
+        assertEquals(null, chat.terminalPanel)
+        openPanel()
+        val panel = eventually("the panel, without asking for it") { chat.terminalPanel }
+        assertEquals(TerminalPanel("panel", "Tasks", listOf("escape")), panel)
+        val screen = runBlocking { repo.loadTerminalScreen(sessionId) }
+        assertTrue(screen.canClose && screen.cols > 0 && screen.lines.any { "npm run dev" in it && "cancelled" in it })
+        val refusals = listOf("enter" to screen.screenId, "escape" to "something else").map { (key, screenId) ->
+            (runCatching { runBlocking { repo.api.pressTerminalKey(sessionId, key, screenId) } }.exceptionOrNull() as ApiException).code
+        }
+        assertEquals(listOf("key_not_allowed", "terminal_screen_changed"), refusals)
+        assertTrue(runBlocking { repo.closeTerminalPanel(sessionId, screen) }.isPanelGone)
+        eventuallyTrue("the end of the panel") { chat.terminalPanel == null }
+
+        openPanel()
+        eventuallyTrue("the panel again") { chat.terminalPanel == panel }
+        runBlocking { repo.closeTerminalPanel(sessionId, panel) }
+        eventuallyTrue("its end") { chat.terminalPanel == null }
+        runBlocking { repo.closeTerminalPanel(sessionId, panel) } // Closed at the PC meanwhile: nothing is pressed then
+        assertEquals("composer", runBlocking { repo.loadTerminalScreen(sessionId) }.kind)
     }
 
     @Test

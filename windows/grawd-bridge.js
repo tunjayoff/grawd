@@ -26,8 +26,9 @@ const ALT_SCREEN_ENABLE = '\x1b[?1049h';
 const ALT_SCREEN_DISABLE = '\x1b[?1049l';
 // Modes agy or ConPTY may leave behind when the child is killed: win32-input, focus, paste, mouse, cursor
 const TERMINAL_RESET = '\x1b[?9001l\x1b[?1004l\x1b[?2004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?25h';
-// 2: long requests. 3: reports the screen, and types keys only while the expected lines are on it
-const PROTOCOL_VERSION = 3;
+// 2: long requests. 3: reports the screen, and types keys only while the expected lines are on it.
+// 4: compares these lines together with the cursor of a list if they are to be "exact", and reports the width
+const PROTOCOL_VERSION = 4;
 const MAX_REQUEST_CHARS = 8 * 1024 * 1024 + 1024; // the limit of terminal-bridge.js plus the token
 const FORCE_KILL_AFTER_MS = 2500;
 const LOCK_SCAN_INTERVAL_MS = 1000;
@@ -186,6 +187,7 @@ async function runBridged(agyBin, args, pty, native) {
       queuedMessages: extractQueued(screen.lines()),
       approvalOpen: isKeyboardTaken(screen),
       screen: screen.lines(),
+      cols: screen.cols,
       focused,
       lastReadAt,
     };
@@ -205,7 +207,7 @@ async function runBridged(agyBin, args, pty, native) {
       return { ...response, cancelled: true };
     }
     if (action === 'send_keys') {
-      if (!showsLines(response.screen, Array.isArray(req.expect) ? req.expect : [])) {
+      if (!showsLines(response.screen, Array.isArray(req.expect) ? req.expect : [], req.exact === true)) {
         return { ...response, ok: false, error: 'screen_changed' };
       }
       const keys = String(req.keys || '');

@@ -2,6 +2,8 @@
  * Reads agy's terminal UI from the lines of its screen, as the bridge reports them: approvals, what the keyboard
  * belongs to, and the row at the bottom that names mode and model. The samples in daemon/test/terminal-screen.test.js come from agy 1.5.32 and 1.6.3.
  */
+import crypto from 'node:crypto';
+
 const RULE = /^─{10,}$/;
 // Only approvals have a list of keys without Enter: questions and pickers name it
 const APPROVAL_KEYS = /^\s*↑\/↓ Navigate\b(?!.*\benter\b)/;
@@ -306,31 +308,82 @@ export function readInputBox(lines) {
   return null;
 }
 
+/** `readTerminalState` together with `block`: the rows of what is open, from its title to its keys. */
+function readOpen(lines) {
+  const box = readInputBox(lines);
+  const lastRow = lines.findLast((line) => line.trim())?.trim() ?? '';
+  if (isAgentsView(lines)) return { kind: 'panel', title: 'Agents', footer: lastRow, block: trimBlank(lines) };
+  const end = lines.findLastIndex((line) => DIALOG_KEYS.test(line));
+  // Panels are drawn below the input box, dialogs in its place. Above it, the keys are only quoted in the chat
+  if (box && end <= box.lastRow) return { kind: 'composer', title: '', footer: '', block: box.lines };
+  if (end < 0) return { kind: 'unknown', title: '', footer: lastRow, block: trimBlank(lines) };
+
+  const keys = lines[end];
+  const footer = keys.trim();
+  const approval = APPROVAL_KEYS.test(keys) ? readApproval(lines) : null;
+  if (approval) return { kind: 'approval', title: approval.question, footer, block: approval.lines };
+  const start = box ? box.lastRow + 1 : lines.slice(0, end).findLastIndex((line) => RULE.test(line)) + 1;
+  const shown = trimBlank(lines.slice(start, end));
+  const [first = ''] = shown;
+  const block = trimBlank(lines.slice(start, end + 1));
+  // The entry of a list, such as the completions of the input box, is no title
+  const title = first.startsWith('>') ? '' : collapse(first).replace(/^└ /, '');
+  if (PANEL_KEYS.test(keys)) return { kind: 'panel', title, footer, block };
+  const question = shown.findLast((line) => QUESTION_TITLE.test(line));
+  if (question || QUESTION_KEYS.test(keys)) return { kind: 'question', title: question?.trim() ?? title, footer, block };
+  const isApproval = CONFIRM_KEYS.test(keys) || asksYesOrNo(shown);
+  return { kind: isApproval ? 'approval' : 'panel', title, footer, block };
+}
+
+const isAgentsView = (lines) => lines.slice(-2).some((line) => AGENTS_VIEW.test(line));
+
 /**
  * What typed text would reach: the input box ("composer"), an "approval", a "question", a "panel" such as that of /tasks,
  * or something "unknown", for example an editor. `title` and `footer` are the first and the last row of what is open.
  */
 export function readTerminalState(lines) {
-  const box = readInputBox(lines);
-  const lastRow = lines.findLast((line) => line.trim())?.trim() ?? '';
-  if (lines.slice(-2).some((line) => AGENTS_VIEW.test(line))) return { kind: 'panel', title: 'Agents', footer: lastRow };
-  const end = lines.findLastIndex((line) => DIALOG_KEYS.test(line));
-  // Panels are drawn below the input box, dialogs in its place. Above it, the keys are only quoted in the chat
-  if (box && end <= box.lastRow) return { kind: 'composer', title: '', footer: '' };
-  if (end < 0) return { kind: 'unknown', title: '', footer: lastRow };
+  const { kind, title, footer } = readOpen(lines);
+  return { kind, title, footer };
+}
 
-  const keys = lines[end];
-  const footer = keys.trim();
-  const approval = APPROVAL_KEYS.test(keys) ? readApproval(lines) : null;
-  if (approval) return { kind: 'approval', title: approval.question, footer };
-  const start = box ? box.lastRow + 1 : lines.slice(0, end).findLastIndex((line) => RULE.test(line)) + 1;
-  const shown = trimBlank(lines.slice(start, end));
-  const [first = ''] = shown;
-  // The entry of a list, such as the completions of the input box, is no title
-  const title = first.startsWith('>') ? '' : collapse(first).replace(/^└ /, '');
-  if (PANEL_KEYS.test(keys)) return { kind: 'panel', title, footer };
-  const question = shown.findLast((line) => QUESTION_TITLE.test(line));
-  if (question || QUESTION_KEYS.test(keys)) return { kind: 'question', title: question?.trim() ?? title, footer };
-  const isApproval = CONFIRM_KEYS.test(keys) || shown.some((line) => YES_OR_NO.test(line));
-  return { kind: isApproval ? 'approval' : 'panel', title, footer };
+/** The rows of the panel with this title, from the title to the keys, or null when something else is open. */
+export function readPanel(lines, title) {
+  const open = readOpen(lines);
+  return open.kind === 'panel' && open.title === title ? open.block : null;
+}
+
+export const asksYesOrNo = (lines) => lines.some((line) => YES_OR_NO.test(line));
+
+/** If a panel is taller than the terminal, its first row can be anything. */
+const MAX_TITLE_CHARS = 80;
+const COMPLETION_KEYS = /\btab Complete\b/;
+/** The keys of panels that only show text, which can grow while the agent works. */
+const VIEWER_KEYS = /^↑\/↓ [Ss]croll\b/;
+/** Durations, counts and spinners: they change all by themselves. */
+const CLOCK = /\b\d+[dhms](?: ?\d+[hms])*\b|\b\d+ steps?\b|\bjust now\b|[\u2800-\u28ff]/g;
+
+/** What tells one screen from another. Two of them with the same id take a key in the same way. */
+function screenIdOf({ kind, title, footer, block }) {
+  const firstRule = block.findIndex((line) => RULE.test(line.trim()));
+  const stable = kind === 'panel' && VIEWER_KEYS.test(footer) && firstRule > 0 ? block.slice(0, firstRule) : block;
+  const rows = stable.map((line) => collapse(line.replace(CLOCK, '#')));
+  return crypto.createHash('sha256').update(JSON.stringify([kind, title, footer, rows])).digest('hex');
+}
+
+/**
+ * The same for a phone that wants to look at the terminal: `keys` names what it may press there. That is Escape in a
+ * panel, and nothing anywhere else: in an approval or a question a key is an answer, in the input box Escape stops the
+ * turn, and nobody knows what another program does with it. `block` is what a bridge has to show when the key arrives.
+ */
+export function readTerminalView(lines) {
+  const open = readOpen(lines);
+  let { kind } = open;
+  // Somebody at the PC is typing: the list only completes what is in the input box
+  if (kind === 'panel' && COMPLETION_KEYS.test(open.footer)) kind = 'composer';
+  // Anything that could be an approval counts as one here, even if only something in the chat looks like it
+  if ((kind === 'panel' || kind === 'unknown') && asksYesOrNo(lines)) kind = 'approval';
+  // How to leave the list of agents beside the chat has not been tried out yet
+  const keys = kind === 'panel' && !isAgentsView(lines) ? ['escape'] : [];
+  const title = kind === 'composer' ? '' : open.title.slice(0, MAX_TITLE_CHARS);
+  return { kind, title, keys, screenId: screenIdOf({ ...open, kind }), block: open.block };
 }

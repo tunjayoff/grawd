@@ -49,6 +49,27 @@ class LiveUpdateTest {
         assertEquals("new", next[1].text)
     }
 
+    @Test
+    fun `a panel of the terminal stays until it is said to be gone`() {
+        val json = ApiClient().json
+        val panel = TerminalPanel("panel", "Tasks", listOf("escape"))
+        val open = json.decodeFromString<TranscriptUpdate>(
+            """{"terminalPanel":{"kind":"panel","title":"Tasks","keys":["escape"]},"actions":{"stopTasks":"each"}}""",
+        )
+        var chat = ActiveChatState("s").withTranscript(open, 1, emptyList())
+        assertEquals(panel, chat.terminalPanel)
+        assertTrue(chat.actions.canStopEach)
+        chat = chat.withTranscript(json.decodeFromString("{}"), 2, emptyList())
+        assertEquals("not mentioned", panel, chat.terminalPanel)
+        assertEquals(panel, ActiveChatState("s").withTranscriptOf(chat).terminalPanel)
+        chat = chat.withTranscript(json.decodeFromString("""{"terminalPanel":null}"""), 3, emptyList())
+        assertNull(chat.terminalPanel)
+        val other = json.decodeFromString<TerminalPanel>("""{"kind":"unknown","title":"","keys":[]}""")
+        assertFalse(other.isKnown || other.canClose)
+        assertEquals(SessionActions(), json.decodeFromString<SessionActions>("{}"))
+        assertFalse(SessionActions().canStopEach || SessionActions().canStopAll)
+    }
+
     private fun window(vararg ids: String) = ids.map { message(it) }
     private fun ActiveChatState.ids() = (earlier.messages + messages).map { it.id }
 

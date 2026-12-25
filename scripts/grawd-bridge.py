@@ -28,8 +28,9 @@ from collections import deque
 
 SOCK_DIR = os.path.expanduser("~/.config/grawd/terminals")
 PRESENCE_MARKER = "/antigravity-cli/presence/"
-# 2: requests longer than 64 KB. 3: reports the screen, and types keys only while the expected lines are on it
-PROTOCOL_VERSION = 3
+# 2: requests longer than 64 KB. 3: reports the screen, and types keys only while the expected lines are on it.
+# 4: compares these lines together with the cursor of a list if they are to be "exact", and reports the width
+PROTOCOL_VERSION = 4
 MAX_REQUEST_BYTES = 8 * 1024 * 1024  # keep in sync with terminal-bridge.js
 REQUEST_TIMEOUT_S = 1.0
 ATTACHMENT_SETTLE_S = 0.16
@@ -292,10 +293,14 @@ def is_keyboard_taken(screen: Screen) -> bool:
     return is_covered or is_dialog_open(lines)
 
 
-def shows_lines(lines: list[str], expected: list) -> bool:
-    """Whether these lines are on the screen, one below the other, wherever the cursor of a dialog is."""
+def shows_lines(lines: list[str], expected: list, exact: bool = False) -> bool:
+    """
+    Whether these lines are on the screen, one below the other, wherever the cursor of a dialog is. With `exact`, the
+    cursor has to be where it is expected as well: some keys act on the row that it is on.
+    """
     def plain(line):
-        return " " + line[1:] if line.startswith(">") else line
+        line = line.rstrip(" ")
+        return " " + line[1:] if line.startswith(">") and not exact else line
 
     screen, wanted = [plain(line) for line in lines], [plain(str(line)) for line in expected]
     return any(screen[i:i + len(wanted)] == wanted for i in range(len(screen) - len(wanted) + 1))
@@ -683,6 +688,7 @@ def main() -> int:
                             "queuedMessages": extract_queued(screen.lines()),
                             "approvalOpen": is_keyboard_taken(screen),
                             "screen": screen.lines(),
+                            "cols": screen.cols,
                             "focused": is_focused,
                             "lastReadAt": int(last_read_at * 1000),
                         }
@@ -710,7 +716,7 @@ def main() -> int:
                             resp["cancelled"] = True
                         elif action == "send_keys":
                             raw_keys = str(req.get("keys", ""))
-                            if not shows_lines(resp["screen"], req.get("expect") or []):
+                            if not shows_lines(resp["screen"], req.get("expect") or [], req.get("exact") is True):
                                 resp["ok"] = False
                                 resp["error"] = "screen_changed"
                             elif raw_keys:

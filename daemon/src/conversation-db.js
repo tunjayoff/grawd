@@ -130,6 +130,17 @@ export function readStepCount(filePath, { isInUse }) {
   }
 }
 
+/** agy's status of single steps: index -> number. */
+export function readStepStatuses(filePath, indexes, { isInUse }) {
+  const db = openForReading(filePath, isInUse);
+  try {
+    const query = db.prepare('SELECT status FROM steps WHERE idx = ?');
+    return new Map(indexes.map((index) => [index, query.get(index)?.status]));
+  } finally {
+    db.close();
+  }
+}
+
 /** The fields of a protobuf message: number -> its last value, a number or bytes. Throws when it is none. */
 function readFields(bytes) {
   const fields = new Map();

@@ -31,6 +31,7 @@ import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.RadioButtonUnchecked
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -39,6 +40,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -62,6 +64,8 @@ import com.tunjayoff.grawd.data.ArtifactInfo
 import com.tunjayoff.grawd.data.BackgroundTaskInfo
 import com.tunjayoff.grawd.data.GrawdRepository
 import com.tunjayoff.grawd.data.PlanEntry
+import com.tunjayoff.grawd.data.SessionActions
+import com.tunjayoff.grawd.data.StopTarget
 import com.tunjayoff.grawd.data.SubagentSummary
 import com.tunjayoff.grawd.ui.theme.LocalGrawdPalette
 import com.tunjayoff.grawd.ui.theme.LocalStrings
@@ -88,6 +92,10 @@ fun SessionOverviewSheet(
     onOpenSubagent: (String) -> Unit,
     onOpenArtifact: (String) -> Unit,
     onDismiss: () -> Unit,
+    /** Whether something is running that can be stopped, tells the session; how, its [actions]. */
+    actions: SessionActions = SessionActions(),
+    isRunning: Boolean = false,
+    stop: suspend (StopTarget) -> Unit = {},
 ) {
     val palette = LocalGrawdPalette.current
     val s = LocalStrings.current
@@ -126,6 +134,8 @@ fun SessionOverviewSheet(
 
     var selectedTab by remember(defaultTab) { mutableStateOf(defaultTab) }
     var inspectedTask by remember { mutableStateOf<BackgroundTaskInfo?>(null) }
+    var stopRequest by remember { mutableStateOf<StopRequest?>(null) }
+    val isAnythingAtWork = isRunning || backgroundTasks.any { it.isRunning } || subagents.any { it.status == "running" }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -141,6 +151,9 @@ fun SessionOverviewSheet(
                 cwd = cwd,
                 task = refreshed,
                 onBack = { inspectedTask = null },
+                onStop = if (!actions.canStopEach || !refreshed.isRunning || !refreshed.isCommand) null else {
+                    { stopRequest = StopRequest(StopTarget.Task(refreshed.id), refreshed.title.ifBlank { refreshed.shortId }) }
+                },
             )
         } else {
             Column(
@@ -218,14 +231,45 @@ fun SessionOverviewSheet(
                     OverviewTab.AGENTS -> AgentsTabContent(
                         subagents = subagents,
                         onOpenSubagent = onOpenSubagent,
+                        onStop = if (!actions.canStopEach) null else {
+                            { sub -> stopRequest = StopRequest(StopTarget.Agent(sub.id), sub.title) }
+                        },
                     )
                     OverviewTab.FILES -> FilesTabContent(
                         artifacts = artifacts,
                         onOpenArtifact = onOpenArtifact,
                     )
                 }
+
+                val showsWork = selectedTab == OverviewTab.TASKS || selectedTab == OverviewTab.AGENTS
+                if (actions.canStopAll && isAnythingAtWork && showsWork) {
+                    StopAllFooter(onClick = { stopRequest = StopRequest(StopTarget.Everything) })
+                }
             }
         }
+    }
+
+    stopRequest?.let { request ->
+        StopDialog(request = request, stop = stop, onDismiss = { stopRequest = null })
+    }
+}
+
+/** An agent of the phone can only stop everything together, so what that means stands right below. */
+@Composable
+private fun StopAllFooter(onClick: () -> Unit) {
+    val palette = LocalGrawdPalette.current
+    val s = LocalStrings.current
+    Column(modifier = Modifier.fillMaxWidth().padding(top = 12.dp)) {
+        TextButton(onClick = onClick) {
+            Text(s.stopAll, fontSize = 15.sp, fontWeight = FontWeight.Medium, color = palette.rose)
+        }
+        Text(
+            text = s.stopAllBody,
+            fontSize = 12.5.sp,
+            lineHeight = 17.sp,
+            color = palette.textMuted,
+            modifier = Modifier.padding(horizontal = 12.dp),
+        )
     }
 }
 
@@ -371,6 +415,8 @@ private fun TaskDetailDrillView(
     cwd: String,
     task: BackgroundTaskInfo,
     onBack: () -> Unit,
+    /** Null while there is nothing that could be stopped from here. */
+    onStop: (() -> Unit)? = null,
 ) {
     val palette = LocalGrawdPalette.current
     val s = LocalStrings.current
@@ -515,6 +561,12 @@ private fun TaskDetailDrillView(
                 }
             }
         }
+
+        if (onStop != null) {
+            TextButton(onClick = onStop, modifier = Modifier.padding(horizontal = 8.dp)) {
+                Text(s.stop, fontSize = 15.sp, fontWeight = FontWeight.Medium, color = palette.rose)
+            }
+        }
     }
 }
 
@@ -572,6 +624,7 @@ private fun PlanTabContent(entries: List<PlanEntry>) {
 private fun AgentsTabContent(
     subagents: List<SubagentSummary>,
     onOpenSubagent: (String) -> Unit,
+    onStop: ((SubagentSummary) -> Unit)?,
 ) {
     val palette = LocalGrawdPalette.current
     val s = LocalStrings.current
@@ -590,6 +643,7 @@ private fun AgentsTabContent(
                     isFirst = idx == 0,
                     isLast = idx == activeSubs.lastIndex,
                     onClick = { onOpenSubagent(sub.id) },
+                    onStop = onStop?.let { stop -> { stop(sub) } },
                 )
             }
         } else {
@@ -649,6 +703,7 @@ private fun OverviewAgentRow(
     isFirst: Boolean,
     isLast: Boolean,
     onClick: () -> Unit,
+    onStop: (() -> Unit)? = null,
 ) {
     val palette = LocalGrawdPalette.current
     val s = LocalStrings.current
@@ -686,6 +741,11 @@ private fun OverviewAgentRow(
                 fontSize = 12.5.sp,
                 color = palette.textMuted,
             )
+        }
+        if (onStop != null) {
+            IconButton(onClick = onStop, modifier = Modifier.size(36.dp)) {
+                Icon(Icons.Rounded.Stop, contentDescription = s.stopSubject(sub.title), tint = palette.rose, modifier = Modifier.size(19.dp))
+            }
         }
         Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = palette.textMuted, modifier = Modifier.size(18.dp))
     }

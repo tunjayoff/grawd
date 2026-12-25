@@ -49,11 +49,17 @@ export function isKeyboardTaken(screen) {
   return isCovered || isDialogOpen(lines);
 }
 
-/** Whether these lines are on the screen, one below the other, wherever the cursor of a dialog is. */
-export function showsLines(lines, expected) {
-  const plain = (line) => String(line).replace(/^>/, ' ');
+/**
+ * Whether these lines are on the screen, one below the other, wherever the cursor of a dialog is. With `exact`, the
+ * cursor has to be where it is expected as well: some keys act on the row that it is on.
+ */
+export function showsLines(lines, expected, exact = false) {
+  const plain = (line) => {
+    const text = String(line).replace(/ +$/, '');
+    return exact ? text : text.replace(/^>/, ' ');
+  };
   const wanted = expected.map(plain);
-  return lines.some((_, i) => wanted.every((line, j) => i + j < lines.length && plain(lines[i + j]) === line));
+  return wanted.length === 0 || lines.some((_, i) => wanted.every((line, j) => i + j < lines.length && plain(lines[i + j]) === line));
 }
 
 /**

@@ -76,6 +76,8 @@ data class ActiveChatState(
     val terminalState: String = "none",
     val forkedFrom: ForkedFrom? = null,
     val actions: SessionActions = SessionActions(),
+    /** Set while typed text would not reach the message box of the terminal. */
+    val terminalPanel: TerminalPanel? = null,
     val isArchived: Boolean = false,
     val error: String? = null,
 ) {
@@ -753,6 +755,7 @@ class GrawdRepository(
                 terminalState = summary?.terminalState ?: cached.meta.terminalState,
                 forkedFrom = cached.forkedFrom,
                 actions = cached.actions,
+                terminalPanel = cached.terminalPanel,
                 isArchived = summary?.let { !it.isActive } ?: (!cached.meta.isActive && live?.running != true),
             )
         } else {
@@ -935,6 +938,7 @@ class GrawdRepository(
                 terminalState = detail.meta.terminalState,
                 forkedFrom = detail.forkedFrom,
                 actions = detail.actions,
+                terminalPanel = detail.terminalPanel,
                 isArchived = !detail.meta.isActive && live?.running != true,
                 error = error,
             )
@@ -1021,6 +1025,32 @@ class GrawdRepository(
             throw e
         } finally {
             _forkingMessageIds.update { it - messageId }
+        }
+    }
+
+    /** Shows a stopped task as such only once the workstation says so, which it also does after a refusal. */
+    suspend fun stopTasks(sessionId: String, target: StopTarget) {
+        try {
+            api.stopTasks(sessionId, target)
+        } finally {
+            if (_activeChat.value?.sessionId == sessionId) reloadActiveSession(sessionId, _activeChat.value?.error)
+        }
+    }
+
+    suspend fun loadTerminalScreen(sessionId: String): TerminalScreen = api.getTerminalScreen(sessionId)
+
+    /** Closes what [screen] shows. The workstation refuses if something else is open by now. */
+    suspend fun closeTerminalPanel(sessionId: String, screen: TerminalScreen): TerminalKeyReceipt =
+        api.pressTerminalKey(sessionId, TERMINAL_ESCAPE, screen.screenId)
+
+    /** The same for a [panel] that is only known by its title. What it shows is looked at first. */
+    suspend fun closeTerminalPanel(sessionId: String, panel: TerminalPanel) {
+        try {
+            val screen = loadTerminalScreen(sessionId)
+            // Without it, there is nothing left to close, or something that only the person who asked can decide on
+            if (screen.canClose && screen.title == panel.title) closeTerminalPanel(sessionId, screen)
+        } finally {
+            if (_activeChat.value?.sessionId == sessionId) reloadActiveSession(sessionId, _activeChat.value?.error)
         }
     }
 

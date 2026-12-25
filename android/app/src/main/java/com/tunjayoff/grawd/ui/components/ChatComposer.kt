@@ -503,12 +503,17 @@ internal fun ChatComposer(
     onOpenSheet: ((SheetCommand) -> Unit)? = null,
     /** Null when the workstation cannot rename the session. Then it gets the command like any other. */
     onRename: ((String) -> Unit)? = null,
+    /** Something else has the keyboard of the terminal. What is written meanwhile waits here. */
+    isSendingBlocked: Boolean = false,
     searchFiles: (suspend (query: String) -> List<WorkspaceFile>?)? = null,
 ) {
     val palette = LocalGrawdPalette.current
     val s = LocalStrings.current
     val receiveContentListener = rememberImageReceiver(draft)
-    val canSend by remember(draft) { derivedStateOf { draft.text.text.isNotBlank() || draft.images.isNotEmpty() } }
+    val hasContent by remember(draft) { derivedStateOf { draft.text.text.isNotBlank() || draft.images.isNotEmpty() } }
+    // What only opens a sheet on the phone never gets as far as the terminal
+    val opensSheet by remember(draft) { derivedStateOf { draft.images.isEmpty() && sheetCommand(draft.text.text.toString()) != null } }
+    val canSend = hasContent && (!isSendingBlocked || (opensSheet && onOpenSheet != null))
     val query by remember(draft) { derivedStateOf { slashQuery(draft.text.text) } }
     val slashMatches = remember(query, commands, s) {
         // The names are list keys, and a live update may contain the same command twice
@@ -734,7 +739,7 @@ internal fun ChatComposer(
                 }
 
                 // Single action button: typing turns Stop cleanly into Send/Queue arrow
-                if (isRunning && !canSend) {
+                if (isRunning && !hasContent) {
                     Box(
                         modifier = Modifier
                             .size(38.dp)

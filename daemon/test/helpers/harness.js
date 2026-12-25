@@ -47,14 +47,14 @@ export function createDatabase() {
 const START = Date.now();
 let nextModified = 0;
 
-export function addConversation({ id = crypto.randomUUID(), title = 'Test', cwd = home, running = false } = {}) {
+export function addConversation({ id = crypto.randomUUID(), title = 'Test', cwd = home, running = false, parentId = '', agentName = '' } = {}) {
   const db = new DatabaseSync(AGY_DB_PATH);
   db.prepare(`
-    INSERT INTO conversation_summaries (conversation_id, title, last_modified_time, workspace_uris, status)
-    VALUES (?, ?, ?, ?, ?)
+    INSERT INTO conversation_summaries (conversation_id, title, last_modified_time, workspace_uris, status, parent_conversation_id, agent_name)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
   `).run(
     id, title, new Date(START - 60_000 + nextModified++ * 1000).toISOString(),
-    JSON.stringify([`file://${encodeURI(cwd)}`]), statusValue(running),
+    JSON.stringify([`file://${encodeURI(cwd)}`]), statusValue(running), parentId, agentName,
   );
   db.prepare('INSERT INTO conversations_fts (conversation_id, title) VALUES (?, ?)').run(id, title);
   db.close();
@@ -88,6 +88,12 @@ export function writeStepsDb(id, stepCount) {
   db.prepare('DELETE FROM steps WHERE idx >= ?').run(stepCount);
   const insert = db.prepare('INSERT OR IGNORE INTO steps VALUES (?, 15, 3)');
   for (let i = 0; i < stepCount; i++) insert.run(i);
+  db.close();
+}
+
+export function setStepStatus(id, index, status) {
+  const db = new DatabaseSync(stepsDbPath(id));
+  db.prepare('UPDATE steps SET status = ? WHERE idx = ?').run(status, index);
   db.close();
 }
 
@@ -146,9 +152,12 @@ export function liveAgents() {
 /**
  * Speaks the grawd-bridge.py socket protocol for one open terminal and records what it was told to type.
  * `reply(request)` replaces the answer to anything but `info`; returning null hangs up without one.
- * With `screen` it is a bridge of protocol 3: it shows these lines, and types keys only while `expect` is among them.
+ * With `screen` it is a bridge of protocol 3 or later: it shows these lines, and types keys only while `expect` is among
+ * them. `beforeKeys(terminal, keys)` is what somebody at the PC does at the very last moment.
  */
-export async function openFakeTerminal(conversationId, { queuedMessages = [], approvalOpen = false, screen, args = [], onKeys, reply } = {}) {
+export async function openFakeTerminal(conversationId, {
+  queuedMessages = [], approvalOpen = false, screen, protocol = screen ? 3 : 2, args = [], beforeKeys, onKeys, reply,
+} = {}) {
   const dir = path.join(CONFIG_DIR, 'terminals');
   fs.mkdirSync(dir, { recursive: true });
   // The daemon ignores sockets whose name is not a live process id
@@ -162,7 +171,9 @@ export async function openFakeTerminal(conversationId, { queuedMessages = [], ap
       buf += chunk;
       if (!buf.includes('\n')) return;
       const req = JSON.parse(buf);
-      const isExpected = !terminal.screen || showsLines(terminal.screen, req.expect ?? []);
+      if (req.action === 'send_keys') beforeKeys?.(terminal, req.keys);
+      const isExact = protocol >= 4 && req.exact === true; // Older ones do not know the word
+      const isExpected = !terminal.screen || showsLines(terminal.screen, req.expect ?? [], isExact);
       if (req.action === 'send_keys' && isExpected) {
         terminal.keys.push(req.keys);
         onKeys?.(terminal);
@@ -172,7 +183,7 @@ export async function openFakeTerminal(conversationId, { queuedMessages = [], ap
       const answer = req.action === 'info' ? undefined : terminal.reply?.(req);
       if (answer === null) return conn.destroy();
       conn.end(JSON.stringify(answer ?? {
-        ok: isExpected, error: isExpected ? undefined : 'screen_changed', protocol: terminal.screen ? 3 : 2, pid: process.pid,
+        ok: isExpected, error: isExpected ? undefined : 'screen_changed', protocol, pid: process.pid,
         cwd: home, conversationId, args, queuedMessages: terminal.queuedMessages, approvalOpen: terminal.approvalOpen, screen: terminal.screen,
         lastReadAt: terminal.lastReadAt,
       }) + '\n');

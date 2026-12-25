@@ -312,6 +312,36 @@ class ApiClient {
         postRaw("/api/sessions/$sessionId/cancel", buildJsonObject {})
     }
 
+    /** Stops a background task or a subagent, or everything. Returns once agy has done so. */
+    suspend fun stopTasks(sessionId: String, target: StopTarget) {
+        val body = buildJsonObject {
+            when (target) {
+                is StopTarget.Task -> {
+                    put("kind", "task")
+                    put("id", target.id)
+                }
+                is StopTarget.Agent -> {
+                    put("kind", "agent")
+                    put("id", target.id)
+                }
+                StopTarget.Everything -> put("kind", "all")
+            }
+        }
+        postRaw("/api/sessions/$sessionId/tasks-stop", body)
+    }
+
+    suspend fun getTerminalScreen(sessionId: String): TerminalScreen =
+        get("/api/sessions/$sessionId/terminal")
+
+    /** Presses a key by its name, if the terminal still shows what was seen as [screenId]. */
+    suspend fun pressTerminalKey(sessionId: String, key: String, screenId: String): TerminalKeyReceipt {
+        val body = buildJsonObject {
+            put("key", key)
+            put("screenId", screenId)
+        }
+        return post("/api/sessions/$sessionId/terminal", body)
+    }
+
     suspend fun removeQueuedMessage(sessionId: String, msgId: String, text: String = "") {
         postRaw(
             "/api/sessions/$sessionId/queue-remove",

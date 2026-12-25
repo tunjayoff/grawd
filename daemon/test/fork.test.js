@@ -331,7 +331,7 @@ describe('POST /api/sessions/:id/fork', () => {
     const id = threeTurns();
     await waitFor(async () => (await get(id)).actions.fork, 'the version of agy');
     assert.equal((await get(id)).actions.rename, 'grawd');
-    assert.deepEqual((await daemon.get('/api/status')).body.capabilities, ['rename', 'fork', 'search']);
+    assert.deepEqual((await daemon.get('/api/status')).body.capabilities, ['rename', 'fork', 'search', 'terminal_panel', 'stop_tasks']);
   });
 
   test('a parent that has been deleted is still named, but cannot be opened', async () => {

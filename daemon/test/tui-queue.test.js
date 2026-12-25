@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { Screen } from '../../windows/screen.js';
 import { readTerminalState } from '../src/terminal-screen.js';
-import { closeMention, extractQueued, isDialogOpen, isKeyboardTaken } from '../../windows/tui-queue.js';
+import { closeMention, extractQueued, isDialogOpen, isKeyboardTaken, showsLines } from '../../windows/tui-queue.js';
 import { PANELS } from './fixtures/panels.js';
 
 // Output as agy 1.5.32 writes it to a terminal of 24 x 80
@@ -140,6 +141,31 @@ function randomOutput(seed) {
   });
 }
 
+// The screen, the lines that are expected, and whether they are found without and with the cursor
+const LIST = ['Tasks', '  first', '> second  ', '  third', ''];
+const EXPECTED = {
+  'the same': [LIST, LIST, true, true],
+  'spaces at the end': [LIST, ['Tasks   ', '  first', '> second'], true, true],
+  'the cursor is elsewhere': [LIST, ['Tasks', '> first', '  second'], true, false],
+  'a row that the cursor was expected on': [LIST, ['> third'], true, false],
+  'a row without the cursor that has it': [LIST, ['  second'], true, false],
+  'another text': [LIST, ['  first', '> third'], false, false],
+  'another order': [LIST, ['> second', '  first'], false, false],
+  'beyond the end': [LIST, ['  third', '', ''], false, false],
+  'the space behind the cursor': [LIST, ['>  second'], false, false],
+  'an empty row and a lone cursor': [['', '>'], ['>', ''], false, false],
+  'a lone cursor': [['>'], [' '], false, false],
+  'nothing expected': [LIST, [], true, true],
+  'nothing expected of an empty screen': [[], [], true, true],
+  'something expected of an empty screen': [[], [''], false, false],
+};
+
+test('expected lines are compared with or without the cursor of a list', () => {
+  for (const [name, [lines, wanted, loose, exact]] of Object.entries(EXPECTED)) {
+    assert.deepEqual([showsLines(lines, wanted), showsLines(lines, wanted, true)], [loose, exact], name);
+  }
+});
+
 test('Windows and Unix bridges see the same', { skip: process.platform === 'win32' && 'grawd-bridge.py needs a Unix Python' }, () => {
   const script = `
 import importlib.util, json, sys
@@ -153,10 +179,16 @@ def show(chunks):
         screen.resize(*chunk) if isinstance(chunk, list) else screen.feed(chunk)
     lines = screen.lines()
     return [lines, bridge.extract_queued(lines), bridge.is_dialog_open(lines), bridge.is_keyboard_taken(screen)]
-print(json.dumps([show(chunks) for chunks in json.load(sys.stdin)]))`;
+given = json.load(sys.stdin)
+found = [[bridge.shows_lines(lines, wanted), bridge.shows_lines(lines, wanted, True)] for lines, wanted, *_ in given["expected"]]
+print(json.dumps([bridge.PROTOCOL_VERSION, found, [show(chunks) for chunks in given["outputs"]]]))`;
   const bridge = fileURLToPath(new URL('../../scripts/grawd-bridge.py', import.meta.url));
   const outputs = [...Object.values(SCREENS).map(([output]) => [output]), ...Object.values(EDITORS).map(([chunks]) => chunks), ...Array.from({ length: 200 }, (_, i) => randomOutput(i + 1))];
-  const fromPython = JSON.parse(execFileSync('python3', ['-c', script, bridge], { input: JSON.stringify(outputs), maxBuffer: 64 * 1024 * 1024 }));
+  const input = JSON.stringify({ outputs, expected: Object.values(EXPECTED) });
+  const [protocol, found, fromPython] = JSON.parse(execFileSync('python3', ['-c', script, bridge], { input, maxBuffer: 64 * 1024 * 1024 }));
+  const onWindows = fs.readFileSync(new URL('../../windows/grawd-bridge.js', import.meta.url), 'utf8');
+  assert.equal(Number(onWindows.match(/PROTOCOL_VERSION = (\d+)/)[1]), protocol);
+  assert.deepEqual(found, Object.values(EXPECTED).map(([, , loose, exact]) => [loose, exact]));
   outputs.forEach((chunks, i) => {
     const screen = draw(chunks);
     const lines = screen.lines();

@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { BoundedMap } from './bounded-map.js';
 import { AGY_BRAIN_DIR, AGY_DB_PATH } from './config.js';
-import { ConversationDb, readStepCount } from './conversation-db.js';
+import { ConversationDb, readStepCount, readStepStatuses } from './conversation-db.js';
 import { isDatabaseBusy } from './errors.js';
 import { JsonlFollower, JsonlTail, isLineStart, readLineAt, readLinesBefore } from './jsonl-reader.js';
 import { conversationFiles, countSteps, forgetLineage, readLineage } from './lineage.js';
@@ -663,8 +663,59 @@ export function listSubagents(parentConversationId, liveMap = null) {
   });
 }
 
-export function listBackgroundTasks(conversationId) {
-  return getTranscriptIndex(conversationId).listTasks();
+const OWNER_SQL = 'SELECT parent_conversation_id FROM conversation_summaries WHERE conversation_id = ?';
+const CANCELLED_STEP = 6;
+const cancelledSteps = new BoundedMap(32); // conversationId -> { signature, steps: Set of step indexes }
+
+/** The step that a task belongs to: agy counts "task-12" by it. */
+const stepOf = ({ shortId }) => Number(shortId.replace('task-', ''));
+
+/**
+ * Which of these tasks have been stopped according to agy's database. It says so at once, whereas the transcript only
+ * tells with the next message of the conversation, and never when agy has ended meanwhile.
+ */
+function readCancelledSteps(conversationId, tasks) {
+  const { dbPath, db, log } = conversationFiles(conversationId);
+  if (!db) return new Set();
+  const known = cancelledSteps.get(conversationId);
+  const indexes = tasks.map(stepOf);
+  const signature = [...[db, log].map((file) => (file ? `${file.ino}:${file.size}:${file.mtimeMs}` : '')), indexes].join('|');
+  if (known?.signature === signature) return known.steps;
+  try {
+    const statuses = readStepStatuses(dbPath, indexes, { isInUse: Boolean(log) });
+    const steps = new Set(indexes.filter((index) => statuses.get(index) === CANCELLED_STEP));
+    cancelledSteps.set(conversationId, { signature, steps });
+    return steps;
+  } catch (err) {
+    if (isDatabaseBusy(err)) return known?.steps ?? new Set(); // Asked again soon
+    cancelledSteps.set(conversationId, { signature, steps: new Set() });
+    return new Set(); // Older versions of agy may keep something else there
+  }
+}
+
+/** The session whose agy runs this one: a subagent lives in the process of its parent. */
+const ownerOf = (conversationId) => (
+  conversationDb.all(OWNER_SQL, [conversationId], DB_BUSY_TIMEOUT_MS)?.[0]?.parent_conversation_id || conversationId
+);
+
+/** Whether nobody runs these tasks any more. */
+function isAbandonedWith(tasks, conversationId, liveMap) {
+  const files = [getTranscriptPath(conversationId), ...tasks.map((task) => task.logPath).filter(Boolean)];
+  const written = Math.max(0, ...files.map((file) => fs.statSync(file, { throwIfNoEntry: false })?.mtimeMs ?? 0));
+  const owner = ownerOf(conversationId);
+  // An agent that is attached keeps its tasks alive, however long they have been silent
+  return !liveMap?.get(owner)?.attached && isAbandoned(owner, Date.now() - written);
+}
+
+/** The tasks of `run_command` and `schedule`. They end with their agy, which then has no chance to say so. */
+export function listBackgroundTasks(conversationId, liveMap = null) {
+  const tasks = getTranscriptIndex(conversationId).listTasks();
+  const running = tasks.filter((task) => task.status === 'running');
+  if (running.length === 0) return tasks;
+  const isGone = isAbandonedWith(running, conversationId, liveMap);
+  const cancelled = isGone ? null : readCancelledSteps(conversationId, running);
+  const hasStopped = (task) => task.status === 'running' && (isGone || cancelled.has(stepOf(task)));
+  return tasks.map((task) => (hasStopped(task) ? { ...task, status: 'stopped' } : task));
 }
 
 export function listSessionArtifacts(conversationId) {
@@ -1671,5 +1722,6 @@ export function forgetConversation(conversationId) {
   transcriptTails.delete(conversationId);
   lastStepErrorCache.delete(conversationId);
   inheritedTails.delete(conversationId);
+  cancelledSteps.delete(conversationId);
   forgetLineage(conversationId);
 }

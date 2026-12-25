@@ -124,6 +124,7 @@ import com.tunjayoff.grawd.data.GrawdRepository
 import com.tunjayoff.grawd.data.LOCAL_ID_PREFIX
 import com.tunjayoff.grawd.data.RenameResponse
 import com.tunjayoff.grawd.data.SlashCommandInfo
+import com.tunjayoff.grawd.data.TerminalPanel
 import com.tunjayoff.grawd.data.ToolCallItem
 import com.tunjayoff.grawd.data.WorkspaceFile
 import com.tunjayoff.grawd.ui.components.ActivityImageStrip
@@ -145,6 +146,8 @@ import com.tunjayoff.grawd.ui.components.PermissionDockPanel
 import com.tunjayoff.grawd.ui.components.QuestionDockPanel
 import com.tunjayoff.grawd.ui.components.RenameDialog
 import com.tunjayoff.grawd.ui.components.SessionOverviewSheet
+import com.tunjayoff.grawd.ui.components.TerminalPanelBanner
+import com.tunjayoff.grawd.ui.components.TerminalScreenSheet
 import com.tunjayoff.grawd.ui.components.SheetCommand
 import com.tunjayoff.grawd.ui.components.StreamingMarkdownView
 import com.tunjayoff.grawd.ui.components.UsageBottomSheet
@@ -330,11 +333,13 @@ fun ChatScreen(
     var renaming by remember(state.sessionId) { mutableStateOf<Renaming?>(null) }
     var inspectedActivity by remember { mutableStateOf<DisplayItem.ActivityGroup?>(null) }
     var previewFilePath by remember { mutableStateOf<String?>(null) }
+    var showTerminal by remember(state.sessionId) { mutableStateOf(false) }
+    var isClosingPanel by remember(state.sessionId) { mutableStateOf(false) }
 
     // Never allow Android WindowFocus restoration to auto-reopen IME when closing any sheet/overlay
     val anyOverlayOpen = showModelSheet || showModeSheet || showUsageSheet || showGitSheet ||
         overviewSheetTab != null || showMoreMenu || renaming != null ||
-        inspectedActivity != null || previewFilePath != null
+        inspectedActivity != null || previewFilePath != null || showTerminal
     LaunchedEffect(anyOverlayOpen) {
         dismissKeyboard()
     }
@@ -443,6 +448,22 @@ fun ChatScreen(
                 throw e
             } catch (e: Exception) {
                 renaming = Renaming(title, s.errorText(e))
+            }
+        }
+    }
+
+    fun closePanel(panel: TerminalPanel) {
+        if (isClosingPanel) return
+        isClosingPanel = true
+        scope.launch {
+            try {
+                repo.closeTerminalPanel(state.sessionId, panel)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                repo.showError(state.sessionId, e)
+            } finally {
+                isClosingPanel = false
             }
         }
     }
@@ -915,6 +936,14 @@ fun ChatScreen(
                     // What is found must not be behind the keyboard
                     Spacer(Modifier.navigationBarsPadding().imePadding())
                 } else {
+                    state.terminalPanel?.let { panel ->
+                        TerminalPanelBanner(
+                            panel = panel,
+                            isClosing = isClosingPanel,
+                            onClose = { closePanel(panel) },
+                            onShow = { showTerminal = true },
+                        )
+                    }
                     ChatComposer(
                         draft = draft,
                         commands = commands,
@@ -947,6 +976,7 @@ fun ChatScreen(
                             }
                         },
                         onRename = if (state.actions.canRename) ::renameTo else null,
+                        isSendingBlocked = state.terminalPanel != null,
                     )
                 }
             }
@@ -1033,6 +1063,17 @@ fun ChatScreen(
                 openLink(path)
             },
             onDismiss = { overviewSheetTab = null },
+            actions = state.actions,
+            isRunning = state.isRunning,
+            stop = { repo.stopTasks(state.sessionId, it) },
+        )
+    }
+
+    if (showTerminal) {
+        TerminalScreenSheet(
+            load = { repo.loadTerminalScreen(state.sessionId) },
+            close = { repo.closeTerminalPanel(state.sessionId, it) },
+            onDismiss = { showTerminal = false },
         )
     }
 

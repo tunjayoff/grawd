@@ -329,6 +329,12 @@ data class AppStrings(
             "title_empty" -> "Oturumun bir adı olmalı."
             "session_missing" -> "Bu oturum artık yok."
             "session_running" -> "Ajan bu oturumda hâlâ çalışıyor. İşi bitince tekrar dene."
+            "terminal_screen_changed" -> "Terminalde artık başka bir şey görünüyor. Yeniden bak."
+            "key_not_allowed" -> "Bu tuşa burada telefondan basılamaz."
+            "task_not_running" -> "Bu zaten sona ermiş."
+            "stop_not_supported" -> "Bu telefondan durdurulamıyor. PC'de durdur."
+            "stop_ambiguous" -> "Terminalde bunun hangisi olduğu kesin değil. Hiçbir şey durdurulmadı; PC'de durdur."
+            "stop_unconfirmed" -> "agy bunun durduğunu doğrulamadı. PC'den kontrol et."
             "fork_not_supported" -> "Kurulu agy bir mesajdan dal açamıyor. PC'de agy'yi güncelle."
             "fork_target_gone" -> "Bu mesaj artık oturumda yok."
             "fork_mismatch" -> "agy bu mesajdan dal açmadı. Oluşan yeni oturum silindi."
@@ -355,6 +361,15 @@ data class AppStrings(
     fun attachedImage(number: Int): String =
         if (isTurkish) "Eklenen görsel $number" else "Attached image $number"
 
+    fun terminalPanelOpen(title: String): String = when {
+        title.isBlank() -> if (isTurkish) "PC'de bir panel açık" else "A panel is open on PC"
+        else -> if (isTurkish) "PC'de bir panel açık: $title" else "A panel is open on PC: $title"
+    }
+
+    fun stopTitle(subject: String): String = if (isTurkish) "\"$subject\" durdurulsun mu?" else "Stop \"$subject\"?"
+
+    fun stopSubject(subject: String): String = if (isTurkish) "Durdur: $subject" else "Stop $subject"
+
     // Not parameters like the texts above: the JVM allows a constructor only 255, and there is little room left
     val rename: String get() = if (isTurkish) "Yeniden adlandır" else "Rename"
     val renameSession: String get() = if (isTurkish) "Oturumu yeniden adlandır" else "Rename session"
@@ -370,6 +385,20 @@ data class AppStrings(
     val newerMatch: String get() = if (isTurkish) "Sonraki eşleşme" else "Newer match"
     val closeSearch: String get() = if (isTurkish) "Aramayı kapat" else "Close search"
     val noMatches: String get() = if (isTurkish) "Eşleşme yok" else "No matches"
+    val terminalScreen: String get() = "Terminal"
+    val terminalProgramOpen: String
+        get() = if (isTurkish) "Terminalde başka bir program açık. PC'de kapat." else "Another program is open in the terminal. Close it on the PC."
+    val showTerminal: String get() = if (isTurkish) "Göster" else "Show"
+    val closePanel: String get() = if (isTurkish) "Paneli kapat (Esc)" else "Close panel (Esc)"
+    val terminalIsEmpty: String get() = if (isTurkish) "Terminal şu anda boş." else "The terminal is empty right now."
+    val stopAll: String get() = if (isTurkish) "Tümünü durdur" else "Stop all"
+    val stopAllTitle: String get() = if (isTurkish) "Tümü durdurulsun mu?" else "Stop everything?"
+    val stopAllBody: String
+        get() = if (isTurkish) {
+            "Bu oturumun çalışan turu, arka plan görevleri ve alt ajanları durur."
+        } else {
+            "Stops the current turn, background tasks, and subagents of this session."
+        }
     val searchUnsupported: String get() = if (isTurkish) "Sohbetlerde aramak için PC'deki Grawd'ı güncelle." else "Update Grawd on the PC to search in chats."
 
     /** Suggested until the workstation has sent its own list. */

@@ -69,6 +69,32 @@ The phone answers `/model`, `/mode`, `/usage`, `/diff`, `/tasks`, `/agents` and 
 
 After a `/rewind` on the PC, the messages it took back disappear from the phone as well: with the next message at once, without one about two seconds later. *Stop* sends `Esc` only while a turn is running and never twice in quick succession, because that is the shortcut for rewinding.
 
+## Panels and other programs in the terminal
+
+When a panel such as `/tasks` or `/resume` is open in the terminal, or an editor that `agy` has started, typed text would go there. The phone then shows a line above the message box: you can go on writing, but sending waits.
+
+- **Show** opens the screen of the terminal, only to look at. It is read when you ask for it.
+- **Close** presses `Esc` in the terminal, once each time you tap it. It is offered for the panels of `agy` only. An editor or any other program has to be closed on the PC, and so does the list of agents beside the chat (`agy` 1.6).
+
+This works in every tab that was opened with bridge protocol 3 or newer; what keys can be pressed, and when, is listed under *Security*.
+
+## Stopping background tasks and subagents
+
+- **In a terminal**, commands in the background and subagents can be stopped one at a time: a command from its details, a subagent from its row. `agy` offers this only in its own panels, so the bridge opens `/tasks` or `/agents` for a moment, moves the cursor to the right row and presses the key for stopping. Measured with 1.5.32 on Linux, both panels open at once while a turn is running, and the turn goes on. `agy` does not ask again, so the phone does.
+- **Outside of a terminal**, `agy acp` can only stop everything together: the turn, the background tasks and the subagents. The phone offers just that.
+
+What is stopped has to be certain:
+
+- A command has to be the only running one in the list with the same text and a start time that fits. `agy` cuts long commands off, so two that begin alike and started at about the same time cannot be told apart. Then nothing is stopped.
+- A subagent is stopped on its own page, the only place where `agy` shows its id. Its name just decides where to look first.
+- The key is only typed while the screen is exactly what was read a moment ago, including the row that the cursor is on. If you move the cursor or close the panel on the PC meanwhile, nothing is stopped.
+
+The phone shows something as stopped once `agy` has confirmed it: on the screen, or in its own records. Grawd never ends a process itself. Nothing is typed while an approval, a question or a panel is open, or while there is unsent text in the input box. Timers can only be stopped on the PC, because `agy` does not record what became of them.
+
+Terminal tabs opened before this update have to be opened again for stopping: older bridges cannot tell which row the cursor is on.
+
+Background tasks end with their `agy`. If nobody has a session open any more and it has been silent for ten minutes, its tasks are shown as stopped.
+
 ## Renaming
 
 - **In a terminal**, the bridge types `/rename` the way you would, and `agy` keeps the name. The rules are those of `/model`: unsent text in the input box is left alone, and nothing is typed while a turn is running or a dialog or panel is open.
@@ -103,7 +129,13 @@ For that to work while you use other apps, turn on *Settings â†’ Notifications â
 - The file search for `@` only covers the working folder that the session itself has; the phone cannot name another one. It returns relative names, never contents, and leaves out credential folders and links that lead out of the working folder.
 - Looking at a session never runs commands that its repository configures, such as Git filters, hooks or a file system monitor. The file search is held to the same. Filters from your own Git configuration, such as Git LFS, keep working.
 - While a terminal shows a question or an approval, the daemon types no prompt into it, because Enter would answer the dialog. Only an answer to exactly that question or approval is typed.
-- The same goes for the panels of `agy`, such as `/tasks`, `/resume` or `/rewind`, and for an editor that it has opened: as long as the input box does not have the keyboard, the phone types nothing.
+- The same goes for the panels of `agy`, such as `/tasks`, `/resume` or `/rewind`, and for an editor that it has opened: as long as the input box does not have the keyboard, the phone types no text.
+- There is no remote keyboard. The phone can press a single key by itself, `Esc`, and names it; the daemon decides whether it is typed. It is, only if all of this is true:
+  - A panel of `agy` is open that the daemon recognises. In the input box `Esc` would stop the turn, and nobody knows what another program does with it.
+  - Nothing on the screen looks like an approval or a question. Any line such as `1. Yes` or `2. No` counts as an approval, also one that is only quoted in the chat, so that an approval in a form that Grawd cannot read is never answered this way.
+  - The panel is the one that the phone has seen, apart from clocks and counters. The bridge compares it once more right before typing.
+- The screen of a terminal can contain secrets. It is only sent to a phone that asks for it with the access token, and never pushed, logged or put into a notification. The line above the message box only has the title of the panel.
+- Background tasks and subagents are only stopped through `agy`, as described above. The keys for that are not available to the phone by themselves.
 
 ## What has been tested
 

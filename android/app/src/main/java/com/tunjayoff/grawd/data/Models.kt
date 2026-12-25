@@ -284,7 +284,12 @@ data class BackgroundTaskInfo(
     val exitCode: Int? = null,
     val createdAt: String = "",
     val logPath: String = "",
-)
+) {
+    val isRunning: Boolean get() = status == "running"
+
+    /** Only commands can be stopped by themselves. A timer has none. */
+    val isCommand: Boolean get() = command.isNotBlank()
+}
 
 @Serializable
 data class ArtifactInfo(
@@ -319,8 +324,52 @@ data class SessionActions(
     val fork: Boolean = false,
     /** Where a new name is kept: "agy", or only in "grawd". */
     val rename: String = "",
+    /** What can be stopped of the background tasks and subagents: "each" by itself, only "all" together with the turn, or "none". */
+    val stopTasks: String = "none",
 ) {
     val canRename: Boolean get() = rename == "agy" || rename == "grawd"
+    val canStopEach: Boolean get() = stopTasks == "each"
+    val canStopAll: Boolean get() = stopTasks == "all"
+}
+
+/** What has the keyboard of the terminal instead of its message box: a "panel" of agy, or an "unknown" program such as an editor. */
+@Serializable
+data class TerminalPanel(
+    val kind: String = "",
+    val title: String = "",
+    /** The keys that the workstation takes for it. It decides, and it only ever knows "escape". */
+    val keys: List<String> = emptyList(),
+) {
+    val isKnown: Boolean get() = kind == "panel"
+    val canClose: Boolean get() = TERMINAL_ESCAPE in keys
+}
+
+/** The screen of a terminal at one moment, which [screenId] stands for when a key is pressed there. */
+@Serializable
+data class TerminalScreen(
+    val kind: String = "",
+    val title: String = "",
+    val lines: List<String> = emptyList(),
+    val cols: Int = 0,
+    val screenId: String = "",
+    val keys: List<String> = emptyList(),
+) {
+    val canClose: Boolean get() = TERMINAL_ESCAPE in keys
+}
+
+internal const val TERMINAL_ESCAPE = "escape"
+
+/** [kind] is what the terminal shows after a key. */
+@Serializable
+data class TerminalKeyReceipt(val kind: String = "") {
+    val isPanelGone: Boolean get() = kind == "composer"
+}
+
+/** What of a session is to be stopped. */
+sealed interface StopTarget {
+    data class Task(val id: String) : StopTarget
+    data class Agent(val id: String) : StopTarget
+    data object Everything : StopTarget
 }
 
 /** The session that another one was forked from. Its [title] is missing when it is gone, its [id] when nobody knows. */
@@ -370,6 +419,7 @@ data class SessionDetailResponse(
     val hasEarlierMessages: Boolean = false,
     val forkedFrom: ForkedFrom? = null,
     val actions: SessionActions = SessionActions(),
+    val terminalPanel: TerminalPanel? = null,
 )
 
 @Serializable

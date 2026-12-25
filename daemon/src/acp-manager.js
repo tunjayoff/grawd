@@ -558,6 +558,18 @@ export class AcpManager {
     return { ok: true };
   }
 
+  /**
+   * Stops everything that agy does for this session: a turn, and the subagents and background tasks, for which there is
+   * no request of their own. agy also takes a cancel between two turns for that.
+   */
+  stopAll(sessionId) {
+    const isStarting = this.#starting.has(sessionId) && this.cancelTurn(sessionId).ok;
+    const state = this.sessions.get(sessionId);
+    if (!isAttached(state)) return { ok: isStarting };
+    this.#requestCancel(state);
+    return { ok: true };
+  }
+
   #requestCancel(state) {
     state.worker.notify('session/cancel', { sessionId: state.sessionId });
     // ACP requires the client to answer every outstanding request when it cancels a turn
