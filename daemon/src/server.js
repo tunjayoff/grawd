@@ -7,7 +7,7 @@ import { WebSocketServer } from 'ws';
 import { BoundedMap } from './bounded-map.js';
 import { AGY_BRAIN_DIR } from './config.js';
 import { CredentialStore } from './credentials.js';
-import { HttpError, toHttpError } from './errors.js';
+import { HttpError, isDatabaseBusy, toHttpError } from './errors.js';
 import { sendFile } from './file-response.js';
 import { isConversationId } from './ids.js';
 import { sendJson } from './json-response.js';
@@ -29,6 +29,7 @@ import {
   listSessionFolders,
   listSessionArtifacts,
   listSubagents,
+  plainMentions,
   readAgyDefaultSettings,
   readEarlierMessages,
   readTranscriptMessages,
@@ -40,6 +41,7 @@ import {
   browseDirectories,
   createDirectory,
   deleteConversation,
+  findTerminalOnlyCommand,
   getAgyModels,
   getAgyUsage,
   getAgyUsageFresh,
@@ -56,7 +58,7 @@ import { TerminalBridge, detectModeFromCmdline } from './terminal-bridge.js';
 import { TerminalApprovals } from './terminal-approvals.js';
 import { configureTerminal } from './terminal-config.js';
 import { answerTerminalQuestion } from './terminal-question.js';
-import { isOrchestrator, readStatusRow } from './terminal-screen.js';
+import { isOrchestrator, readStatusRow, readTerminalState } from './terminal-screen.js';
 
 const MAX_BODY_BYTES = 16 * 1024 * 1024; // Allow image attachments up to 16MB
 const MAX_DISCARDED_BYTES = 8 * MAX_BODY_BYTES;
@@ -64,6 +66,10 @@ const MAX_WS_MESSAGE_BYTES = 64 * 1024; // Clients only send small control messa
 const ABANDONED_AFTER_MS = 10 * 60_000; // Longer than a tool call of agy is likely to stay silent
 const MAX_WS_BACKLOG_BYTES = 32 * 1024 * 1024; // A frozen phone must not grow the daemon without bound
 const WS_CLOSE_REVOKED = 4001;
+const ESCAPE_GAP_MS = 1500; // Between two Escapes: in quick succession, they open agy's list for rewinding
+const TURN_START_MS = 5000; // Until agy's database says so, a prompt that was just typed counts as a running turn
+const REDRAW_POLL_MS = 100;
+const REDRAW_POLLS = 6;
 
 async function readJsonBody(req) {
   const chunks = [];
@@ -127,12 +133,19 @@ const INJECTION_ERRORS = {
     'A dialog is open in the terminal; typing now would answer it. Answer it on the PC first.',
     { code: 'terminal_approval_open' },
   ],
+  panel_open: [
+    409,
+    'A panel or another program is open in the terminal and would receive the text. Close it on the PC first.',
+    { code: 'terminal_panel_open' },
+  ],
 };
+/** Whether typed text would reach neither the input box nor an approval or a question. */
+const isPanel = (kind) => kind === 'panel' || kind === 'unknown';
 
 const CLIENT_ID_RE = /^[A-Za-z0-9-]{1,64}$/;
 
 /** Collapses the line breaks and runs of spaces that a terminal shows differently from the original text. */
-const collapse = (text) => String(text || '').replace(/\s+/g, ' ').trim();
+const collapse = (text) => plainMentions(String(text || '')).replace(/\s+/g, ' ').trim();
 
 /**
  * Pairs the rows of the terminal's queue with the messages this daemon typed there, or null for the others. The
@@ -220,7 +233,7 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
         (messages || []).slice(-6).filter((m) => m.role === 'user').map((m) => (m.text || '').trim()),
       );
       const remaining = isRunningNow
-        ? localQueue.filter((q) => !q.text || !recentUserTexts.has(q.text.trim()))
+        ? localQueue.filter((q) => !q.text || !recentUserTexts.has(plainMentions(q.text.trim())))
         : [];
       if (remaining.length > 0) terminalQueuedBySession.set(sessionId, remaining);
       else terminalQueuedBySession.delete(sessionId);
@@ -428,6 +441,7 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
       });
     },
     onTurnEnd: (sessionId, { title, finalText }) => {
+      promptTypedAt.delete(sessionId);
       if (acp.ownsTurnEvents(sessionId)) return;
       lastBroadcastQueueSig.delete(sessionId);
       syncTerminalPendingQuestionBroadcast(sessionId, null);
@@ -463,9 +477,28 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
     return extractPendingQuestion(readTranscriptMessages(sessionId, { isRunning: running }), running, sessionId);
   }
 
-  /** The Enter that sends a prompt, and the keys that edit the queue, would answer an open dialog instead. */
-  function requireNoDialog(sessionId, term) {
-    if (term?.approvalOpen) throw new HttpError(...INJECTION_ERRORS.approval_open);
+  /**
+   * What the keyboard of a terminal belongs to. In the middle of a redraw the input box can be missing for a moment;
+   * what stays "unknown" is something else, for example an editor that agy has started.
+   */
+  async function readKeyboardOwner({ sockPath, screen, approvalOpen }) {
+    let now = { lines: screen, approvalOpen };
+    for (let i = 0; i < REDRAW_POLLS; i++) {
+      if (readTerminalState(now.lines).kind !== 'unknown') break;
+      await sleep(REDRAW_POLL_MS);
+      now = await terminalBridge.readScreen(sockPath) ?? now;
+    }
+    return { kind: readTerminalState(now.lines).kind, approvalOpen: now.approvalOpen };
+  }
+
+  /**
+   * The Enter that sends a prompt, and the keys that edit the queue, would act on an open dialog or panel instead. The
+   * bridge of a tab that was opened before an update does not report every panel, so its screen is read here as well.
+   */
+  async function requireNoDialog(sessionId, term) {
+    const { kind, approvalOpen } = term?.screen ? await readKeyboardOwner(term) : { kind: 'composer', approvalOpen: term?.approvalOpen };
+    if (isPanel(kind)) throw new HttpError(...INJECTION_ERRORS.panel_open);
+    if (approvalOpen || kind !== 'composer') throw new HttpError(...INJECTION_ERRORS.approval_open);
     if (readTerminalQuestion(sessionId)) {
       throw new HttpError(409, 'The terminal is waiting for an answer to a question. Answer or skip it first.', {
         code: 'terminal_question_open',
@@ -494,20 +527,24 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
   }
 
   async function sendPromptToTerminal(sessionId, term, text, images) {
-    requireNoDialog(sessionId, term);
+    await requireNoDialog(sessionId, term);
     // An idle ACP agent from an earlier phone turn would be a second process on this conversation
     await acp.release(sessionId);
     const queued = getConversationMeta(sessionId)?.status === 'running';
     const files = await saveUploadedImages(sessionId, images);
+    if (!queued) promptTypedAt.set(sessionId, Date.now());
     const injected = await terminalBridge.injectPrompt(sessionId, text, files);
     if (!injected.ok) {
-      const known = INJECTION_ERRORS[injected.reason];
+      if (!queued) promptTypedAt.delete(sessionId);
+      const isPanelOpen = injected.reason === 'approval_open' && injected.screen && isPanel(readTerminalState(injected.screen).kind);
+      const known = INJECTION_ERRORS[isPanelOpen ? 'panel_open' : injected.reason];
       if (known) throw new HttpError(...known);
       console.error(`[grawd-daemon] terminal prompt failed: ${injected.error || injected.reason || injected.state}`);
       throw new HttpError(502, 'The terminal did not confirm the message. Check the terminal before sending it again.', {
         code: 'prompt_delivery_unconfirmed',
       });
     }
+    escapedAt.delete(sessionId); // What was typed since separates it from the next one
     watcher.watch(sessionId);
     if (!queued) {
       broadcast({ type: 'turn_started', sessionId, userText: text, imageCount: images.length, via: 'terminal' });
@@ -527,7 +564,7 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
     if (index < 0) {
       throw new HttpError(409, 'This message is no longer queued; the terminal was left alone.', { code: 'queued_message_gone' });
     }
-    requireNoDialog(sessionId, term);
+    await requireNoDialog(sessionId, term);
     const trackedBefore = terminalQueuedBySession.get(sessionId) || [];
     const remaining = current
       .filter((_, i) => i !== index)
@@ -597,7 +634,7 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
         });
       }
       const current = await terminalBridge.readScreen(term.sockPath);
-      requireNoDialog(sessionId, { ...term, approvalOpen: current?.approvalOpen });
+      await requireNoDialog(sessionId, { ...term, screen: current?.lines ?? term.screen, approvalOpen: current?.approvalOpen });
       await configureTerminal({
         sockPath: term.sockPath,
         bridge: terminalBridge,
@@ -677,10 +714,41 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
 
   const routingPrompts = new Set(); // { sessionId, cancelled } of prompts still looking for their terminal or agent
 
+  const promptTypedAt = new BoundedMap(256); // sessionId -> epoch ms of the prompt that started a turn in its terminal
+  const escapedAt = new BoundedMap(256); // sessionId -> epoch ms of the last Escape that was to stop a turn there
+
+  function isTurnInTerminal(sessionId) {
+    if (Date.now() - (promptTypedAt.get(sessionId) ?? 0) < TURN_START_MS) return true;
+    try {
+      const meta = getConversationMeta(sessionId);
+      return !meta || meta.status === 'running';
+    } catch (err) {
+      if (isDatabaseBusy(err)) return true; // Nobody knows, and a turn must be possible to stop
+      throw err;
+    }
+  }
+
+  /**
+   * Stops the turn with Escape. Without a turn, agy offers to rewind the conversation at the first Escape and opens the
+   * list for that at the second, which is what tapping Stop twice at the end of a turn would do.
+   */
+  async function cancelTurnInTerminal(sessionId) {
+    if (!isTurnInTerminal(sessionId)) return false;
+    if (Date.now() - (escapedAt.get(sessionId) ?? 0) < ESCAPE_GAP_MS) return true;
+    escapedAt.set(sessionId, Date.now());
+    let isSent = false;
+    try {
+      isSent = (await terminalBridge.cancelTurn(sessionId)).ok;
+    } finally {
+      if (!isSent) escapedAt.delete(sessionId);
+    }
+    return isSent;
+  }
+
   async function cancelTurn(sessionId) {
     const viaAcp = acp.cancelTurn(sessionId);
     if (viaAcp.ok) return viaAcp;
-    if ((await terminalBridge.cancelTurn(sessionId)).ok) return { ok: true, via: 'terminal' };
+    if (await cancelTurnInTerminal(sessionId)) return { ok: true, via: 'terminal' };
     const routing = [...routingPrompts].filter((route) => route.sessionId === sessionId);
     if (routing.length === 0) return acp.cancelTurn(sessionId); // One may have reached the agent meanwhile
     for (const route of routing) route.cancelled = true;
@@ -698,7 +766,17 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
       .finally(() => routingPrompts.delete(route));
     if (route.cancelled) return { ok: true, sessionId, cancelled: true };
 
-    if (term?.state === 'synced' && !acp.getSessionState(sessionId)?.running) {
+    const live = acp.getSessionState(sessionId);
+    const meta = getConversationMeta(sessionId, acp.getLiveMap());
+    const isInTerminal = term?.state === 'synced' && !live?.running;
+    const cwd = body.cwd || meta?.cwd;
+    const command = findTerminalOnlyCommand(text, { isInTerminal, offered: live?.availableCommands, cwd });
+    if (command) {
+      throw new HttpError(409, `/${command} only works in the terminal on the PC. Nothing was sent.`, {
+        code: 'terminal_only_command', details: { command },
+      });
+    }
+    if (isInTerminal) {
       return sendPromptToTerminal(sessionId, term, text, images);
     }
     const conflict = term?.state !== 'synced' && terminalConflict(
@@ -708,9 +786,8 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
     );
     if (conflict) throw conflict;
 
-    const meta = getConversationMeta(sessionId, acp.getLiveMap());
     return acp.sendPrompt(sessionId, {
-      cwd: body.cwd || meta?.cwd,
+      cwd,
       text,
       images,
       modelId: body.modelId,
@@ -909,7 +986,7 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
         if ((await currentTerminalQueue(sessionId, term)).length === 0) {
           throw new HttpError(409, 'There is no queued message to send.', { code: 'queue_empty' });
         }
-        requireNoDialog(sessionId, term);
+        await requireNoDialog(sessionId, term);
         // agy finishes its current step first; until then the messages stay in its queue, and so on the phone
         await sendTerminalKeys(term.sockPath, '\x1bm', 0);
         return sendJson(res, 200, { ok: true, via: 'terminal' });

@@ -100,12 +100,13 @@ fun SessionOverviewSheet(
         OverviewTab.FILES -> s.files
     }
 
-    val availableTabs = remember(backgroundTasks, plan, subagents, artifacts) {
+    // What the user has asked for is shown even if it is empty: another tab in its place would be confusing
+    val availableTabs = remember(backgroundTasks, plan, subagents, artifacts, initialTab) {
         buildList {
-            if (backgroundTasks.isNotEmpty()) add(OverviewTab.TASKS)
+            if (backgroundTasks.isNotEmpty() || initialTab == OverviewTab.TASKS) add(OverviewTab.TASKS)
             if (plan.isNotEmpty()) add(OverviewTab.PLAN)
-            if (subagents.isNotEmpty()) add(OverviewTab.AGENTS)
-            if (artifacts.isNotEmpty()) add(OverviewTab.FILES)
+            if (subagents.isNotEmpty() || initialTab == OverviewTab.AGENTS) add(OverviewTab.AGENTS)
+            if (artifacts.isNotEmpty() || initialTab == OverviewTab.FILES) add(OverviewTab.FILES)
         }
     }
 
@@ -696,6 +697,15 @@ private fun FilesTabContent(
     onOpenArtifact: (String) -> Unit,
 ) {
     val palette = LocalGrawdPalette.current
+    if (artifacts.isEmpty()) {
+        Text(
+            text = LocalStrings.current.noArtifacts,
+            fontSize = 14.sp,
+            color = palette.textMuted,
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 8.dp),
+        )
+        return
+    }
     LazyColumn(
         modifier = Modifier.fillMaxWidth().heightIn(max = 440.dp),
         verticalArrangement = Arrangement.spacedBy(2.dp),

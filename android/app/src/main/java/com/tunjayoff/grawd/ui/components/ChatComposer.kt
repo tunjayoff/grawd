@@ -256,6 +256,21 @@ private fun rememberThumbnail(image: ImageAttachmentPayload): ImageBitmap? =
 internal fun slashQuery(text: CharSequence): String? =
     if (text.startsWith("/") && text.none { it == ' ' || it == '\n' }) text.substring(1).lowercase() else null
 
+/** The commands that the phone answers with a sheet of its own: agy would only open a panel in the terminal for them. */
+internal enum class SheetCommand(val command: String) {
+    MODEL("/model"),
+    MODE("/mode"),
+    USAGE("/usage"),
+    DIFF("/diff"),
+    TASKS("/tasks"),
+    AGENTS("/agents"),
+    ARTIFACT("/artifact"),
+}
+
+/** Only the command on its own: with an argument, like "/model <id>", it is up to agy. */
+internal fun sheetCommand(text: String): SheetCommand? =
+    SheetCommand.entries.firstOrNull { it.command.equals(text.trim(), ignoreCase = true) }
+
 /** Commands that begin with the query first, then those that contain it, then those that only mention it. */
 internal fun matchCommands(query: String, commands: List<SlashCommandInfo>): List<SlashCommandInfo> {
     if (query.isEmpty()) return commands
@@ -279,6 +294,7 @@ internal fun ChatComposer(
     onPickModel: () -> Unit,
     onStop: () -> Unit,
     onSend: (text: String, images: List<ImageAttachmentPayload>, clientId: String?) -> Unit,
+    onOpenSheet: ((SheetCommand) -> Unit)? = null,
 ) {
     val palette = LocalGrawdPalette.current
     val s = LocalStrings.current
@@ -315,7 +331,15 @@ internal fun ChatComposer(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable { draft.text.setTextAndPlaceCursorAtEnd("/${cmd.name} ") }
+                            .clickable {
+                                val sheet = sheetCommand("/${cmd.name}")
+                                if (sheet != null && onOpenSheet != null) {
+                                    draft.text.clearText()
+                                    onOpenSheet(sheet)
+                                } else {
+                                    draft.text.setTextAndPlaceCursorAtEnd("/${cmd.name} ")
+                                }
+                            }
                             .padding(horizontal = 16.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -541,8 +565,9 @@ internal fun ChatComposer(
                                 val text = draft.text.text.toString()
                                 val images = draft.images
                                 val clientId = draft.clientIdFor(text, images)
+                                val sheet = if (images.isEmpty()) sheetCommand(text) else null
                                 draft.clear()
-                                onSend(text, images, clientId)
+                                if (sheet != null && onOpenSheet != null) onOpenSheet(sheet) else onSend(text, images, clientId)
                             },
                         contentAlignment = Alignment.Center,
                     ) {

@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 import {
-  findCall, readApproval, readInputBox, readModelReply, readStatusRow, readSubagentApproval,
+  findCall, readApproval, readInputBox, readModelReply, readStatusRow, readSubagentApproval, readTerminalState,
 } from '../src/terminal-screen.js';
+import { PANELS } from './fixtures/panels.js';
 
 // Screens as agy 1.5.32 draws them, without the chat above
 const RULE = '─'.repeat(80);
@@ -156,4 +157,54 @@ test('the input box, with and without completions below it', () => {
   assert.equal(readInputBox([RULE, '> hi', '  there', RULE, STATUS]).text, 'hi\n  there');
   assert.equal(readInputBox(['> an earlier prompt', RULE, '> /model x', RULE, '> X (High)  x', '  ↑/↓ Navigate · enter Select']).text, '/model x');
   assert.equal(readInputBox(command(['   x'])), null);
+});
+
+describe('what the keyboard belongs to', () => {
+  // agy sets every prompt in the chat off with a rule, shorter than those of the input box
+  const CHAT = ['─'.repeat(60), '> an earlier prompt', '  Reply 1.', '─'.repeat(60), '> the last prompt', '  Reply 2.', ''];
+  const BOX = [RULE, '>', RULE];
+  const kind = (...lines) => readTerminalState(lines.flat()).kind;
+  const composer = { kind: 'composer', title: '', footer: '' };
+
+  test('the input box, whatever else is on the screen', () => {
+    assert.deepEqual(readTerminalState([...CHAT, ...BOX, '? for shortcuts   Gemini Neon · high', '']), composer);
+    assert.deepEqual(readTerminalState([...CHAT, '⣯  Generating...', '▸ queued (alt+m to send immediately)', ...BOX, STATUS]), composer);
+    assert.deepEqual(readTerminalState([RULE, '> half a', '  thought', RULE, STATUS]), composer);
+    assert.equal(kind(CHAT, BOX, '  ● [21:24:33] sleep 602 running', RULE, STATUS), 'composer', 'a task below it');
+    const strip = [' ┃ self needs approval for Bash', ` ┃ ${RULE}`, ' ┃ ● Bash(ls)', ' ┃', ' ┃ ctrl+k approve · alt+j manage', ''];
+    assert.equal(kind(CHAT, strip, BOX, STATUS), 'composer', 'a subagent asks above it');
+    assert.equal(kind(command(['   touch a.txt']), PANELS.rewind[1], BOX, STATUS), 'composer', 'dialogs quoted in the chat');
+  });
+
+  test('a panel below the input box', () => {
+    for (const [name, [title, keys]] of Object.entries(PANELS)) {
+      const expected = { kind: 'panel', title: title.trim().replace(/^└ /, '').replace(/\s+/g, ' '), footer: keys.trim() };
+      const rows = name === 'hooks' ? ['> first'] : ['> first', '  1. Yes, a title'];
+      assert.deepEqual(readTerminalState([...CHAT, ...BOX, '', title, '', ...rows, keys, STATUS]), expected, name);
+      if (name !== 'hooks') assert.equal(kind(title, '', '> first', keys, STATUS), 'panel', `${name}, so long that the box has scrolled away`);
+    }
+    const completions = readTerminalState([...BOX, '> src/a.txt  File', '  ↑/↓ Navigate · enter Select · tab Complete', STATUS]);
+    assert.deepEqual([completions.kind, completions.title], ['panel', '']);
+    assert.equal(kind(CHAT, '                    │ x', ' ? all keys · alt+] chat     │ ? for shortcuts'), 'panel');
+  });
+
+  test('approvals, also those that cannot be read', () => {
+    const approval = readTerminalState([...CHAT, ...command(['   touch a.txt'])]);
+    assert.deepEqual([approval.kind, approval.title], ['approval', 'Run this command?']);
+    assert.equal(approval.footer, '↑/↓ Navigate · tab Amend · ctrl+g edit/expand command');
+    assert.equal(kind(command(['   touch a.txt']).slice(-6)), 'approval', 'nothing but the end of it');
+    assert.equal(kind('Do you trust the contents of this project?', '> Yes, I trust this folder', '  No, exit', '', '  ↑/↓ Navigate · enter Confirm'), 'approval');
+    assert.equal(kind('  ID: 5322df2f', '      > 1. Yes, approve', '        2. No, deny', '', '  ↑/↓ navigate · enter confirm · esc cancel', STATUS), 'approval');
+  });
+
+  test('questions', () => {
+    const asked = readTerminalState([...CHAT, RULE, '', 'Question 1/1: Tea or coffee?', '> 1. Yes, tea', '  2. Coffee', '  ↑/↓ Navigate · enter Select · esc Skip', '', STATUS]);
+    assert.deepEqual([asked.kind, asked.title], ['question', 'Question 1/1: Tea or coffee?']);
+    assert.equal(kind(RULE, '> 2. Write-in...', '  Your answer:', '  enter Submit All · esc Back', '', STATUS), 'question');
+  });
+
+  test('anything else is unknown', () => {
+    assert.deepEqual(readTerminalState(['{', '}', '~', '~', '"keybindings.json" 2L, 4B', '']), { kind: 'unknown', title: '', footer: '"keybindings.json" 2L, 4B' });
+    assert.deepEqual(readTerminalState([]), { kind: 'unknown', title: '', footer: '' });
+  });
 });

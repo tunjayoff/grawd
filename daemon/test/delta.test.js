@@ -4,7 +4,8 @@ import fs from 'node:fs';
 import { after, afterEach, before, beforeEach, test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import {
-  addConversation, appendSteps, createDatabase, openFakeTerminal, resetAgy, setRunning, startDaemon, transcriptPath, waitFor,
+  addConversation, appendSteps, createDatabase, letSettle, openFakeTerminal, resetAgy, setRunning, startDaemon, transcriptPath, waitFor,
+  writeStepsDb,
 } from './helpers/harness.js';
 
 let daemon;
@@ -88,6 +89,28 @@ test('messages that leave the window are named', async () => {
   assert.equal(body.hasEarlierMessages, true);
 });
 
+test('messages that a rewind has taken back are named, before and after the next prompt', async () => {
+  const id = addConversation();
+  appendSteps(id, [user(0, 'a'), step(1, 'one'), user(2, 'b'), step(3, 'two'), user(4, 'c'), step(5, 'three')]);
+  writeStepsDb(id, 6);
+  letSettle(id);
+  watch(phone, id, { delta: true });
+  const { messages } = await phone.next('transcript_updated');
+  assert.deepEqual(texts(messages), ['a', 'one', 'b', 'two', 'c', 'three']);
+
+  writeStepsDb(id, 4);
+  letSettle(id, 50);
+  const { payload } = await phone.next('session_delta');
+  assert.deepEqual([payload.removedIds, payload.upserts], [messages.slice(4).map((m) => m.id), []]);
+
+  // Back to "b", and on from there
+  appendSteps(id, [user(2, 'b again'), step(3, 'other')]);
+  await waitFor(() => replay(phone.events).messages.length === 4, 'the new turn');
+  const { body } = await daemon.get(`/api/sessions/${id}`);
+  assert.deepEqual(texts(body.messages), ['a', 'one', 'b again', 'other']);
+  assert.deepEqual(replay(phone.events).messages, body.messages);
+});
+
 test('what came before the window is read page by page, without gaps or repetitions', async () => {
   const id = addConversation();
   const run = { tool_calls: [{ name: 'run_command', args: { CommandLine: '"ls"' } }] };
@@ -132,7 +155,8 @@ test('shortened messages are shown in full, however old, and not mixed up after 
   fs.writeFileSync(transcriptPath(id).replace('transcript.jsonl', 'transcript_full.jsonl'), full.map((s) => `${JSON.stringify(s)}\n`).join(''));
   const { body } = await daemon.get(`/api/sessions/${id}`);
   const page = (await daemon.get(`/api/sessions/${id}/earlier?before=${body.messages[0].id}`)).body;
-  assert.deepEqual(texts(page.messages).slice(0, 3), ['the first task', 'the second task', 'r0']);
+  // Both had the same index; the second one has replaced the first
+  assert.deepEqual(texts(page.messages).slice(0, 3), ['the second task', 'r0', 'r1']);
 });
 
 test('a client that already holds the current revision skips the snapshot', async () => {

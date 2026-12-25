@@ -83,4 +83,12 @@ class RenderingTest {
         assertEquals(commands, matchCommands(slashQuery("/")!!, commands))
         listOf("", "plan", "/plan ", "/a\nb").forEach { assertNull(it, slashQuery(it)) }
     }
+
+    @Test
+    fun `only a command on its own opens a sheet`() {
+        val expected = listOf("/model", "/mode", "/usage", "/diff", "/tasks", "/agents", "/artifact")
+        assertEquals(expected, SheetCommand.entries.map { it.command })
+        for (sheet in SheetCommand.entries) assertEquals(sheet, sheetCommand(" ${sheet.command.uppercase(java.util.Locale.ROOT)}\n"))
+        listOf("/model neon", "/models", "model", "/", "", "/compact", "/plan", "/diff\nplease").forEach { assertNull(it, sheetCommand(it)) }
+    }
 }

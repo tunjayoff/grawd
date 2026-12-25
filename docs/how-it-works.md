@@ -52,6 +52,12 @@ Both can be changed from the message box. In a terminal, the bridge does what yo
 
 Unsent text in the terminal's input box is left alone; the model can be changed once it is gone. While the list of agents (`Alt+[`, `agy` 1.6) is open beside the chat, the phone types nothing. Terminal tabs opened before an update of Grawd have to be opened again.
 
+## Commands and rewinding
+
+The phone answers `/model`, `/mode`, `/usage`, `/diff`, `/tasks`, `/agents` and `/artifact` with a sheet of its own. Commands that only open a panel in the terminal or change what it shows, such as `/resume`, `/config` or `/rewind`, are refused, and nothing is sent. Outside of a terminal they would reach the model as plain text.
+
+After a `/rewind` on the PC, the messages it took back disappear from the phone as well: with the next message at once, without one about two seconds later. *Stop* sends `Esc` only while a turn is running and never twice in quick succession, because that is the shortcut for rewinding.
+
 ## Notifications
 
 You are notified when a turn finishes and when the agent needs an approval or an answer. You can allow, deny, choose an answer or reply right in the notification.
@@ -66,6 +72,7 @@ For that to work while you use other apps, turn on *Settings â†’ Notifications â
 - Whoever has the token can run commands on the PC through `agy`. File previews are limited to the home directory, without credential folders such as `~/.ssh` or browser profiles.
 - Looking at a session never runs commands that its repository configures, such as Git filters, hooks or a file system monitor. Filters from your own Git configuration, such as Git LFS, keep working.
 - While a terminal shows a question or an approval, the daemon types no prompt into it, because Enter would answer the dialog. Only an answer to exactly that question or approval is typed.
+- The same goes for the panels of `agy`, such as `/tasks`, `/resume` or `/rewind`, and for an editor that it has opened: as long as the input box does not have the keyboard, the phone types nothing.
 
 ## What has been tested
 

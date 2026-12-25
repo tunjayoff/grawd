@@ -45,8 +45,11 @@ SEND_NOW_HINT_RE = re.compile(r"\s*\(\S+ to send immediately\)\s*$")
 # After that key agy finishes the step it is in first, and the messages wait above this row
 SENDING_ROW_RE = re.compile(r"^\s*⎿\s+Sending to agent")
 QUEUED_ROW_RE = re.compile(r"^\s*[▸▶]\s+(.+)$")
-# Every dialog of agy (approvals, questions, folder trust, pickers) ends with a row of keys: that of a list or of a text
-DIALOG_KEYS_RE = re.compile(r"^\s*(?:↑/↓ Navigate\b|enter Submit(?: All)? · esc Back)")
+# Every dialog of agy (approvals, questions, folder trust, pickers) ends with a row of keys: that of a list or of a text.
+# So do its panels, for example those of /tasks, /resume, /context and /diff. Keep in sync with windows/tui-queue.js
+DIALOG_KEYS_RE = re.compile(
+    r"^\s*(?:Keyboard: |↑/↓ (?:[Nn]avigate|[Ss]croll)\b|←/→ switch view\b|enter Submit(?: All)? · esc Back)"
+)
 # The list of agents beside the chat (agy 1.6): the keyboard belongs to it, and this key leads back
 AGENTS_VIEW_RE = re.compile(r"alt\+\] chat\s+│")
 RULE_RE = re.compile(r"^\s*─{10,}\s*$")
@@ -264,14 +267,26 @@ def extract_queued(lines: list[str]) -> list[str]:
     return queued
 
 
+def composer_row(lines: list[str]) -> int:
+    """The first row of the input box, or -1 when it is not on the screen."""
+    return max((i for i, line in enumerate(lines[1:], 1) if line.startswith(">") and RULE_RE.match(lines[i - 1])), default=-1)
+
+
 def is_dialog_open(lines: list[str]) -> bool:
     """Whether the keyboard belongs to something else than the input box: mostly a dialog, which Enter would confirm."""
     if any(AGENTS_VIEW_RE.search(line) for line in lines[-2:]):
         return True
     keys = max((i for i, line in enumerate(lines) if DIALOG_KEYS_RE.match(line)), default=-1)
-    # An open dialog replaces the input box; one further down means that the keys are only quoted in the chat
-    composers = (i for i, line in enumerate(lines[1:], 1) if line.startswith(">") and RULE_RE.match(lines[i - 1]))
-    return keys > max(composers, default=-1)
+    # An open dialog replaces the input box or is drawn below it; an input box further down means that the keys are
+    # only quoted in the chat
+    return keys > composer_row(lines)
+
+
+def is_keyboard_taken(screen: Screen) -> bool:
+    """Whether text typed now would not reach the input box: because of a dialog, or of an editor that agy has started."""
+    lines = screen.lines()
+    is_covered = screen.main_cells is not None and composer_row(lines) < 0
+    return is_covered or is_dialog_open(lines)
 
 
 def shows_lines(lines: list[str], expected: list) -> bool:
@@ -663,7 +678,7 @@ def main() -> int:
                             "conversationId": conv_id,
                             "args": agy_args[1:],
                             "queuedMessages": extract_queued(screen.lines()),
-                            "approvalOpen": is_dialog_open(screen.lines()),
+                            "approvalOpen": is_keyboard_taken(screen),
                             "screen": screen.lines(),
                             "focused": is_focused,
                             "lastReadAt": int(last_read_at * 1000),

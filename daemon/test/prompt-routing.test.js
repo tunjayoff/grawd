@@ -1,11 +1,14 @@
 import { home } from './helpers/env.js';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import { after, afterEach, beforeEach, describe, test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import {
   addConversation, agyLog, appendSteps, createDatabase, openFakeTerminal, questionStep, resetAgy, setAgyBehavior, setRunning,
   startDaemon, waitFor,
 } from './helpers/harness.js';
+import { PANELS } from './fixtures/panels.js';
 
 const { TerminalBridge } = await import('../src/terminal-bridge.js');
 
@@ -206,6 +209,191 @@ test('nothing is typed while the terminal shows a question or an approval', asyn
   setRunning(id, false);
   terminal.reply = () => ({ ok: false, error: 'approval_open' });
   assert.equal((await prompt({ text: 'wait' })).body.code, 'terminal_approval_open');
+});
+
+describe('a panel in the terminal', () => {
+  const RULE = '─'.repeat(60);
+  const BOX = ['● Done', '', RULE, '>', RULE];
+  const IDLE = [...BOX, '? for shortcuts            Model A'];
+  const refused = async (code) => {
+    for (const act of [
+      () => prompt({ text: 'wait', images: [IMAGE] }), () => post('queue-remove', { text: 'queued' }), () => post('queue-send-now'),
+      () => post('config', { modeId: 'plan' }),
+    ]) {
+      const res = await act();
+      assert.deepEqual([res.status, res.body.code], [409, code], `${act}`);
+    }
+    assert.deepEqual([terminal.keys, terminal.prompts], [[], []]);
+  };
+
+  test('takes no prompt, also when the bridge is too old to know the panel', async () => {
+    setRunning(id, true);
+    terminal = await openFakeTerminal(id, { screen: IDLE });
+    await prompt({ text: 'queued' });
+    terminal.prompts.length = 0;
+    for (const [title, keys] of Object.values(PANELS)) {
+      terminal.screen = [...BOX, '', title, '', '> first', keys, ''];
+      await refused('terminal_panel_open');
+    }
+    // A new bridge reports it as well, and the reason stays the same
+    terminal.approvalOpen = true;
+    await refused('terminal_panel_open');
+    // An editor covers everything
+    terminal.approvalOpen = false;
+    terminal.screen = ['{', '}', '~', '~', '"keybindings.json" 2L, 4B'];
+    await refused('terminal_panel_open');
+    terminal.screen = IDLE;
+    assert.equal((await prompt({ text: 'now' })).status, 202);
+    assert.deepEqual(terminal.prompts, ['now']);
+  });
+
+  test('is told apart from an approval and a question', async () => {
+    const options = ['> 1. Yes, run command', '  2. No, cancel', ''];
+    terminal = await openFakeTerminal(id, { screen: ['Command', RULE, '', 'Requesting permission for:', '   ls', '', 'Run this command?', ...options, '  ↑/↓ Navigate · tab Amend'] });
+    assert.equal((await prompt({ text: 'wait' })).body.code, 'terminal_approval_open');
+    terminal.screen = [RULE, 'Question 1/1: Tea?', '> 1. Tea', '  2. Coffee', '  ↑/↓ Navigate · enter Select · esc Skip'];
+    assert.equal((await prompt({ text: 'wait' })).body.code, 'terminal_approval_open');
+    assert.deepEqual(terminal.prompts, []);
+  });
+
+  test('that opens right before the text is typed is reported by the bridge', async () => {
+    terminal = await openFakeTerminal(id, { screen: IDLE });
+    const [title, keys] = PANELS.rewind;
+    terminal.reply = () => ({ ok: false, error: 'approval_open', screen: [...BOX, title, '> (current)', keys] });
+    assert.equal((await prompt({ text: 'wait' })).body.code, 'terminal_panel_open');
+    terminal.reply = () => ({ ok: false, error: 'approval_open', screen: ['> 1. Yes', '  2. No', '  ↑/↓ Navigate'] });
+    assert.equal((await prompt({ text: 'wait' })).body.code, 'terminal_approval_open');
+  });
+
+  test('is not suspected in the middle of a redraw', async () => {
+    terminal = await openFakeTerminal(id, { screen: ['● Done', '', RULE] });
+    const sent = prompt({ text: 'hi' });
+    await sleep(150);
+    terminal.screen = IDLE;
+    assert.equal((await sent).status, 202);
+    assert.deepEqual(terminal.prompts, ['hi']);
+  });
+});
+
+describe('commands that only the terminal has', () => {
+  const PANEL_COMMANDS = ['resume', 'theme', 'config', 'mcp', 'skills', 'help', 'permissions', 'keybindings', 'rewind', 'rename', 'fork'];
+  const refusal = async (text) => {
+    const res = await prompt({ text });
+    return [res.status, res.body.code, res.body.details?.command];
+  };
+
+  test('are not suggested, those with a sheet on the phone are', async () => {
+    const names = async (url, pick) => pick((await daemon.get(url)).body).map((c) => c.name);
+    for (const listed of [
+      await names('/api/status', (body) => body.commands), await names(`/api/sessions/${id}`, (body) => body.live.availableCommands),
+    ]) {
+      assert.deepEqual(listed.filter((name) => PANEL_COMMANDS.includes(name)), []);
+      for (const name of ['compact', 'plan', 'goal', 'grill-me', 'boost', 'model', 'mode', 'usage', 'diff', 'tasks', 'agents', 'artifact']) {
+        assert.ok(listed.includes(name), name);
+      }
+      assert.equal(new Set(listed).size, listed.length);
+    }
+  });
+
+  test('reach neither the terminal nor the model', async () => {
+    const typed = [...PANEL_COMMANDS, 'model', 'mode', 'diff', 'tasks', 'agents', 'artifact'];
+    const all = [...typed.map((name) => [`/${name}`, name]), ['/rename A new title', 'rename'], ['/Rewind', 'rewind'], ['/mcp\nlist', 'mcp']];
+    for (const [text, command] of all) assert.deepEqual(await refusal(text), [409, 'terminal_only_command', command], text);
+    assert.deepEqual(agyLog(), [], 'no agy is started for it');
+    terminal = await openFakeTerminal(id);
+    for (const [text, command] of [...all, ['/usage', 'usage']]) {
+      assert.deepEqual(await refusal(text), [409, 'terminal_only_command', command], text);
+    }
+    assert.deepEqual([terminal.prompts, terminal.keys], [[], []]);
+  });
+
+  test('do not stand in the way of anything else', async () => {
+    terminal = await openFakeTerminal(id);
+    const texts = [
+      '/compact', '/plan do it', '/goal', '/grill-me', '/boost', '/model model-b', '/my-skill x', '/fork-lift', '/config/app.yml is broken',
+      'use /rewind', '/', '/ help',
+    ];
+    for (const text of texts) assert.equal((await prompt({ text })).status, 202, text);
+    assert.deepEqual(terminal.prompts, texts);
+  });
+
+  test('may be sent when agy acp offers them or a skill has that name', async () => {
+    const sent = () => agyLog('rpc').filter((e) => e.method === 'session/prompt').length;
+    assert.equal((await prompt({ text: '/usage' })).status, 202, 'every agy acp has this one');
+    await waitFor(() => sent() === 1, 'the first turn');
+    await waitFor(async () => !(await daemon.get(`/api/sessions/${id}`)).body.live.running, 'its end');
+    assert.equal((await prompt({ text: '/fork' })).status, 409);
+    daemon.bridge.acp.sessions.get(id).availableCommands = [{ name: 'fork', description: '' }];
+    assert.equal((await prompt({ text: '/fork it' })).status, 202);
+
+    const cwd = path.join(home, 'with-skill');
+    fs.mkdirSync(path.join(cwd, '.agents', 'skills', 'theme'), { recursive: true });
+    fs.writeFileSync(path.join(cwd, '.agents', 'skills', 'theme', 'SKILL.md'), '---\nname: theme\ndescription: Colours\n---\n');
+    const other = addConversation({ cwd });
+    assert.equal((await daemon.post(`/api/sessions/${other}/prompt`, { text: '/theme dark' })).status, 202);
+    await daemon.bridge.acp.close(other);
+  });
+
+  test('the same clientId may be used for the corrected prompt', async () => {
+    terminal = await openFakeTerminal(id);
+    assert.equal((await prompt({ text: '/rewind', clientId: 'again' })).status, 409);
+    assert.equal((await prompt({ text: 'go back', clientId: 'again' })).status, 202);
+  });
+});
+
+describe('stopping a turn in the terminal', () => {
+  const escapes = () => terminal.keys.filter((keys) => keys === 'CANCEL').length;
+  const stop = async () => (await post('cancel')).body.ok;
+
+  test('sends no Escape to an idle terminal', async () => {
+    terminal = await openFakeTerminal(id);
+    assert.deepEqual([await stop(), await stop(), escapes()], [false, false, 0]);
+  });
+
+  test('never sends two in quick succession', async () => {
+    setRunning(id, true);
+    terminal = await openFakeTerminal(id);
+    assert.deepEqual(await Promise.all([stop(), stop()]), [true, true]);
+    assert.equal(await stop(), true);
+    assert.equal(escapes(), 1);
+    await sleep(1600);
+    assert.equal(await stop(), true);
+    assert.equal(escapes(), 2, 'the turn still runs');
+    setRunning(id, false);
+    await sleep(1600);
+    assert.equal(await stop(), false);
+    assert.equal(escapes(), 2);
+  });
+
+  test('works before the database knows of the turn, and for the next turn at once', async () => {
+    terminal = await openFakeTerminal(id);
+    await prompt({ text: 'first' });
+    assert.deepEqual([await stop(), escapes()], [true, 1]);
+    await prompt({ text: 'second' });
+    assert.deepEqual([await stop(), escapes()], [true, 2]);
+  });
+
+  test('is tried again when the terminal did not take it', async () => {
+    setRunning(id, true);
+    terminal = await openFakeTerminal(id);
+    terminal.reply = () => ({ ok: false });
+    await stop();
+    terminal.reply = undefined;
+    assert.equal(await stop(), true);
+    assert.equal(escapes(), 2);
+  });
+});
+
+test('a queued message with a mentioned file is taken off the queue once it is recorded', async () => {
+  setRunning(id, true);
+  terminal = await openFakeTerminal(id);
+  await prompt({ text: 'look at @src/a.txt' });
+  await prompt({ text: 'and @[src/b.txt]' });
+  terminal.queuedMessages = ['look at @[src/a.txt]', 'and @[src/b.txt]'];
+  assert.deepEqual(await queueTexts(), ['look at @src/a.txt', 'and @[src/b.txt]'], 'as it was sent');
+  terminal.queuedMessages = [];
+  appendSteps(id, ['look at @[src/a.txt]', 'and @[src/b.txt]'].map((content, i) => ({ step_index: i, type: 'USER_INPUT', source: 'USER_EXPLICIT', content })));
+  await waitFor(async () => (await queueTexts()).length === 0, 'the empty queue'); // Terminal scans are reused for a moment
 });
 
 describe('a repeated clientId', () => {

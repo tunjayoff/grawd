@@ -175,6 +175,7 @@ data class AppStrings(
     val openFile: String,
     // SessionOverviewSheet
     val noBackgroundTasks: String,
+    val noArtifacts: String,
     val command: String,
     val output: String,
     val refreshLog: String,
@@ -282,6 +283,8 @@ data class AppStrings(
         return when (code) {
             "terminal_question_open" -> "Terminal bir soruya yanıt bekliyor. Önce soruyu yanıtla veya geç."
             "terminal_approval_open" -> "Terminalde bir onay penceresi açık; şimdi yazmak onu yanıtlardı. Önce PC'de yanıtla."
+            "terminal_panel_open" -> "Terminalde bir panel veya başka bir program açık; yazılanlar ona giderdi. Önce PC'de kapat."
+            "terminal_only_command" -> "/${detail("command")} yalnızca PC'deki terminalde çalışır. Hiçbir şey gönderilmedi."
             "terminal_state_unknown" -> "Bu oturumun bir terminalde açık olup olmadığı doğrulanamadı. Birazdan tekrar dene."
             "terminal_not_bridged" -> "Bu oturum canlı senkronu olmayan bir terminalde açık. O sekmeyi kapatıp agy -c ile yeniden aç."
             "terminal_not_synced" -> "Bu oturumun canlı terminali bulunamadı."
@@ -778,6 +781,7 @@ val EnglishStrings = AppStrings(
     thoughtProcess = "Thought process",
     openFile = "Open file",
     noBackgroundTasks = "No background tasks running",
+    noArtifacts = "No files yet",
     command = "Command",
     output = "Output",
     refreshLog = "Refresh log",
@@ -1012,6 +1016,7 @@ val TurkishStrings = AppStrings(
     thoughtProcess = "Düşünme süreci",
     openFile = "Dosyayı aç",
     noBackgroundTasks = "Çalışan arka plan görevi yok",
+    noArtifacts = "Henüz dosya yok",
     command = "Komut",
     output = "Çıktı",
     refreshLog = "Günlüğü yenile",

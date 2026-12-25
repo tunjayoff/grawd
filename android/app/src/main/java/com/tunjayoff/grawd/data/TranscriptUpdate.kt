@@ -84,6 +84,11 @@ internal fun ActiveChatState.isNewerThan(rev: Long?): Boolean {
 internal const val LOCAL_ID_PREFIX = "local-"
 internal val ChatMessage.isLocal: Boolean get() = id.startsWith(LOCAL_ID_PREFIX)
 
+private val MENTION = Regex("""(?<![\w@])@\[([^\]\n]+)](?!\()""")
+
+/** The workstation reports a mentioned file as "@src/a.txt", also when it was typed as "@[src/a.txt]". Keep in sync with store.js */
+internal fun String.withPlainMentions(): String = replace(MENTION, "@$1")
+
 /**
  * The prompts of this chat that [reported] does not know of yet. One that the workstation has accepted, as
  * told by [isAccepted], can only be missing for as long as its turn is running.
@@ -97,7 +102,7 @@ internal fun ActiveChatState.promptsMissingIn(
     if (local.isEmpty()) return local
     val knownIds = messages.mapTo(HashSet()) { it.id }
     val recorded = reported.filter { it.role == "user" && it.id !in knownIds }
-    return local.filter { prompt -> recorded.none { prompt.text in it.text } }
+    return local.filter { prompt -> recorded.none { prompt.text.withPlainMentions() in it.text.withPlainMentions() } }
 }
 
 /** For a response that was overtaken by an update: everything a transcript update contains is taken from [newer]. */

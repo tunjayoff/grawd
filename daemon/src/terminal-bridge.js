@@ -4,6 +4,7 @@ import path from 'node:path';
 import { TERMINALS_DIR } from './config.js';
 import { isPidAlive, isWindows } from './platform.js';
 import { loadWindowsNative, scanPresenceLocks } from './process-info.js';
+import { readTerminalState } from './terminal-screen.js';
 
 const MAX_REQUEST_BYTES = 8 * 1024 * 1024; // keep in sync with grawd-bridge.py
 // Bridges started before protocol 2 read at most 64 KB per request and silently dropped anything longer
@@ -66,6 +67,10 @@ export function detectModeFromCmdline(cmdline = '') {
   const m = cmdline.match(/--mode(?:=|\s+)(auto|accept-edits|plan|default)\b/);
   return m ? m[1] : '';
 }
+
+const DIALOGS = new Set(['approval', 'question', 'panel']);
+/** Bridges that were started before an update do not recognise every panel. */
+const showsDialog = ({ approvalOpen, screen }) => approvalOpen || Boolean(screen && DIALOGS.has(readTerminalState(screen).kind));
 
 const KNOWN_FOR_MS = 10_000;
 const SILENT = Symbol('silent');
@@ -248,7 +253,10 @@ export class TerminalBridge {
     return map.get(conversationId) || (complete ? null : { state: 'unknown' });
   }
 
-  /** Never throws: a prompt the terminal did not take is reported as { ok: false, reason } */
+  /**
+   * Never throws: a prompt the terminal did not take is reported as { ok: false, reason }, together with the `screen`
+   * when that is the reason.
+   */
   async injectPrompt(conversationId, text, attachments = []) {
     try {
       return await this.#injectPrompt(conversationId, text, attachments);
@@ -267,7 +275,7 @@ export class TerminalBridge {
     if (!cleanText && files.length === 0) {
       return { ok: false, state: 'synced', reason: 'empty' };
     }
-    if (term.approvalOpen) return { ok: false, state: 'synced', reason: 'approval_open' };
+    if (showsDialog(term)) return { ok: false, state: 'synced', reason: 'approval_open', screen: term.screen };
     const promptRequest = { action: 'inject_prompt', text: cleanText };
     // Checked before any attachment is pasted, so a refused prompt leaves nothing behind in the input box
     if (term.protocol < 2 && Buffer.byteLength(cleanText) > LEGACY_BRIDGE_MAX_BYTES) {
@@ -287,7 +295,8 @@ export class TerminalBridge {
       const res = await querySocket(term.sockPath, promptRequest, 2000);
       if (res?.ok) return { ok: true, state: 'synced', pid: term.pid };
       // The bridge looks again right before typing
-      return { ok: false, state: 'synced', reason: res?.error === 'approval_open' ? 'approval_open' : 'rejected' };
+      if (res?.error !== 'approval_open') return { ok: false, state: 'synced', reason: 'rejected' };
+      return { ok: false, state: 'synced', reason: 'approval_open', screen: Array.isArray(res.screen) ? res.screen.map(String) : null };
     }
     await new Promise((r) => setTimeout(r, 120));
     const res = await querySocket(term.sockPath, { action: 'send_keys', keys: '\r' }, 2000);

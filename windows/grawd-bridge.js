@@ -14,7 +14,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { AGY_PRESENCE_DIR, TERMINALS_DIR } from '../daemon/src/config.js';
 import { Screen } from './screen.js';
-import { extractQueued, isDialogOpen, showsLines } from './tui-queue.js';
+import { extractQueued, isKeyboardTaken, showsLines } from './tui-queue.js';
 
 const PASTE_START = '\x1b[200~';
 const PASTE_END = '\x1b[201~';
@@ -184,7 +184,7 @@ async function runBridged(agyBin, args, pty, native) {
       conversationId: currentId,
       args,
       queuedMessages: extractQueued(screen.lines()),
-      approvalOpen: isDialogOpen(screen.lines()),
+      approvalOpen: isKeyboardTaken(screen),
       screen: screen.lines(),
       focused,
       lastReadAt,

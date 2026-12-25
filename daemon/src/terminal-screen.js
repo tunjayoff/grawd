@@ -1,12 +1,21 @@
 /**
- * Reads agy's terminal UI from the lines of its screen, as the bridge reports them: approvals, and the row at the
- * bottom that names mode and model. The samples in daemon/test/terminal-screen.test.js come from agy 1.5.32 and 1.6.3.
+ * Reads agy's terminal UI from the lines of its screen, as the bridge reports them: approvals, what the keyboard
+ * belongs to, and the row at the bottom that names mode and model. The samples in daemon/test/terminal-screen.test.js come from agy 1.5.32 and 1.6.3.
  */
 const RULE = /^─{10,}$/;
 // Only approvals have a list of keys without Enter: questions and pickers name it
 const APPROVAL_KEYS = /^\s*↑\/↓ Navigate\b(?!.*\benter\b)/;
 const OPTION = /^[> ] (\d{1,2})\. (.+)$/;
 const HIDDEN_LINES = /^\s*⋯ \((\d+) lines? hidden\)$/;
+// The last row of everything that takes the keyboard, and those of panels among them. The bridge has the same rule, but
+// one that was started before an update only knows part of it
+const DIALOG_KEYS = /^\s*(?:Keyboard: |↑\/↓ (?:[Nn]avigate|[Ss]croll)\b|←\/→ switch view\b|enter Submit(?: All)? · esc Back)/;
+const PANEL_KEYS = /^\s*(?:Keyboard: |↑\/↓ [Ss]croll\b|←\/→ switch view\b)/;
+const QUESTION_KEYS = /^\s*enter Submit\b|\besc Skip\b/;
+const CONFIRM_KEYS = /^(?!.*\benter\b)|\benter Confirm\b/; // An approval that readApproval cannot read, or the folder trust
+const YES_OR_NO = /^\s*>?\s*\d{1,2}\. (?:Yes|No)\b/;
+const QUESTION_TITLE = /^\s*Question \d+\/\d+\b/;
+const AGENTS_VIEW = /alt\+\] chat\s+│/;
 const COMMAND_INTRO = 'Requesting permission for:';
 const STRIP = /^\s*┃ ?(.*)$/;
 const STRIP_KEYS = 'ctrl+k approve · alt+j manage';
@@ -273,7 +282,7 @@ export function readModelReply(lines) {
 
 /**
  * The input box: its rows including the lower edge, and the text in it. Null when it is not on the screen, for example
- * because a dialog has taken its place. The hint in an empty box counts as text.
+ * because a dialog has taken its place. The hint in an empty box counts as text. `lastRow` is that of the lower edge.
  */
 export function readInputBox(lines) {
   for (let top = lines.length - 1; top > 0; top--) {
@@ -281,7 +290,36 @@ export function readInputBox(lines) {
     const height = lines.slice(top).findIndex((line) => RULE.test(line));
     if (height < 0) continue; // A list of completions, which begins right below the box
     const rows = lines.slice(top, top + height);
-    return { text: rows.join('\n').slice(1).trim(), lines: lines.slice(top - 1, top + height + 1) };
+    return { text: rows.join('\n').slice(1).trim(), lines: lines.slice(top - 1, top + height + 1), lastRow: top + height };
   }
   return null;
+}
+
+/**
+ * What typed text would reach: the input box ("composer"), an "approval", a "question", a "panel" such as that of /tasks,
+ * or something "unknown", for example an editor. `title` and `footer` are the first and the last row of what is open.
+ */
+export function readTerminalState(lines) {
+  const box = readInputBox(lines);
+  const lastRow = lines.findLast((line) => line.trim())?.trim() ?? '';
+  if (lines.slice(-2).some((line) => AGENTS_VIEW.test(line))) return { kind: 'panel', title: 'Agents', footer: lastRow };
+  const end = lines.findLastIndex((line) => DIALOG_KEYS.test(line));
+  // Panels are drawn below the input box, dialogs in its place. Above it, the keys are only quoted in the chat
+  if (box && end <= box.lastRow) return { kind: 'composer', title: '', footer: '' };
+  if (end < 0) return { kind: 'unknown', title: '', footer: lastRow };
+
+  const keys = lines[end];
+  const footer = keys.trim();
+  const approval = APPROVAL_KEYS.test(keys) ? readApproval(lines) : null;
+  if (approval) return { kind: 'approval', title: approval.question, footer };
+  const start = box ? box.lastRow + 1 : lines.slice(0, end).findLastIndex((line) => RULE.test(line)) + 1;
+  const shown = trimBlank(lines.slice(start, end));
+  const [first = ''] = shown;
+  // The entry of a list, such as the completions of the input box, is no title
+  const title = first.startsWith('>') ? '' : collapse(first).replace(/^└ /, '');
+  if (PANEL_KEYS.test(keys)) return { kind: 'panel', title, footer };
+  const question = shown.findLast((line) => QUESTION_TITLE.test(line));
+  if (question || QUESTION_KEYS.test(keys)) return { kind: 'question', title: question?.trim() ?? title, footer };
+  const isApproval = CONFIRM_KEYS.test(keys) || shown.some((line) => YES_OR_NO.test(line));
+  return { kind: isApproval ? 'approval' : 'panel', title, footer };
 }

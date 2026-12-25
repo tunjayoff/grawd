@@ -2,8 +2,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { BoundedMap } from './bounded-map.js';
-import { AGY_BRAIN_DIR, AGY_DB_PATH } from './config.js';
-import { ConversationDb } from './conversation-db.js';
+import { AGY_BRAIN_DIR, AGY_CONVERSATIONS_DIR, AGY_DB_PATH } from './config.js';
+import { ConversationDb, readStepCount } from './conversation-db.js';
 import { isDatabaseBusy } from './errors.js';
 import { JsonlFollower, JsonlTail, isLineStart, readLinesBefore } from './jsonl-reader.js';
 import { planFromToolCall } from './plan.js';
@@ -289,7 +289,21 @@ export function parseTaskLogPath(content, platform = process.platform) {
   return match ? match[1] : '';
 }
 
+const TASK_END = /Task id "([^"]+)" (finished|was canceled) with result:/;
+
+/** What a message of agy says about the end of a background task, or null. */
+function readTaskEnd(content) {
+  const [, taskId, ending] = content.match(TASK_END) ?? [];
+  if (!taskId) return null;
+  if (ending === 'was canceled') return { taskId, status: 'stopped', exitCode: null };
+  const exitCode = Number(content.match(/Command exited with code (\d+)/)?.[1] || 0);
+  return { taskId, status: exitCode === 0 ? 'completed' : 'failed', exitCode };
+}
+
 const transcriptIndexes = new BoundedMap(32); // conversationId -> TranscriptIndex
+
+// The replies to tools that are called together arrive in any order, so an index can be ahead by as many as those
+const MAX_STEPS_AHEAD = 40;
 
 /**
  * Facts that need the whole transcript, not only its visible tail. Transcripts reach tens of megabytes,
@@ -301,6 +315,9 @@ class TranscriptIndex {
   #timers = new Map(); // task -> what ends it, for tasks of the `schedule` tool
   #tools = new BoundedMap(256); // step index of the reply -> the tool call it answers
   #pendingRoles = [];
+  #cuts = []; // Rewinds: { offset, from, to, isResumed, previousStep }, see #recordPosition and endAt
+  #lastStep = -1; // The highest step index of the conversation as it is now
+  comparedWith = ''; // The files that noticeRewind has looked at last
 
   constructor(filePath) {
     this.#follower = new JsonlFollower(filePath);
@@ -315,15 +332,19 @@ class TranscriptIndex {
           this.#timers.clear();
           this.#tools.clear();
           this.#pendingRoles = [];
+          this.#cuts = [];
+          this.#lastStep = -1;
+          this.comparedWith = '';
           this.subagentRoles.clear();
         },
-        onLine: (line) => {
+        onLine: (line, offset) => {
           let step;
           try {
             step = JSON.parse(line);
           } catch {
             return;
           }
+          this.#recordPosition(step, offset);
           this.#recordTasks(step);
           this.#recordSubagents(step);
         },
@@ -344,6 +365,58 @@ class TranscriptIndex {
       ...list.filter((t) => t.status === 'running'),
       ...list.filter((t) => t.status !== 'running').slice(0, 20),
     ];
+  }
+
+  /** The end of what has been read of the file so far. */
+  get position() {
+    return this.#follower.position;
+  }
+
+  /** Changes whenever `endAt` does. */
+  get end() {
+    const cut = this.#cuts.at(-1);
+    return cut?.previousStep === undefined ? '' : `${cut.offset}:${cut.from}`;
+  }
+
+  /** Whether a rewind has taken this step back since it was written. */
+  isRewound({ offset, stepIndex }) {
+    return this.#cuts.some((cut) => (
+      offset < cut.offset && stepIndex >= cut.from && (!cut.isResumed || stepIndex <= cut.to)
+    ));
+  }
+
+  /**
+   * agy never deletes anything from the transcript. After a rewind it goes on with the index of the message it went back
+   * to, which only a prompt can do; replies are often out of order. When the indexes then jump ahead again, another agy
+   * was still at work on the steps after that message: the conversation keeps those that are not written anew.
+   */
+  #recordPosition(step, offset) {
+    const index = step.step_index;
+    if (!Number.isInteger(index)) return;
+    for (const cut of this.#cuts) {
+      if (index > cut.to + MAX_STEPS_AHEAD) cut.isResumed = true;
+      else cut.to = Math.max(cut.to, index);
+    }
+    if (step.type === 'USER_INPUT' && index <= this.#lastStep) {
+      this.#cuts.push({ offset, from: index, to: index, isResumed: false });
+      this.#lastStep = index;
+    } else {
+      this.#lastStep = Math.max(this.#lastStep, index);
+    }
+  }
+
+  /**
+   * Notes that the conversation has only `stepCount` steps although the transcript, as far as it is read, has more: it
+   * was rewound, and no message has followed yet. What is said later about the same transcript replaces it.
+   */
+  endAt(stepCount) {
+    const latest = this.#cuts.at(-1);
+    if (latest?.previousStep !== undefined && latest.offset === this.position) {
+      this.#lastStep = this.#cuts.pop().previousStep;
+    }
+    if (stepCount > this.#lastStep) return;
+    this.#cuts.push({ offset: this.position, from: stepCount, to: stepCount - 1, isResumed: false, previousStep: this.#lastStep });
+    this.#lastStep = stepCount - 1;
   }
 
   #recordSubagents(step) {
@@ -425,10 +498,11 @@ class TranscriptIndex {
   }
 
   #recordTaskEnd(content) {
-    const finished = this.#tasks.get(content.match(/Task id "([^"]+)" finished with result:/)?.[1]);
-    if (finished) {
-      finished.exitCode = Number(content.match(/Command exited with code (\d+)/)?.[1] || 0);
-      finished.status = finished.exitCode === 0 ? 'completed' : 'failed';
+    const end = readTaskEnd(content);
+    const ended = this.#tasks.get(end?.taskId);
+    if (ended) {
+      ended.exitCode = end.exitCode;
+      ended.status = end.status;
     } else if (content.includes('All your subagents and background tasks have been stopped')) {
       for (const task of this.#tasks.values()) {
         if (task.status === 'running') task.status = 'stopped';
@@ -456,6 +530,37 @@ function getTranscriptIndex(conversationId) {
   const index = transcriptIndexes.get(conversationId) || new TranscriptIndex(getTranscriptPath(conversationId));
   transcriptIndexes.set(conversationId, index);
   return index.refresh();
+}
+
+// Long enough for agy to have written the same steps to both files, even on a busy PC
+const REWIND_SETTLE_MS = 2000;
+
+/**
+ * A rewind shortens agy's database of the conversation at once, but shows in the transcript only with the next message.
+ * Looks for that; only to be called while the conversation is idle. The two files are compared once neither has changed
+ * for a while: a step that is not in the database yet must not disappear from the phone. Returns `TranscriptIndex.end`.
+ */
+function noticeRewind(conversationId) {
+  let index = transcriptIndexes.get(conversationId);
+  const dbPath = path.join(AGY_CONVERSATIONS_DIR, `${conversationId}.db`);
+  const files = [getTranscriptPath(conversationId), dbPath, `${dbPath}-wal`]
+    .map((filePath) => fs.statSync(filePath, { throwIfNoEntry: false }));
+  const [transcript, db, log] = files;
+  const isSettled = files.every((file) => !file || Date.now() - file.mtimeMs >= REWIND_SETTLE_MS);
+  if (!transcript || !db || !isSettled) return index?.end ?? '';
+  const signature = files.map((file) => (file ? `${file.ino}:${file.size}:${file.mtimeMs}` : '')).join('|');
+  if (index?.comparedWith === signature) return index.end;
+  index = getTranscriptIndex(conversationId);
+  if (index.position > transcript.size) return index.end; // It is growing right now
+  let stepCount = null;
+  try {
+    stepCount = readStepCount(dbPath, { isInUse: Boolean(log) });
+  } catch (err) {
+    if (isDatabaseBusy(err)) return index.end; // Asked again soon. An unreadable database only once it has changed
+  }
+  if (stepCount !== null) index.endAt(stepCount);
+  index.comparedWith = signature;
+  return index.end;
 }
 
 const SUBAGENTS_SQL = `
@@ -579,6 +684,12 @@ const ATTACHMENT_BULLET_POSIX = /^\s*-\s+(\/[^\s]+\.(?:png|jpe?g|webp|gif|pdf|wa
 const MOBILE_UPLOAD_PATH_WINDOWS = /[a-z]:[\\/][^:\r\n"<>|?*]*?[\\/]\.user_uploaded[\\/]mobile_[^\s]+\.(?:png|jpe?g|webp|gif)/gi;
 const ATTACHMENT_BULLET_WINDOWS = /^\s*-\s+([a-z]:[\\/][^:\r\n"<>|?*]+\.(?:png|jpe?g|webp|gif|pdf|wav|mp3|mp4|mov|webm|txt|md|json))/gim;
 
+// Not a link, "@[text](address)", nor something within a word
+const MENTION = /(?<![\w@])@\[([^\]\n]+)\](?!\()/g;
+
+/** agy records a file that was typed as "@src/a.txt" as "@[src/a.txt]". */
+export const plainMentions = (text) => text.replace(MENTION, '@$1');
+
 export function stripUserRequestTags(text, platform = process.platform) {
   if (!text) return '';
   const match = text.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/);
@@ -588,7 +699,7 @@ export function stripUserRequestTags(text, platform = process.platform) {
   cleaned = cleaned
     .replace(new RegExp(`${uploadPath.source}\\s*`, 'gi'), '')
     .trim();
-  return cleaned;
+  return plainMentions(cleaned);
 }
 
 export function findAttachmentPaths(text, platform = process.platform) {
@@ -730,7 +841,7 @@ function hasTruncatedToolCalls(step) {
   return Array.isArray(step.truncated_fields) && step.truncated_fields.includes('tool_calls');
 }
 
-/** An entry keeps its raw step only while the untruncated text is still to be found. */
+/** An entry keeps its raw step only while the untruncated text is still to be found. `offset` is its place in the file. */
 function parseTranscriptLine(text, offset) {
   let step;
   try {
@@ -745,6 +856,8 @@ function parseTranscriptLine(text, offset) {
   const fullCallsKey = hasTruncatedToolCalls(step) ? stepKey(step.step_index, step.created_at) : null;
   return {
     uid,
+    offset,
+    stepIndex: step.step_index,
     truncatedStep: truncatedText ? step : null,
     part: truncatedText ? null : digestStep(step, uid),
     fullCallsKey,
@@ -840,9 +953,8 @@ function digestStep(step, uid) {
   }
   if (step.type === 'GENERIC' && step.source === 'MODEL') return { kind: 'toolResult', ...digestToolResult(step, content) };
   if (step.type === 'SYSTEM_MESSAGE') {
-    const taskId = content.match(/Task id "([^"]+)" finished with result:/)?.[1];
-    if (!taskId) return null;
-    return { kind: 'taskEnd', taskId, exitCode: Number(content.match(/Command exited with code (\d+)/)?.[1] || 0) };
+    const end = readTaskEnd(content);
+    return end && { kind: 'taskEnd', ...end };
   }
   if (step.type === 'CHECKPOINT') return { kind: 'checkpoint', createdAt };
   return null;
@@ -870,6 +982,27 @@ function getTranscriptEntries(conversationId) {
   return entries;
 }
 
+/** The steps right before the position `end` that no rewind has taken back, and where the part of the file with them starts. */
+function readEntriesBefore(conversationId, end) {
+  const filePath = getTranscriptPath(conversationId);
+  const index = getTranscriptIndex(conversationId);
+  const lines = readLinesBefore(filePath, end, { maxBytes: TRANSCRIPT_TAIL_BYTES, maxLines: TRANSCRIPT_TAIL_STEPS });
+  const entries = lines.map(({ text, offset }) => parseTranscriptLine(text, offset))
+    .filter((entry) => entry && !index.isRewound(entry));
+  hydrateTruncatedSteps(conversationId, entries, { wholeFile: true });
+  return { entries, start: lines[0]?.offset ?? 0 };
+}
+
+/** The last steps of the conversation as it is now, and where the part of the file with them starts. */
+function getCurrentEntries(conversationId) {
+  const all = getTranscriptEntries(conversationId);
+  const index = getTranscriptIndex(conversationId);
+  let page = { entries: all.filter((entry) => !index.isRewound(entry)), start: all[0]?.offset ?? 0 };
+  // A rewind can take back more than the part of the file that is usually looked at
+  while (page.entries.length === 0 && page.start > 0) page = readEntriesBefore(conversationId, page.start);
+  return page;
+}
+
 function finishToolCalls(toolCalls) {
   for (const tc of toolCalls) {
     if (tc.status === 'in_progress') tc.status = 'completed';
@@ -888,8 +1021,7 @@ function applyToolResult(target, { output, exitCode, status }) {
 
 /** Whether the conversation began before the part of it that `readTranscriptMessages` returns. */
 export function hasEarlierMessages(conversationId) {
-  const [first] = getTranscriptEntries(conversationId);
-  return Boolean(first) && !first.uid.endsWith('-0'); // The line at the very beginning of the file
+  return getCurrentEntries(conversationId).start > 0;
 }
 
 function loadFullToolCalls(filePath, wantedKey, wantedIndex) {
@@ -969,8 +1101,10 @@ export function readWaitingCalls(conversationId) {
   return [];
 }
 
+/** The last messages of the conversation, without those that a rewind has taken back. */
 export function readTranscriptMessages(conversationId, { isRunning = null } = {}) {
-  return joinEntries(getTranscriptEntries(conversationId), isRunning);
+  if (isRunning === false) noticeRewind(conversationId);
+  return joinEntries(getCurrentEntries(conversationId).entries, isRunning);
 }
 
 /**
@@ -982,11 +1116,9 @@ export function readEarlierMessages(conversationId, messageId) {
   let end = parseInt(messageId.match(/^step-.*-([0-9a-z]+)$/)?.[1], 36); // See parseTranscriptLine
   if (!Number.isSafeInteger(end) || !isLineStart(filePath, end)) return null;
   for (;;) {
-    const lines = readLinesBefore(filePath, end, { maxBytes: TRANSCRIPT_TAIL_BYTES, maxLines: TRANSCRIPT_TAIL_STEPS });
-    const entries = lines.map(({ text, offset }) => parseTranscriptLine(text, offset)).filter(Boolean);
-    hydrateTruncatedSteps(conversationId, entries, { wholeFile: true });
+    const { entries, start } = readEntriesBefore(conversationId, end);
     const messages = joinEntries(entries, false);
-    end = lines[0]?.offset ?? 0;
+    end = start;
     // Steps that show nothing must not look like the beginning of the conversation
     if (messages.length > 0 || end === 0) return { messages, hasEarlierMessages: end > 0 };
   }
@@ -1031,7 +1163,7 @@ function joinEntries(entries, isRunning) {
     } else if (part?.kind === 'taskEnd') {
       const target = runningTaskCards.get(part.taskId);
       if (!target) continue;
-      target.status = part.exitCode === 0 ? 'completed' : 'failed';
+      target.status = part.status;
       target.exitCode = part.exitCode;
       runningTaskCards.delete(part.taskId);
     } else if (part?.kind === 'checkpoint') {
@@ -1194,6 +1326,7 @@ export class TranscriptWatcher {
     const watch = {
       conversationId,
       fileSignature: fileSignature(getTranscriptPath(conversationId)),
+      end: transcriptIndexes.get(conversationId)?.end ?? '',
       running: null, // Unknown until the database has been read once
       lastNeededAt: Date.now(),
       failing: false,
@@ -1227,9 +1360,12 @@ export class TranscriptWatcher {
     const signature = fileSignature(getTranscriptPath(conversationId));
 
     const wasRunning = watch.running ?? running;
-    const changed = signature !== watch.fileSignature || running !== wasRunning;
+    // After a rewind the transcript stays as it is until the next message
+    const end = running ? watch.end : noticeRewind(conversationId);
+    const changed = signature !== watch.fileSignature || running !== wasRunning || end !== watch.end;
     watch.running = running;
     watch.fileSignature = signature;
+    watch.end = end;
 
     if (!changed) {
       if (running) await this.handlers.onRunningTick?.(conversationId);

@@ -1,11 +1,13 @@
 import fs from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
+import { pathToFileURL } from 'node:url';
 import { BoundedMap } from './bounded-map.js';
 import { isDatabaseBusy } from './errors.js';
 
 const MAX_CACHED_RESULTS = 128;
 // On Windows an open handle keeps the file from being replaced or deleted, so an unused one is not kept for long
 const IDLE_CLOSE_MS = 60_000;
+const STEP_COUNT_BUSY_TIMEOUT_MS = 20;
 
 /**
  * Read-only access to agy's conversation database over one lasting connection. Results are reused until
@@ -102,5 +104,22 @@ export class ConversationDb {
       this.#statements.set(sql, statement);
     }
     return statement;
+  }
+}
+
+/**
+ * How many steps a conversation has according to the database that agy keeps for it, or null when that has none. Only
+ * ever reads. `isInUse` tells whether there is a write-ahead log: without one, SQLite would create it even for reading
+ * and leave it behind in agy's folder, unless the file is declared immutable.
+ */
+export function readStepCount(filePath, { isInUse }) {
+  const url = pathToFileURL(filePath);
+  if (!isInUse) url.searchParams.set('immutable', '1');
+  const db = new DatabaseSync(url, { readOnly: true, timeout: STEP_COUNT_BUSY_TIMEOUT_MS });
+  try {
+    const last = db.prepare('SELECT MAX(idx) AS last FROM steps').get()?.last;
+    return Number.isInteger(last) ? last + 1 : null;
+  } finally {
+    db.close();
   }
 }

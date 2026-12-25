@@ -121,6 +121,7 @@ import com.tunjayoff.grawd.ui.components.OverviewTab
 import com.tunjayoff.grawd.ui.components.PermissionDockPanel
 import com.tunjayoff.grawd.ui.components.QuestionDockPanel
 import com.tunjayoff.grawd.ui.components.SessionOverviewSheet
+import com.tunjayoff.grawd.ui.components.SheetCommand
 import com.tunjayoff.grawd.ui.components.StreamingMarkdownView
 import com.tunjayoff.grawd.ui.components.UsageBottomSheet
 import com.tunjayoff.grawd.ui.components.UsageRingButton
@@ -793,6 +794,20 @@ fun ChatScreen(
                         onPickModel = { showModelSheet = true },
                         onStop = { repo.cancelActiveTurn() },
                         onSend = { text, images, clientId -> repo.sendPrompt(text, images, clientId) },
+                        onOpenSheet = { sheet ->
+                            when (sheet) {
+                                SheetCommand.MODEL -> showModelSheet = true
+                                SheetCommand.MODE -> showModeSheet = true
+                                SheetCommand.USAGE -> {
+                                    repo.refreshStatus(forceUsage = true)
+                                    showUsageSheet = true
+                                }
+                                SheetCommand.DIFF -> showGitSheet = true
+                                SheetCommand.TASKS -> overviewSheetTab = OverviewTab.TASKS
+                                SheetCommand.AGENTS -> overviewSheetTab = OverviewTab.AGENTS
+                                SheetCommand.ARTIFACT -> overviewSheetTab = OverviewTab.FILES
+                            }
+                        },
                     )
                 }
             }

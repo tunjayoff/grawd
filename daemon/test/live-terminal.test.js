@@ -105,14 +105,20 @@ test('half a surrogate pair does not end the terminal', async () => {
   assert.equal(await child.exited, 7);
 });
 
-test('the bridge itself refuses a prompt while an approval is on screen', async () => {
+const BOX = `${'─'.repeat(60)}\r\n>\r\n${'─'.repeat(60)}\r\n`;
+const TAKEN = {
+  'an approval': 'Run this command?\r\n> 1. Yes, run command\r\n  2. No, cancel\r\n  ↑/↓ Navigate\r\n',
+  'a panel': `${BOX}Rewind Conversation\r\n> (current)\r\nKeyboard: ↑/↓ Navigate  enter Select  esc Cancel\r\n`,
+  'an editor': `${BOX}\x1b[?1049h\x1b[2J\x1b[H{}\r\n~\r\n~\r\n`,
+};
+for (const [name, screen] of Object.entries(TAKEN)) test(`the bridge itself refuses a prompt while ${name} is on screen`, async () => {
   const id = crypto.randomUUID();
   const inputLog = path.join(home, `${id}.log`);
-  const child = start('python3', [BRIDGE, FAKE_AGY, id, inputLog, 'Run this command?\r\n> 1. Yes, run command\r\n  2. No, cancel\r\n  ↑/↓ Navigate\r\n']);
+  const child = start('python3', [BRIDGE, FAKE_AGY, id, inputLog, screen]);
   const term = await waitFor(async () => {
     const t = await new TerminalBridge().findTerminalForSession(id);
     return t?.approvalOpen && t;
-  }, 'the approval');
+  }, name);
   const reply = await new Promise((resolve, reject) => {
     const client = net.createConnection({ path: term.sockPath }, () => client.write('{"action":"inject_prompt","text":"hi"}\n'));
     client.once('data', (d) => resolve(JSON.parse(d.toString('utf8'))));

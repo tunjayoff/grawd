@@ -6,7 +6,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { before, describe, test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { addConversation, appendSteps, createDatabase, setRunning, transcriptPath, waitFor } from './helpers/harness.js';
+import { DatabaseSync } from 'node:sqlite';
+import {
+  addConversation, appendSteps, createDatabase, letSettle, setRunning, stepsDbPath, transcriptPath, waitFor, writeStepsDb,
+} from './helpers/harness.js';
 
 const store = await import('../src/store.js');
 const { JsonlFollower, isLineStart, readLinesBefore } = await import('../src/jsonl-reader.js');
@@ -249,6 +252,23 @@ describe('transcript', () => {
       assert.deepEqual([c.status(command), c.task(command).exitCode], ['failed', 2]);
     });
 
+    test('a task that was cancelled at the PC is stopped, also in the chat', () => {
+      const c = startConversation();
+      c.call(['run_command', { CommandLine: 'npm run dev' }]);
+      const server = c.started('npm run dev', { status: 'RUNNING' });
+      c.call(['run_command', { CommandLine: 'npm test' }]);
+      const tests = c.started('npm test', { status: 'RUNNING' });
+      const cards = () => store.readTranscriptMessages(c.id, { isRunning: true }).flatMap((m) => m.toolCalls).map((tc) => [tc.status, tc.exitCode]);
+      assert.deepEqual(cards(), [['in_progress', null], ['in_progress', null]]);
+
+      c.message(server, `Task id "${server}" was canceled with result:\nTool execution was canceled\nLog: file:///tmp/task.log`);
+      assert.deepEqual([server, tests].map((id) => [c.status(id), c.task(id).exitCode]), [['stopped', null], ['running', null]]);
+      assert.deepEqual(cards(), [['stopped', null], ['in_progress', null]]);
+      c.message(tests, `Task id "${tests}" finished with result:\nCommand exited with code 1.`);
+      assert.deepEqual([c.status(server), c.status(tests)], ['stopped', 'failed']);
+      assert.deepEqual(cards(), [['stopped', null], ['failed', 1]]);
+    });
+
     test('a task whose call is unknown is described by its reply', () => {
       const c = startConversation();
       const command = c.started('npm test\necho done');
@@ -298,6 +318,195 @@ describe('transcript', () => {
     assert.ok(bytes < 10_000, `read ${bytes} bytes`);
     fs.rmSync(transcriptPath(id));
   });
+});
+
+describe('after a rewind', () => {
+  const texts = (messages) => messages.map((m) => m.text);
+  const shown = (id, isRunning = false) => texts(store.readTranscriptMessages(id, { isRunning }));
+  /** Everything the phone can load, the way it does that. */
+  const readAll = (id) => {
+    const all = store.readTranscriptMessages(id, { isRunning: false });
+    for (let hasMore = store.hasEarlierMessages(id); hasMore;) {
+      const page = store.readEarlierMessages(id, all[0].id);
+      assert.ok(page.messages.length > 0 || !page.hasEarlierMessages, 'an empty page is the last one');
+      all.unshift(...page.messages);
+      hasMore = page.hasEarlierMessages;
+    }
+    return texts(all);
+  };
+  const range = (from, to) => Array.from({ length: to - from }, (_, i) => replyStep(from + i));
+  const replies = (from, to) => range(from, to).map((step) => step.content);
+
+  test('the messages that a new one replaces are gone', () => {
+    const id = crypto.randomUUID();
+    appendSteps(id, [userStep(0, 'a'), replyStep(1), userStep(2, 'b'), replyStep(3), userStep(4, 'c'), replyStep(5)]);
+    assert.deepEqual(shown(id), ['a', 'reply 1', 'b', 'reply 3', 'c', 'reply 5']);
+    appendSteps(id, [userStep(2, 'b again')]);
+    assert.deepEqual(shown(id, true), ['a', 'reply 1', 'b again']);
+    appendSteps(id, [replyStep(3, { content: 'new reply' })]);
+    assert.deepEqual(shown(id), ['a', 'reply 1', 'b again', 'new reply']);
+    appendSteps(id, [userStep(4, 'd'), replyStep(5, { content: 'e' }), userStep(4, 'd again'), userStep(1, 'nearly from the start')]);
+    assert.deepEqual(shown(id), ['a', 'nearly from the start']);
+  });
+
+  test('replies that arrive late or twice are no rewind', () => {
+    const id = crypto.randomUUID();
+    const calls = Array.from({ length: 3 }, (_, i) => ({ name: 'run_command', args: { CommandLine: `"c${i}"` } }));
+    const result = (i, content) => ({ step_index: i, type: 'GENERIC', source: 'MODEL', content });
+    appendSteps(id, [
+      userStep(0, 'a'), replyStep(1, { tool_calls: calls }), result(4, 'third'), result(2, 'first'), result(3, 'second'), result(2, 'first'), replyStep(5),
+    ]);
+    assert.deepEqual(shown(id), ['a', 'reply 1', 'reply 5']);
+    assert.equal(store.readTranscriptMessages(id)[1].toolCalls.length, 3);
+  });
+
+  test('pages from before the window know of rewinds that came later', () => {
+    const id = crypto.randomUUID();
+    appendSteps(id, [userStep(0, 'the task'), ...range(1, 700)]);
+    appendSteps(id, [userStep(300, 'back to 300'), ...range(301, 900)]);
+    assert.deepEqual(readAll(id), ['the task', ...replies(1, 300), 'back to 300', ...replies(301, 900)]);
+    const gone = store.readTranscriptMessages(id).at(-1);
+    // Now almost nothing of what the window holds is left
+    appendSteps(id, [userStep(100, 'back to 100'), replyStep(101)]);
+    assert.deepEqual(shown(id), ['back to 100', 'reply 101']);
+    assert.deepEqual(readAll(id), ['the task', ...replies(1, 100), 'back to 100', 'reply 101']);
+    // The phone may still ask with a message that is gone by now
+    assert.equal(store.readEarlierMessages(id, gone.id).messages.at(-1).text, 'reply 99');
+  });
+
+  test('steps that another agy still adds to stay', () => {
+    // From a real conversation: a prompt was sent after a rewind while the old turn went on, and agy kept both
+    const id = crypto.randomUUID();
+    appendSteps(id, [userStep(0, 'a'), ...range(1, 200)]);
+    appendSteps(id, [userStep(50, 'rewound'), replyStep(200), replyStep(51, { content: 'new 51' }), replyStep(201)]);
+    assert.deepEqual(shown(id), ['a', ...replies(1, 50), ...replies(52, 200), 'rewound', 'reply 200', 'new 51', 'reply 201']);
+  });
+
+  describe('without a new message', () => {
+    const conversation = (stepCount = 6) => {
+      const id = addConversation();
+      appendSteps(id, Array.from({ length: stepCount }, (_, i) => (i % 2 ? replyStep(i) : userStep(i))));
+      writeStepsDb(id, stepCount);
+      letSettle(id);
+      return id;
+    };
+    const all = ['message 0', 'reply 1', 'message 2', 'reply 3', 'message 4', 'reply 5'];
+
+    test('the database of the conversation tells', () => {
+      const id = conversation();
+      assert.deepEqual(shown(id), all);
+      writeStepsDb(id, 4);
+      letSettle(id, 50);
+      assert.deepEqual(shown(id), all.slice(0, 4));
+      assert.equal(store.hasEarlierMessages(id), false);
+      writeStepsDb(id, 2);
+      letSettle(id, 40);
+      assert.deepEqual(shown(id), all.slice(0, 2), 'and once more, further back');
+
+      // A task that ends meanwhile takes the next index, but does not bring anything back
+      appendSteps(id, [{ step_index: 2, type: 'SYSTEM_MESSAGE', content: 'x' }]);
+      assert.deepEqual(shown(id), all.slice(0, 2));
+      appendSteps(id, [userStep(3, 'on we go'), replyStep(4)]);
+      assert.deepEqual(shown(id), [...all.slice(0, 2), 'on we go', 'reply 4']);
+      writeStepsDb(id, 5);
+      letSettle(id, 30);
+      assert.deepEqual(shown(id), [...all.slice(0, 2), 'on we go', 'reply 4']);
+    });
+
+    test('a database that lags behind hides nothing', () => {
+      const id = conversation();
+      writeStepsDb(id, 4);
+      letSettle(id);
+      fs.utimesSync(transcriptPath(id), new Date(), new Date());
+      assert.deepEqual(shown(id), all, 'the transcript has just been written');
+      letSettle(id);
+      assert.deepEqual(shown(id, true), all, 'a turn is running');
+      assert.deepEqual(texts(store.readTranscriptMessages(id)), all, 'or may be');
+      assert.deepEqual(shown(id), all.slice(0, 4));
+      writeStepsDb(id, 6);
+      letSettle(id, 50);
+      assert.deepEqual(shown(id), all, 'and it can catch up');
+    });
+
+    test('a rewind that goes back further than the window', () => {
+      const id = addConversation();
+      appendSteps(id, [userStep(0, 'a'), ...range(1, 800)]);
+      writeStepsDb(id, 20);
+      letSettle(id);
+      assert.deepEqual(shown(id), ['a', ...replies(1, 20)]);
+      assert.equal(store.hasEarlierMessages(id), false);
+    });
+
+    test('a missing, empty, broken or locked database changes nothing, and none is created', () => {
+      const id = addConversation();
+      appendSteps(id, [userStep(0), replyStep(1)]);
+      letSettle(id);
+      const kept = ['message 0', 'reply 1'];
+      assert.deepEqual(shown(id), kept);
+      assert.equal(fs.existsSync(stepsDbPath(id)), false);
+
+      writeStepsDb(id, 0);
+      letSettle(id, 50);
+      assert.deepEqual(shown(id), kept, 'empty: agy goes on in a new conversation then');
+      fs.writeFileSync(stepsDbPath(id), 'not a database');
+      letSettle(id, 40);
+      assert.deepEqual(shown(id), kept);
+      fs.rmSync(stepsDbPath(id));
+
+      writeStepsDb(id, 1);
+      const writer = new DatabaseSync(stepsDbPath(id));
+      writer.exec('PRAGMA journal_mode = DELETE; BEGIN EXCLUSIVE');
+      // Where there is a log, the file is not taken for immutable, and the lock counts
+      fs.writeFileSync(`${stepsDbPath(id)}-wal`, '');
+      letSettle(id, 30);
+      const startedAt = Date.now();
+      assert.deepEqual(shown(id), kept);
+      assert.ok(Date.now() - startedAt < 500);
+      writer.exec('ROLLBACK');
+      writer.close();
+      assert.deepEqual(shown(id), kept.slice(0, 1), 'asked again although no file has changed');
+    });
+
+    test('looking leaves nothing behind in the folder of agy', () => {
+      const id = conversation();
+      writeStepsDb(id, 4);
+      letSettle(id);
+      const files = () => fs.readdirSync(path.dirname(stepsDbPath(id))).filter((name) => name.startsWith(id));
+      const before = fs.readFileSync(stepsDbPath(id));
+      assert.deepEqual(shown(id), all.slice(0, 4));
+      assert.deepEqual(files(), [`${id}.db`]);
+      assert.deepEqual(fs.readFileSync(stepsDbPath(id)), before);
+    });
+
+    test('the watcher reports it although the transcript stays the same', async () => {
+      const id = conversation();
+      const updates = [];
+      const watcher = new store.TranscriptWatcher({ onUpdate: async (_, messages) => updates.push(texts(messages)), intervalMs: 20 });
+      watcher.watch(id);
+      await sleep(100);
+      assert.deepEqual(updates, []);
+      writeStepsDb(id, 4);
+      await sleep(100);
+      assert.deepEqual(updates, [], 'not before the files have settled');
+      letSettle(id, 50);
+      await waitFor(() => updates.length > 0, 'the update');
+      await sleep(100);
+      watcher.closeAll();
+      assert.deepEqual(updates, [all.slice(0, 4)], 'once');
+    });
+  });
+});
+
+test('mentioned files read the way they were typed', () => {
+  const id = crypto.randomUUID();
+  const typed = {
+    'look at @[src/alpha.txt] and @[docs/a b.md].': 'look at @src/alpha.txt and @docs/a b.md.',
+    '@[src/]\n(@[x.js])': '@src/\n(@x.js)',
+    'user@[host] and @[text](https://example.com)': 'user@[host] and @[text](https://example.com)',
+    'plain @src/alpha.txt, @[] and list[0]': 'plain @src/alpha.txt, @[] and list[0]',
+  };
+  appendSteps(id, Object.keys(typed).map((text, i) => userStep(i, text)));
+  assert.deepEqual(store.readTranscriptMessages(id).map((m) => m.text), Object.values(typed));
 });
 
 describe('transcript watcher', () => {

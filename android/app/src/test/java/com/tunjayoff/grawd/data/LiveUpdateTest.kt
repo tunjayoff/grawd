@@ -82,6 +82,41 @@ class LiveUpdateTest {
     }
 
     @Test
+    fun `messages that a rewind has taken back are gone`() {
+        val update = TranscriptUpdate(hasEarlierMessages = true)
+        val chat = ActiveChatState("s", messages = window("4", "5", "6", "7"), hasEarlierMessages = true)
+            .withEarlierPage("4", EarlierMessagesResponse(window("1", "2", "3"), hasEarlierMessages = true))
+        assertEquals(listOf("1", "2", "3", "4", "5", "6", "7"), chat.ids())
+
+        val shorter = chat.withTranscript(update, 2, applyDelta(chat.messages, emptyList(), listOf("4", "5"))!!)
+        assertEquals("what was loaded before stays", listOf("1", "2", "3", "4", "5"), shorter.ids())
+        val goesOn = shorter.withTranscript(update, 3, applyDelta(shorter.messages, window("6b"), listOf("4", "5", "6b"))!!)
+        assertEquals(listOf("1", "2", "3", "4", "5", "6b"), goesOn.ids())
+
+        // Further back than the window: what was loaded before may be gone as well
+        val deeper = goesOn.withTranscript(update, 4, window("2b"))
+        assertEquals(listOf("2b"), deeper.ids())
+        assertTrue("the rest is loaded again", deeper.hasMoreEarlier)
+        assertEquals(listOf("1", "2b"), deeper.withEarlierPage("2b", EarlierMessagesResponse(window("1"))).ids())
+        val withoutPrompt = goesOn.withTranscript(TranscriptUpdate(hasEarlierMessages = false), 4, window("1", "2"))
+        assertEquals(listOf("1", "2"), withoutPrompt.ids())
+        assertFalse(withoutPrompt.hasMoreEarlier)
+    }
+
+    @Test
+    fun `a prompt that mentions a file is not shown twice`() {
+        fun prompt(id: String, text: String) = ChatMessage(id = id, role = "user", text = text)
+        for (typed in listOf("look at @src/a.txt.", "look at @[src/a.txt].")) {
+            val chat = ActiveChatState("s", messages = listOf(prompt("local-1", typed)), isRunning = true)
+            for (recorded in listOf("look at @src/a.txt.", "look at @[src/a.txt].")) {
+                assertEquals("$typed as $recorded", emptyList<ChatMessage>(), chat.promptsMissingIn(listOf(prompt("7", recorded)), true) { true })
+            }
+            assertEquals(1, chat.promptsMissingIn(listOf(prompt("7", "look at @src/b.txt.")), true) { true }.size)
+        }
+        assertEquals("a@[b] @[c](d) @e", "a@[b] @[c](d) @[e]".withPlainMentions())
+    }
+
+    @Test
     fun `an answered question is told apart from one that is not mentioned`() {
         val json = Json { ignoreUnknownKeys = true }
         val open = PendingQuestion(requestId = "q")

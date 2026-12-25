@@ -3,7 +3,9 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { Screen } from '../../windows/screen.js';
-import { extractQueued, isDialogOpen } from '../../windows/tui-queue.js';
+import { readTerminalState } from '../src/terminal-screen.js';
+import { extractQueued, isDialogOpen, isKeyboardTaken } from '../../windows/tui-queue.js';
+import { PANELS } from './fixtures/panels.js';
 
 // Output as agy 1.5.32 writes it to a terminal of 24 x 80
 const [ROWS, COLS] = [24, 80];
@@ -24,6 +26,9 @@ const SPINNER = '\x1b[?25l\r\x1b[5A⣽\x1b[5B\x1b[?25h';
 const KEYS = `\r\n\r\n  ↑/↓ Navigate · tab Amend\r\n\r\n${RUNNING}`;
 const COMMAND = `Command\r\n${RULE}\r\nRequesting permission for:\r\n   touch a.txt\r\nRun this command?\r\n> 1. Yes, run command\r\n  2. No, cancel${KEYS}`;
 const TURN_GOES_ON = `\r\x1b[11A\x1b[J⣟  Running command...\r\n\r\n${COMPOSER}${RUNNING}`;
+
+// agy leaves the input box on the screen and draws its panels below
+const panel = (title, keys) => `● Done\r\n${COMPOSER}\r\n${title}\r\n\r\n> first\r\n  second\r\n\r\n${keys}\r\n`;
 
 const SCREENS = {
   empty: ['', [], false],
@@ -49,24 +54,55 @@ const SCREENS = {
   'answered, the turn is over': [`${COMMAND}\r\x1b[11A\x1b[J  ⎿  Interrupted\r\n${COMPOSER}${IDLE}`, [], false],
   'a second dialog after the first': [`${COMMAND}${TURN_GOES_ON}\r\x1b[5A\x1b[J${COMMAND}`, [], true],
   'the keys quoted in a reply': [`  ↑/↓ Navigate · enter Select\r\n${COMPOSER}${IDLE}`, [], false],
+  ...Object.fromEntries(Object.entries(PANELS).map(([name, [title, keys]]) => [`the panel of /${name}`, [panel(title, keys), [], true]])),
+  'the panel of a subagent': ['  ID: 1\r\n  > 1. Yes, approve\r\n    2. No, deny\r\n\r\n  ↑/↓ navigate · enter confirm · esc cancel', [], true],
+  'a panel is closed again': [`${panel(...PANELS.tasks)}\x1b[2J\x1b[H> /tasks\r\n  ⎿  Exited /tasks command\r\n${COMPOSER}${IDLE}`, [], false],
+  'the keys of panels quoted in a reply': [
+    `${Object.values(PANELS).slice(0, 14).map(([, keys]) => keys).join('\r\n')}\r\n${COMPOSER}${IDLE}`, [], false,
+  ],
+  'words that only begin like the keys': [`${COMPOSER}  Keyboard shortcuts\r\n  ↑/↓ Scrolling`, [], false],
+  'a task below the input box': [`${COMPOSER}\r\n  ● [21:24:33] sleep 602 running\r\n${RULE}\r\n${IDLE}`, [], false],
   'the list of agents beside the chat': [`\x1b[23;1H                    │ ${RULE.slice(0, 40)}\r\n ? all keys · alt+] chat     │ ? for shortcuts`, [], true],
   'text above that scrolled away': [`${'line\r\n'.repeat(100)}${working(`▸ first${HINT}`)}${EDIT}`, ['first'], false],
 };
 
-function show(chunks) {
+function draw(chunks) {
   const screen = new Screen(ROWS, COLS);
   for (const chunk of chunks) {
     if (Array.isArray(chunk)) screen.resize(...chunk);
     else screen.feed(chunk);
   }
-  return screen.lines();
+  return screen;
 }
+const show = (chunks) => draw(chunks).lines();
 
 test('queued messages and open dialogs are read from the screen', () => {
   for (const [name, [output, queued, dialog]] of Object.entries(SCREENS)) {
     const lines = show([output]);
     assert.deepEqual([extractQueued(lines), isDialogOpen(lines)], [queued, dialog], `${name}:\n${lines.join('\n').trimEnd()}`);
     assert.deepEqual(show([...output]), lines, `${name}, one character at a time`);
+  }
+});
+
+test('the daemon reads the same from the screen as the bridges', () => {
+  for (const [name, [output, , dialog]] of Object.entries(SCREENS)) {
+    const { kind } = readTerminalState(show([output]));
+    assert.equal(['approval', 'question', 'panel'].includes(kind), dialog, `${name}: ${kind}`);
+  }
+});
+
+const VIM = '\x1b[?1049h\x1b[2J\x1b[H{\r\n  "ctrl+k": "approve"\r\n}\r\n~\r\n~\r\n"keybindings.json" 3L, 24B';
+const EDITORS = {
+  'an editor covers the input box': [[working() + RUNNING, VIM], true],
+  'the editor is closed again': [[working() + RUNNING, VIM, '\x1b[?1049l'], false],
+  'agy itself uses the whole screen': [[`\x1b[?1049h\x1b[2J\x1b[H● Hi\r\n${COMPOSER}${IDLE}`], false],
+  'agy is still starting': [['Loading...'], false],
+  'a panel': [[panel(...PANELS.rewind)], true],
+};
+
+test('an editor that agy has started takes the keyboard', () => {
+  for (const [name, [chunks, expected]] of Object.entries(EDITORS)) {
+    assert.equal(isKeyboardTaken(draw(chunks)), expected, name);
   }
 });
 
@@ -111,13 +147,14 @@ def show(chunks):
     for chunk in chunks:
         screen.resize(*chunk) if isinstance(chunk, list) else screen.feed(chunk)
     lines = screen.lines()
-    return [lines, bridge.extract_queued(lines), bridge.is_dialog_open(lines)]
+    return [lines, bridge.extract_queued(lines), bridge.is_dialog_open(lines), bridge.is_keyboard_taken(screen)]
 print(json.dumps([show(chunks) for chunks in json.load(sys.stdin)]))`;
   const bridge = fileURLToPath(new URL('../../scripts/grawd-bridge.py', import.meta.url));
-  const outputs = [...Object.values(SCREENS).map(([output]) => [output]), ...Array.from({ length: 200 }, (_, i) => randomOutput(i + 1))];
+  const outputs = [...Object.values(SCREENS).map(([output]) => [output]), ...Object.values(EDITORS).map(([chunks]) => chunks), ...Array.from({ length: 200 }, (_, i) => randomOutput(i + 1))];
   const fromPython = JSON.parse(execFileSync('python3', ['-c', script, bridge], { input: JSON.stringify(outputs), maxBuffer: 64 * 1024 * 1024 }));
   outputs.forEach((chunks, i) => {
-    const lines = show(chunks);
-    assert.deepEqual([lines, extractQueued(lines), isDialogOpen(lines)], fromPython[i], `output ${i}`);
+    const screen = draw(chunks);
+    const lines = screen.lines();
+    assert.deepEqual([lines, extractQueued(lines), isDialogOpen(lines), isKeyboardTaken(screen)], fromPython[i], `output ${i}`);
   });
 });

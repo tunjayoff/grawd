@@ -48,6 +48,7 @@ import com.tunjayoff.grawd.ui.components.MarkdownView
 import com.tunjayoff.grawd.ui.components.PairingConfirmDialog
 import com.tunjayoff.grawd.ui.components.PermissionDockPanel
 import com.tunjayoff.grawd.ui.components.QuestionDockPanel
+import com.tunjayoff.grawd.ui.components.SheetCommand
 import com.tunjayoff.grawd.ui.components.StreamingMarkdownView
 import com.tunjayoff.grawd.ui.components.permissionDetails
 import com.tunjayoff.grawd.ui.components.speechIntent
@@ -239,6 +240,22 @@ class CardsTest {
         val draft = ChatDraft().apply { append("/") }
         show { Composer(draft, "Neon", "High", List(2) { SlashCommandInfo("deploy", "Ship it") }) }
         compose.onNodeWithText("/deploy").assertIsDisplayed()
+    }
+
+    @Test
+    fun `a suggested command that has a sheet opens it, any other one is typed`() {
+        val draft = ChatDraft().apply { append("/") }
+        val opened = mutableListOf<SheetCommand>()
+        val commands = listOf(SlashCommandInfo("usage", "Quota"), SlashCommandInfo("compact", "Free context"))
+        show { ChatComposer(draft, commands, false, "auto", "Neon", "High", {}, {}, {}, {}, {}, { _, _, _ -> }, onOpenSheet = { opened += it }) }
+        compose.onNodeWithText("/usage").performClick()
+        assertEquals(listOf(SheetCommand.USAGE), opened)
+        assertEquals("", draft.text.text.toString())
+        draft.append("/")
+        compose.waitForIdle()
+        compose.onNodeWithText("/compact").performClick()
+        assertEquals("/compact ", draft.text.text.toString())
+        assertEquals(1, opened.size)
     }
 
     @Test

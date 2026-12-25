@@ -1,6 +1,6 @@
 /**
  * Reads the queued messages and an open dialog of the agy TUI from the lines of its screen.
- * JavaScript counterpart of extract_queued(), is_dialog_open() and shows_lines() in scripts/grawd-bridge.py;
+ * JavaScript counterpart of extract_queued(), is_dialog_open(), is_keyboard_taken() and shows_lines() in scripts/grawd-bridge.py;
  * daemon/test/tui-queue.test.js runs both on the same screens.
  */
 // The shortcut label is matched loosely: agy may name it "alt+m" or "option+m", and users can rebind it
@@ -8,8 +8,9 @@ const SEND_NOW_HINT = /\s*\(\S+ to send immediately\)\s*$/;
 // After that key agy finishes the step it is in first, and the messages wait above this row
 const SENDING_ROW = /^\s*⎿\s+Sending to agent/;
 const QUEUED_ROW = /^\s*[▸▶]\s+(.+)$/;
-// Every dialog of agy (approvals, questions, folder trust, pickers) ends with a row of keys: that of a list or of a text
-const DIALOG_KEYS = /^\s*(?:↑\/↓ Navigate\b|enter Submit(?: All)? · esc Back)/;
+// Every dialog of agy (approvals, questions, folder trust, pickers) ends with a row of keys: that of a list or of a text.
+// So do its panels, for example those of /tasks, /resume, /context and /diff. Keep in sync with scripts/grawd-bridge.py
+const DIALOG_KEYS = /^\s*(?:Keyboard: |↑\/↓ (?:[Nn]avigate|[Ss]croll)\b|←\/→ switch view\b|enter Submit(?: All)? · esc Back)/;
 // The list of agents beside the chat (agy 1.6): the keyboard belongs to it, and this key leads back
 const AGENTS_VIEW = /alt\+\] chat\s+│/;
 const RULE = /^\s*─{10,}\s*$/;
@@ -27,13 +28,23 @@ export function extractQueued(lines) {
   return queued;
 }
 
+/** The first row of the input box, or -1 when it is not on the screen. */
+const composerRow = (lines) => lines.findLastIndex((line, i) => i > 0 && line.startsWith('>') && RULE.test(lines[i - 1]));
+
 /** Whether the keyboard belongs to something else than the input box: mostly a dialog, which Enter would confirm. */
 export function isDialogOpen(lines) {
   if (lines.slice(-2).some((line) => AGENTS_VIEW.test(line))) return true;
   const keys = lines.findLastIndex((line) => DIALOG_KEYS.test(line));
-  // An open dialog replaces the input box; one further down means that the keys are only quoted in the chat
-  const composer = lines.findLastIndex((line, i) => i > 0 && line.startsWith('>') && RULE.test(lines[i - 1]));
-  return keys > composer;
+  // An open dialog replaces the input box or is drawn below it; an input box further down means that the keys are
+  // only quoted in the chat
+  return keys > composerRow(lines);
+}
+
+/** Whether text typed now would not reach the input box: because of a dialog, or of an editor that agy has started. */
+export function isKeyboardTaken(screen) {
+  const lines = screen.lines();
+  const isCovered = screen.mainCells !== null && composerRow(lines) < 0;
+  return isCovered || isDialogOpen(lines);
 }
 
 /** Whether these lines are on the screen, one below the other, wherever the cursor of a dialog is. */

@@ -32,6 +32,9 @@ class ErrorTextTest {
     fun `a translation keeps the details`() {
         val folder = ApiException(400, "Folder not found: /a", "folder_not_found", buildJsonObject { put("path", "/a") })
         assertEquals("Klasör bulunamadı: /a", TurkishStrings.errorText(folder))
+        val command = ApiException(409, "/rewind only works", "terminal_only_command", buildJsonObject { put("command", "rewind") })
+        assertEquals("/rewind yalnızca PC'deki terminalde çalışır. Hiçbir şey gönderilmedi.", TurkishStrings.errorText(command))
+        assertEquals("/rewind only works", EnglishStrings.errorText(command))
         val texts = buildJsonObject { put("texts", buildJsonArray { add("bir"); add("iki") }) }
         assertTrue(TurkishStrings.errorText(ApiException(502, "x", "queue_restore_incomplete", texts)).endsWith("bir | iki"))
     }

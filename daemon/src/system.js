@@ -647,6 +647,7 @@ export function getCustomizationsSummary() {
   return cachedCustomizations;
 }
 
+/** Suggested on the phone. It shows its own sheet for those of SHEET_COMMANDS; TERMINAL_ONLY_COMMANDS must not be here. */
 const BUILTIN_SLASH_COMMANDS = [
   { name: 'compact', description: 'Compact conversation history to free up context window' },
   { name: 'plan', description: 'Plan carefully step by step before executing' },
@@ -662,19 +663,39 @@ const BUILTIN_SLASH_COMMANDS = [
   { name: 'model', description: 'Switch model and reasoning effort' },
   { name: 'mode', description: 'Switch execution mode' },
   { name: 'clear', description: 'Clear conversation history and start fresh' },
-  { name: 'help', description: 'Show available commands and keyboard shortcuts' },
   { name: 'status', description: 'Show current session status and configuration' },
   { name: 'diff', description: 'Inspect current workspace git diff' },
   { name: 'review', description: 'Review current changes before committing' },
-  { name: 'rename', description: 'Rename the current conversation' },
+  { name: 'tasks', description: 'View background tasks' },
+  { name: 'agents', description: 'View subagents' },
   { name: 'artifact', description: 'View or manage session artifacts' },
-  { name: 'mcp', description: 'Inspect configured MCP servers' },
-  { name: 'skills', description: 'List installed skills' },
-  { name: 'theme', description: 'Change terminal theme' },
-  { name: 'rewind', description: 'Rewind conversation to an earlier turn' },
   { name: 'export', description: 'Export conversation transcript' },
   { name: 'copy', description: 'Copy latest assistant reply' },
 ];
+
+// In a terminal they open a panel or an editor that the phone does not show, or change what the terminal shows.
+// `agy acp` does not know them and would pass them on to the model as plain text
+const TERMINAL_ONLY_COMMANDS = new Set([
+  'resume', 'theme', 'config', 'mcp', 'skills', 'help', 'permissions', 'keybindings', 'context', 'rewind', 'undo', 'rename', 'fork',
+]);
+// The same, but only on their own: "/model <id>", for example, does its work without a panel
+const SHEET_COMMANDS = new Set(['model', 'mode', 'usage', 'diff', 'tasks', 'agents', 'artifact']);
+const ACP_COMMANDS = new Set(['usage']); // Known to every `agy acp`, also before it has listed its commands
+
+/**
+ * The name of the command in `text` if it only works for somebody who sits at the terminal, or ''. In a session outside
+ * of a terminal, that is no command which `agy acp` has listed (`offered`) or which is a skill of the user.
+ */
+export function findTerminalOnlyCommand(text, { isInTerminal, offered = [], cwd = '' }) {
+  const [, command = '', rest] = text.match(/^\/([a-z][\w-]*)(?=\s|$)([\s\S]*)$/i) ?? [];
+  const name = command.toLowerCase();
+  if (!TERMINAL_ONLY_COMMANDS.has(name) && !(SHEET_COMMANDS.has(name) && !rest.trim())) return '';
+  if (isInTerminal) return name;
+  const isKnown = ACP_COMMANDS.has(name)
+    || offered.some((c) => String(c?.name || '').toLowerCase() === name)
+    || loadSlashCommands(cwd).skills.has(name);
+  return isKnown ? '' : name;
+}
 
 const INTERNAL_ONLY_SKILLS = new Set([
   'swarm_monitor',
@@ -751,25 +772,21 @@ function collectSkillsFromRoot(root, seen, out, skipInternal = false) {
   }
 }
 
-const slashCommandsCache = new BoundedMap(32); // cwd -> { ts, commands }
+const slashCommandsCache = new BoundedMap(32); // cwd -> { ts, commands, skills }
 const SLASH_COMMANDS_TTL_MS = 60_000;
 
 export function getSlashCommands(cwd = '') {
+  return loadSlashCommands(cwd).commands;
+}
+
+function loadSlashCommands(cwd) {
   const cacheKey = cwd || '__global__';
   const cached = slashCommandsCache.get(cacheKey);
   if (cached && Date.now() - cached.ts < SLASH_COMMANDS_TTL_MS) {
-    return cached.commands;
+    return cached;
   }
 
   const seen = new Set();
-  const commands = [];
-
-  for (const cmd of BUILTIN_SLASH_COMMANDS) {
-    const key = cmd.name.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    commands.push(cmd);
-  }
 
   // Workspace-specific skills walking up to git root (or home)
   const home = os.homedir();
@@ -785,7 +802,6 @@ export function getSlashCommands(cwd = '') {
     }
   }
   wsSkills.sort((a, b) => a.name.localeCompare(b.name));
-  commands.push(...wsSkills);
 
   // User global + built-in skills
   const globalSkills = [];
@@ -794,8 +810,10 @@ export function getSlashCommands(cwd = '') {
   collectSkillsFromRoot(path.join(home, '.gemini', 'antigravity-cli', 'skills'), seen, globalSkills);
   collectSkillsFromRoot(path.join(home, '.gemini', 'antigravity-cli', 'builtin', 'skills'), seen, globalSkills, true);
   globalSkills.sort((a, b) => a.name.localeCompare(b.name));
-  commands.push(...globalSkills);
 
-  slashCommandsCache.set(cacheKey, { ts: Date.now(), commands });
-  return commands;
+  const builtin = new Set(BUILTIN_SLASH_COMMANDS.map((cmd) => cmd.name));
+  const commands = [...BUILTIN_SLASH_COMMANDS, ...[...wsSkills, ...globalSkills].filter((skill) => !builtin.has(skill.name.toLowerCase()))];
+  const loaded = { ts: Date.now(), commands, skills: seen };
+  slashCommandsCache.set(cacheKey, loaded);
+  return loaded;
 }

@@ -68,7 +68,15 @@ export class JsonlFollower {
     this.filePath = filePath;
   }
 
-  /** `onRestart` precedes any read that begins at the top of the file: the first one, or after a replacement. */
+  /** Where the next line begins that has not been read yet. */
+  get position() {
+    return this.#offset;
+  }
+
+  /**
+   * Calls `onLine(line, offset)` for each new line. `onRestart` precedes any read that begins at the top of the file:
+   * the first one, or after a replacement.
+   */
   readNewLines({ onLine, onRestart }) {
     const fd = fs.openSync(this.filePath, 'r');
     try {
@@ -85,10 +93,11 @@ export class JsonlFollower {
         if (chunk.length === 0) break;
         position += chunk.length;
         const data = carry.length > 0 ? Buffer.concat([carry, chunk]) : chunk;
+        const start = position - data.length;
         let lineStart = 0;
         let newlineAt = data.indexOf(NEWLINE);
         while (newlineAt !== -1) {
-          if (newlineAt > lineStart) onLine(data.toString('utf8', lineStart, newlineAt));
+          if (newlineAt > lineStart) onLine(data.toString('utf8', lineStart, newlineAt), start + lineStart);
           lineStart = newlineAt + 1;
           newlineAt = data.indexOf(NEWLINE, lineStart);
         }

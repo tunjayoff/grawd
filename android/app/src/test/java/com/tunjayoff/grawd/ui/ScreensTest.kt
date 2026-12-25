@@ -3,8 +3,12 @@ package com.tunjayoff.grawd.ui
 import android.app.Application
 import android.content.ComponentName
 import androidx.activity.ComponentActivity
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertTextContains
+import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -12,6 +16,7 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeDown
@@ -25,9 +30,11 @@ import com.tunjayoff.grawd.data.GrawdRepository
 import com.tunjayoff.grawd.data.ThemeMode
 import com.tunjayoff.grawd.data.eventuallyTrue
 import com.tunjayoff.grawd.ui.screens.ChatScreen
+import com.tunjayoff.grawd.ui.theme.EnglishStrings
 import com.tunjayoff.grawd.ui.theme.GrawdTheme
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -135,6 +142,46 @@ class ScreensTest {
                 runCatching { compose.onNodeWithText("line $i").assertIsDisplayed() }.isSuccess
             }
         }
+    }
+
+    @Test
+    fun `commands that need a panel in the terminal open a sheet instead of being sent`() {
+        workstation.reply("POST /api/sessions/$SESSION/prompt", """{"ok":true}""")
+        workstation.reply("GET /api/sessions/$SESSION/git", """{"isRepo":true,"diff":""}""")
+        showChat(messages = 2)
+        waitForText("message 2")
+        val input = compose.onNode(hasSetTextAction())
+        val sheets = listOf(
+            "/tasks" to EnglishStrings.noBackgroundTasks,
+            "/agents" to EnglishStrings.noActiveSubagents,
+            "/artifact" to EnglishStrings.noArtifacts,
+            "/diff" to EnglishStrings.workingTreeClean,
+        )
+        for ((command, shown) in sheets) {
+            input.performTextInput(command)
+            compose.onNodeWithContentDescription("Send").performClick()
+            waitForText(shown)
+            input.assertTextContains(EnglishStrings.typeSlashForCommands) // Empty again
+            compose.onNode(SemanticsMatcher.keyIsDefined(SemanticsActions.Dismiss)).performSemanticsAction(SemanticsActions.Dismiss)
+            compose.waitUntil(30_000) { compose.onAllNodesWithText(shown).fetchSemanticsNodes().isEmpty() }
+        }
+        assertEquals(0, workstation.count("POST /api/sessions/$SESSION/prompt"))
+    }
+
+    @Test
+    fun `a refused command goes back to the composer with the reason`() {
+        workstation.reply(
+            "POST /api/sessions/$SESSION/prompt",
+            """{"error":"/rewind only works in the terminal on the PC. Nothing was sent.","code":"terminal_only_command","details":{"command":"rewind"}}""",
+            status = 409,
+        )
+        showChat(messages = 2)
+        waitForText("message 2")
+        compose.onNode(hasSetTextAction()).performTextInput("/rewind")
+        compose.onNodeWithContentDescription("Send").performClick()
+        waitForText("/rewind only works in the terminal on the PC. Nothing was sent.")
+        compose.onNode(hasSetTextAction()).assertTextEquals("/rewind")
+        assertFalse(repo.activeChat.value!!.isRunning)
     }
 
     @Test

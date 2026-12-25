@@ -11,6 +11,7 @@ export const TLS_DIR = path.join(CONFIG_DIR, 'tls');
 export const AGY_DATA_DIR = path.join(os.homedir(), '.gemini', 'antigravity-cli');
 export const AGY_DB_PATH = path.join(AGY_DATA_DIR, 'conversation_summaries.db');
 export const AGY_BRAIN_DIR = path.join(AGY_DATA_DIR, 'brain');
+export const AGY_CONVERSATIONS_DIR = path.join(AGY_DATA_DIR, 'conversations');
 export const AGY_PRESENCE_DIR = path.join(AGY_DATA_DIR, 'presence');
 export const TERMINALS_DIR = path.join(CONFIG_DIR, 'terminals');
 

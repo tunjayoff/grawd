@@ -10,7 +10,7 @@ import WebSocket from 'ws';
 import { showsLines } from '../../../windows/tui-queue.js';
 import { home } from './env.js';
 
-const { AGY_BRAIN_DIR, AGY_DATA_DIR, AGY_DB_PATH, CONFIG_DIR, loadOrCreateConfig } = await import('../../src/config.js');
+const { AGY_BRAIN_DIR, AGY_CONVERSATIONS_DIR, AGY_DATA_DIR, AGY_DB_PATH, CONFIG_DIR, loadOrCreateConfig } = await import('../../src/config.js');
 const { createBridgeServer } = await import('../../src/server.js');
 
 const LOG_PATH = path.join(home, 'agy-log.jsonl');
@@ -76,6 +76,27 @@ export function transcriptPath(id) {
 export function appendSteps(id, steps) {
   fs.mkdirSync(path.dirname(transcriptPath(id)), { recursive: true });
   fs.appendFileSync(transcriptPath(id), steps.map((s) => JSON.stringify(s) + '\n').join(''));
+}
+
+export const stepsDbPath = (id) => path.join(AGY_CONVERSATIONS_DIR, `${id}.db`);
+
+/** The database that agy keeps for one conversation: the only place that shows a rewind at once. */
+export function writeStepsDb(id, stepCount) {
+  fs.mkdirSync(AGY_CONVERSATIONS_DIR, { recursive: true });
+  const db = new DatabaseSync(stepsDbPath(id));
+  db.exec('PRAGMA journal_mode = WAL; CREATE TABLE IF NOT EXISTS steps (idx integer PRIMARY KEY, step_type integer, status integer)');
+  db.prepare('DELETE FROM steps WHERE idx >= ?').run(stepCount);
+  const insert = db.prepare('INSERT OR IGNORE INTO steps VALUES (?, 15, 3)');
+  for (let i = 0; i < stepCount; i++) insert.run(i);
+  db.close();
+}
+
+/** Makes the files of a conversation look as if nobody had written to them for a while. */
+export function letSettle(id, seconds = 60) {
+  const then = new Date(Date.now() - seconds * 1000);
+  for (const file of [transcriptPath(id), stepsDbPath(id), `${stepsDbPath(id)}-wal`]) {
+    if (fs.existsSync(file)) fs.utimesSync(file, then, then);
+  }
 }
 
 export function questionStep(stepIndex, questions) {
