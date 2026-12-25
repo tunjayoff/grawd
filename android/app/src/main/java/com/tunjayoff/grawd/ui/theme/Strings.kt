@@ -326,6 +326,12 @@ data class AppStrings(
             "outside_accessible_folders" -> "Bu dosya, ev dizininin ve oturumlarının klasörlerinin dışında."
             "file_is_secret" -> "Bu dosyada giriş bilgileri var; önizlenemez."
             "database_busy" -> "Antigravity veritabanı şu an meşgul, tekrar dene."
+            "title_empty" -> "Oturumun bir adı olmalı."
+            "session_missing" -> "Bu oturum artık yok."
+            "session_running" -> "Ajan bu oturumda hâlâ çalışıyor. İşi bitince tekrar dene."
+            "fork_not_supported" -> "Kurulu agy bir mesajdan dal açamıyor. PC'de agy'yi güncelle."
+            "fork_target_gone" -> "Bu mesaj artık oturumda yok."
+            "fork_mismatch" -> "agy bu mesajdan dal açmadı. Oluşan yeni oturum silindi."
             "queued_message_not_sent" -> "Sıradaki mesaj gönderilemedi, kuyrukta tutuluyor."
             else -> when (statusCode) {
                 HTTP_FORBIDDEN -> "Bu dosya veya klasöre erişime izin yok."
@@ -341,8 +347,30 @@ data class AppStrings(
         DisconnectCause.UNTRUSTED -> untrustedReason
     }
 
+    fun forkedFrom(title: String): String = when {
+        title.isBlank() -> if (isTurkish) "Başka bir oturumdan dallandı" else "Forked from another session"
+        else -> if (isTurkish) "‘$title’ oturumundan dallandı" else "Forked from ‘$title’"
+    }
+
     fun attachedImage(number: Int): String =
         if (isTurkish) "Eklenen görsel $number" else "Attached image $number"
+
+    // Not parameters like the texts above: the JVM allows a constructor only 255, and there is little room left
+    val rename: String get() = if (isTurkish) "Yeniden adlandır" else "Rename"
+    val renameSession: String get() = if (isTurkish) "Oturumu yeniden adlandır" else "Rename session"
+    val sessionName: String get() = if (isTurkish) "Oturum adı" else "Session name"
+    val renamedOnlyInGrawd: String get() = if (isTurkish) "Bu ad yalnızca Grawd’da görünür" else "Only visible in Grawd"
+    val renameCommandHint: String get() = if (isTurkish) "Bu oturumu yeniden adlandır" else "Rename this session"
+    val sessionActions: String get() = if (isTurkish) "Oturum eylemleri" else "Session actions"
+    val forkFromHere: String get() = if (isTurkish) "Buradan yeni dal" else "Fork from here"
+    val forking: String get() = if (isTurkish) "Yeni dal açılıyor..." else "Forking..."
+    val forkSharesFolder: String get() = if (isTurkish) "Her iki oturum da aynı klasörde çalışır" else "Both sessions share the same folder"
+    val searchInChat: String get() = if (isTurkish) "Sohbette ara" else "Search in chat"
+    val olderMatch: String get() = if (isTurkish) "Önceki eşleşme" else "Older match"
+    val newerMatch: String get() = if (isTurkish) "Sonraki eşleşme" else "Newer match"
+    val closeSearch: String get() = if (isTurkish) "Aramayı kapat" else "Close search"
+    val noMatches: String get() = if (isTurkish) "Eşleşme yok" else "No matches"
+    val searchUnsupported: String get() = if (isTurkish) "Sohbetlerde aramak için PC'deki Grawd'ı güncelle." else "Update Grawd on the PC to search in chats."
 
     /** Suggested until the workstation has sent its own list. */
     val fallbackCommands: List<SlashCommandInfo>

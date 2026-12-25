@@ -26,6 +26,8 @@ data class EarlierMessages(
 data class EarlierMessagesResponse(
     val messages: List<ChatMessage> = emptyList(),
     val hasEarlierMessages: Boolean = false,
+    /** The message that was asked for is so far away that this only leads a part of the way there. */
+    val truncated: Boolean = false,
 )
 
 internal val ActiveChatState.oldestMessageId: String?
@@ -47,6 +49,9 @@ internal fun ActiveChatState.earlierThan(reported: List<ChatMessage>): EarlierMe
         )
     }
 }
+
+internal fun ActiveChatState.contains(messageId: String): Boolean =
+    messages.any { it.id == messageId } || earlier.messages.any { it.id == messageId }
 
 /** Puts a page in front of [before], the message it was requested for, unless the chat has changed meanwhile. */
 internal fun ActiveChatState.withEarlierPage(before: String, page: EarlierMessagesResponse): ActiveChatState {

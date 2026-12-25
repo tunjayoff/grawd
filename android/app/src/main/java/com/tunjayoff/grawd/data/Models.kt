@@ -313,6 +313,50 @@ data class CustomizationsSummary(
     val mcpServers: List<McpServerItem> = emptyList(),
 )
 
+/** What the workstation offers for a session. One that does not say so is too old for any of it. */
+@Serializable
+data class SessionActions(
+    val fork: Boolean = false,
+    /** Where a new name is kept: "agy", or only in "grawd". */
+    val rename: String = "",
+) {
+    val canRename: Boolean get() = rename == "agy" || rename == "grawd"
+}
+
+/** The session that another one was forked from. Its [title] is missing when it is gone, its [id] when nobody knows. */
+@Serializable
+data class ForkedFrom(
+    val id: String = "",
+    val title: String = "",
+    val exists: Boolean = false,
+)
+
+@Serializable
+data class RenameResponse(val title: String = "", val scope: String = "agy") {
+    /** agy itself could not be asked to rename the session, so on the PC it still has its old name. */
+    val isOnlyInGrawd: Boolean get() = scope == "grawd"
+}
+
+/** [text] is that of the message the session was forked before, to be written anew. */
+@Serializable
+data class ForkResponse(val session: LiveSessionState, val text: String = "")
+
+/** A message that contains what was searched for in a chat. */
+@Serializable
+data class ChatMatch(
+    val messageId: String = "",
+    val role: String = "",
+    val snippet: String = "",
+    val createdAt: String = "",
+)
+
+/** The matches in the order of the chat. If they are [truncated], these are the latest ones. */
+@Serializable
+data class ChatMatchesResponse(
+    val matches: List<ChatMatch> = emptyList(),
+    val truncated: Boolean = false,
+)
+
 @Serializable
 data class SessionDetailResponse(
     val rev: Long? = null,
@@ -324,6 +368,8 @@ data class SessionDetailResponse(
     val artifacts: List<ArtifactInfo> = emptyList(),
     val messages: List<ChatMessage> = emptyList(),
     val hasEarlierMessages: Boolean = false,
+    val forkedFrom: ForkedFrom? = null,
+    val actions: SessionActions = SessionActions(),
 )
 
 @Serializable
@@ -367,6 +413,7 @@ data class StatusResponse(
     val models: List<ModelInfo> = emptyList(),
     val customizations: CustomizationsSummary = CustomizationsSummary(),
     val commands: List<SlashCommandInfo> = emptyList(),
+    val capabilities: List<String> = emptyList(),
     val pendingPermissions: List<PermissionRequest> = emptyList(),
 )
 

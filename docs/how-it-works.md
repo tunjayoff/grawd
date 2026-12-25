@@ -69,6 +69,25 @@ The phone answers `/model`, `/mode`, `/usage`, `/diff`, `/tasks`, `/agents` and 
 
 After a `/rewind` on the PC, the messages it took back disappear from the phone as well: with the next message at once, without one about two seconds later. *Stop* sends `Esc` only while a turn is running and never twice in quick succession, because that is the shortcut for rewinding.
 
+## Renaming
+
+- **In a terminal**, the bridge types `/rename` the way you would, and `agy` keeps the name. The rules are those of `/model`: unsent text in the input box is left alone, and nothing is typed while a turn is running or a dialog or panel is open.
+- **Outside of a terminal**, `agy` cannot be asked to rename a session. The name is then kept in `~/.config/grawd/titles.json` and only Grawd shows it. As soon as `agy` gives the session a new title itself, that one counts. This includes the title that `agy` makes up after the first message of a new session.
+
+Grawd never writes to `agy`'s own files.
+
+## Forking from a message
+
+*Fork from here* in the menu of a message opens a new session with everything before that message, and puts its text into the message box. The session itself stays as it is; it may even be open in a terminal, where nothing is typed. Both work in the same folder: files are not copied. It takes `agy` 1.5.28 or newer and a session without a running turn.
+
+The daemon uses `session/fork` of `agy acp`. The place to fork at goes into a field that `agy` does not document and would silently ignore if it changed, which would copy the whole session. So the daemon counts the steps of the new session, and deletes it again if they are not the expected ones.
+
+A fork's transcript only begins with its first new message. The phone gets the messages before from the transcript of the session it came from, as that was at the time of the fork. If that session has been deleted, they are missing.
+
+## Searching in a chat
+
+The search looks through the whole session, not only the part that the phone has loaded, but not through thoughts and tool output. It finds plain text; upper and lower case, accents and the Turkish `ı` and `i` make no difference. Messages taken back by a rewind are not found, those inherited by a fork are.
+
 ## Notifications
 
 You are notified when a turn finishes and when the agent needs an approval or an answer. You can allow, deny, choose an answer or reply right in the notification.

@@ -5,6 +5,8 @@ import android.content.ClipboardManager
 import android.content.ComponentName
 import androidx.activity.ComponentActivity
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertIsDisplayed
@@ -12,8 +14,11 @@ import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotFocused
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.assertTextEquals
+import androidx.compose.ui.test.hasAnyDescendant
+import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onAllNodesWithText
@@ -22,6 +27,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeDown
 import androidx.test.core.app.ApplicationProvider
@@ -34,6 +40,7 @@ import com.tunjayoff.grawd.data.GrawdRepository
 import com.tunjayoff.grawd.data.ThemeMode
 import com.tunjayoff.grawd.data.eventuallyTrue
 import com.tunjayoff.grawd.ui.screens.ChatScreen
+import com.tunjayoff.grawd.ui.screens.SessionsScreen
 import com.tunjayoff.grawd.ui.theme.EnglishStrings
 import com.tunjayoff.grawd.ui.theme.GrawdTheme
 import org.junit.After
@@ -48,6 +55,7 @@ import org.junit.rules.RuleChain
 import org.junit.runner.RunWith
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowToast
 
 private const val SESSION = "3f2504e0-4f89-11d3-9a0c-0305e82c3301"
 
@@ -364,5 +372,284 @@ class ScreensTest {
         input.assertTextEquals("see @alpha")
         compose.onNodeWithContentDescription("Send").performClick()
         eventuallyTrue("prompt") { workstation.count("POST /api/sessions/$SESSION/prompt") == 1 }
+    }
+
+    private val fork = "11111111-4f89-11d3-9a0c-0305e82c3301"
+    private val actions = """"actions":{"fork":true,"rename":"grawd"},"""
+
+    private fun session(id: String, title: String, messages: String, extra: String = "") = workstation.reply(
+        "GET /api/sessions/$id",
+        """{"rev":1,"meta":{"id":"$id","title":"$title","cwd":"/w","isActive":true},"live":{},$extra"messages":[$messages]}""",
+    )
+
+    private fun openChat(vararg opened: MutableList<String>) {
+        repo.openSession(SESSION)
+        eventuallyTrue("session") { repo.activeChat.value?.isLoading == false }
+        compose.setContent {
+            GrawdTheme(themeMode = ThemeMode.DARK, language = AppLanguage.ENGLISH) {
+                ChatScreen(repo, onBack = {}, onOpenRelated = { id -> opened.forEach { it += id }; repo.openSession(id) })
+            }
+        }
+    }
+
+    private fun lastBody(route: String) = workstation.requests.last { "${it.method} ${it.path.orEmpty().substringBefore('?')}" == route }.body.readUtf8()
+
+    @Test
+    fun `a fork opens with the message in its box and names its origin`() {
+        session(SESSION, "Main", (1..3).joinToString(",", transform = ::message), actions)
+        session(fork, "Copy", message(1) + "," + message(2), """$actions"forkedFrom":{"id":"$SESSION","title":"Main","exists":true},""")
+        workstation.reply("POST /api/sessions/$SESSION/fork", """{"session":{"sessionId":"$fork","cwd":"/w"},"text":"message 3"}""", status = 201)
+        val opened = mutableListOf<String>()
+        openChat(opened)
+        waitForText("message 3")
+        longPress("message 3")
+        compose.onNodeWithText(EnglishStrings.forkFromHere).performClick()
+        waitForText("Forked from ‘Main’")
+        assertEquals(listOf(fork), opened)
+        compose.onNode(hasSetTextAction()).assertTextEquals("message 3")
+        assertEquals(EnglishStrings.forkSharesFolder, ShadowToast.getTextOfLatestToast())
+        val body = lastBody("POST /api/sessions/$SESSION/fork")
+        assertTrue(body, """"messageId":"3","position":"before"""" in body)
+        assertEquals("nothing is sent by itself", 0, workstation.count("POST /api/sessions/$fork/prompt"))
+
+        compose.onNodeWithText("Forked from ‘Main’").performClick()
+        waitForText("message 3")
+        assertEquals(listOf(fork, SESSION), opened)
+        compose.onNodeWithText("Forked from ‘Main’").assertDoesNotExist()
+        compose.onNode(hasSetTextAction()).assertTextContains(EnglishStrings.composerHint)
+    }
+
+    @Test
+    fun `a fork that fails says why, and trying again after a lost answer asks for the same one`() {
+        session(SESSION, "Main", message(1), actions)
+        val asked = mutableListOf<String>()
+        val answers = ArrayDeque(
+            listOf(
+                502 to """{"error":"gone wrong"}""",
+                409 to """{"error":"agy did not fork at this message.","code":"fork_mismatch"}""",
+                409 to """{"error":"Still working.","code":"session_running"}""",
+            ),
+        )
+        workstation.handle("POST /api/sessions/$SESSION/fork") {
+            asked += Regex(""""clientId":"([^"]+)"""").find(it.body.readUtf8())!!.groupValues[1]
+            val (status, body) = answers.removeFirst()
+            workstation.json(status, body)
+        }
+        openChat()
+        waitForText("message 1")
+        for (reason in listOf("gone wrong", "agy did not fork at this message.", "Still working.")) {
+            longPress("message 1")
+            compose.onNodeWithText(EnglishStrings.forkFromHere).performClick()
+            waitForText(reason)
+        }
+        assertEquals("nobody knows whether the first one worked", asked[0], asked[1])
+        assertTrue("the second one did not", asked[1] != asked[2])
+        assertEquals(SESSION, repo.activeChat.value?.sessionId)
+    }
+
+    @Test
+    fun `an older workstation is not offered what it cannot do`() {
+        showChat(messages = 1)
+        waitForText("message 1")
+        longPress("message 1")
+        compose.onNodeWithText(EnglishStrings.copy).assertIsDisplayed()
+        compose.onNodeWithText(EnglishStrings.forkFromHere).assertDoesNotExist()
+        compose.onNodeWithText(EnglishStrings.reuseMessage).performClick()
+        compose.onNodeWithContentDescription(EnglishStrings.moreOptions).performClick()
+        compose.onNodeWithText(EnglishStrings.rename).assertDoesNotExist()
+        compose.onNodeWithText(EnglishStrings.searchInChat).performClick()
+        compose.onNodeWithContentDescription(EnglishStrings.searchInChat).performTextInput("x")
+        waitForText(EnglishStrings.searchUnsupported)
+    }
+
+    @Test
+    fun `a message that has not been recorded yet cannot be forked at`() {
+        session(SESSION, "Main", message(1), actions)
+        workstation.reply("POST /api/sessions/$SESSION/prompt", """{"ok":true}""")
+        openChat()
+        waitForText("message 1")
+        compose.onNode(hasSetTextAction()).performTextInput("just sent")
+        compose.mainClock.autoAdvance = false // The spinners of a running turn never come to rest
+        compose.onNodeWithContentDescription("Send").performClick()
+        eventuallyTrue("prompt") {
+            compose.mainClock.advanceTimeByFrame()
+            compose.onAllNodesWithText("just sent").fetchSemanticsNodes().any { SemanticsActions.CustomActions in it.config }
+        }
+        fun actionsOf(text: String) = compose.onAllNodesWithText(text).fetchSemanticsNodes()
+            .firstNotNullOf { it.config.getOrNull(SemanticsActions.CustomActions) }.map { it.label }
+        assertTrue(EnglishStrings.forkFromHere in actionsOf("message 1"))
+        assertFalse(EnglishStrings.forkFromHere in actionsOf("just sent"))
+    }
+
+    @Test
+    fun `a parent that is gone is named, but leads nowhere`() {
+        session(SESSION, "Main", message(1), """$actions"forkedFrom":{"id":"$fork","title":"","exists":false},""")
+        val opened = mutableListOf<String>()
+        openChat(opened)
+        waitForText(EnglishStrings.forkedFrom(""))
+        compose.onNodeWithText(EnglishStrings.forkedFrom("")).performClick()
+        assertEquals(emptyList<String>(), opened)
+    }
+
+    @Test
+    fun `a session is renamed from its title, its menu and the message box`() {
+        session(SESSION, "Main", message(1), actions)
+        workstation.handle("POST /api/sessions/$SESSION/rename") {
+            val title = Regex(""""title":"([^"]*)"""").find(it.body.readUtf8())!!.groupValues[1]
+            session(SESSION, title, message(1), actions)
+            workstation.json(200, """{"ok":true,"title":"$title","scope":"grawd"}""")
+        }
+        openChat()
+        waitForText("Main")
+        val field = compose.onNodeWithContentDescription(EnglishStrings.sessionName)
+        fun enter(title: String) {
+            field.performTextReplacement(title)
+            compose.onNode(hasText(EnglishStrings.rename) and hasClickAction()).performClick()
+            compose.waitUntil(30_000) { compose.onAllNodesWithText(EnglishStrings.renameSession).fetchSemanticsNodes().isEmpty() }
+            waitForText(title)
+        }
+        longPress("Main")
+        field.assertTextEquals("Main")
+        enter("First")
+        assertEquals(EnglishStrings.renamedOnlyInGrawd, ShadowToast.getTextOfLatestToast())
+        compose.onNodeWithContentDescription(EnglishStrings.moreOptions).performClick()
+        compose.onNodeWithText(EnglishStrings.rename).performClick()
+        enter("Second")
+
+        val input = compose.onNode(hasSetTextAction())
+        input.performTextInput("/rename")
+        compose.onNodeWithContentDescription("Send").performClick()
+        field.assertTextEquals("Second")
+        enter("Third")
+        input.performTextInput("/rename Fourth")
+        compose.onNodeWithContentDescription("Send").performClick()
+        waitForText("Fourth")
+        input.assertTextContains(EnglishStrings.composerHint)
+        assertEquals(4, workstation.count("POST /api/sessions/$SESSION/rename"))
+        assertEquals(0, workstation.count("POST /api/sessions/$SESSION/prompt"))
+    }
+
+    @Test
+    fun `a name from the message box that is refused can be corrected`() {
+        session(SESSION, "Main", message(1), actions)
+        workstation.reply(
+            "POST /api/sessions/$SESSION/rename", """{"error":"There is unsent text in the terminal.","code":"terminal_draft"}""", status = 409,
+        )
+        openChat()
+        waitForText("Main")
+        compose.onNode(hasSetTextAction()).performTextInput("/rename Better")
+        compose.onNodeWithContentDescription("Send").performClick()
+        waitForText("There is unsent text in the terminal.")
+        compose.onNodeWithContentDescription(EnglishStrings.sessionName).assertTextEquals("Better")
+        assertEquals("Main", repo.activeChat.value?.title)
+    }
+
+    @Test
+    fun `a search goes to the match, loads the chat back to there and points it out`() {
+        val recent = (300..340).joinToString(",", transform = ::message)
+        session(SESSION, "Main", recent, """$actions"hasEarlierMessages":true,""")
+        workstation.reply(
+            "GET /api/sessions/$SESSION/search",
+            """{"matches":[{"messageId":"4","role":"assistant"},{"messageId":"301","role":"user"},{"messageId":"338","role":"assistant"}],"truncated":false}""",
+        )
+        workstation.handle("GET /api/sessions/$SESSION/earlier") { request ->
+            val before = request.requestUrl!!.queryParameter("before")!!.toInt()
+            val until = request.requestUrl!!.queryParameter("until")?.toInt() ?: (before - 5)
+            // Too far for a single answer
+            val from = maxOf(until, before - 200)
+            workstation.json(
+                200, """{"messages":[${(from until before).joinToString(",", transform = ::message)}],"hasEarlierMessages":true,"truncated":${from > until}}""",
+            )
+        }
+        openChat()
+        waitForText("message 340")
+        compose.onNodeWithContentDescription(EnglishStrings.moreOptions).performClick()
+        compose.onNodeWithText(EnglishStrings.searchInChat).performClick()
+        compose.onNodeWithText("Main").assertDoesNotExist()
+        compose.onNodeWithContentDescription("Send").assertDoesNotExist()
+        compose.onNodeWithContentDescription(EnglishStrings.searchInChat).performTextInput("mes&age")
+        waitForText("3/3")
+        assertEquals("mes&age", workstation.requests.last { "/search" in it.path.orEmpty() }.requestUrl!!.queryParameter("q"))
+
+        val pointedOut = SemanticsMatcher.expectValue(SemanticsProperties.Selected, true)
+        compose.mainClock.autoAdvance = false
+        fun step(description: String) {
+            compose.onNodeWithContentDescription(description).performClick()
+            compose.mainClock.advanceTimeByFrame()
+        }
+        step(EnglishStrings.olderMatch)
+        eventuallyTrue("301") { compose.mainClock.advanceTimeByFrame(); runCatching { showsNow(pointedOut, "message 301") }.isSuccess }
+        step(EnglishStrings.olderMatch)
+        eventuallyTrue("4") { compose.mainClock.advanceTimeByFrame(); runCatching { showsNow(pointedOut, "message 4") }.isSuccess }
+        val jumps = workstation.requests.mapNotNull { it.requestUrl?.takeIf { url -> url.queryParameter("until") != null } }
+        assertTrue("$jumps", jumps.size >= 2 && jumps.all { it.queryParameter("until") == "4" })
+        compose.mainClock.autoAdvance = true
+        compose.mainClock.advanceTimeBy(3_000)
+        compose.waitUntil(30_000) { compose.onAllNodes(pointedOut).fetchSemanticsNodes().isEmpty() }
+
+        // New messages do not take the reader away, neither now nor after the search
+        val order = (300..341).joinToString(",") { "\"$it\"" }
+        workstation.send(
+            """{"type":"session_delta","sessionId":"$SESSION","baseRev":1,"rev":2,"payload":{"rev":2,"upserts":[${message(341)}],"messageOrder":[$order]}}""",
+        )
+        eventuallyTrue("delta") { repo.activeChat.value?.rev == 2L }
+        compose.onNodeWithContentDescription(EnglishStrings.closeSearch).performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("message 4").assertIsDisplayed()
+        compose.onNodeWithText("Main").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Send").assertIsDisplayed()
+    }
+
+    private fun showsNow(pointedOut: SemanticsMatcher, text: String) {
+        compose.onNodeWithText(text).assertIsDisplayed()
+        compose.onNode(pointedOut and (hasText(text) or hasAnyDescendant(hasText(text)))).assertExists()
+    }
+
+    private fun showList(capabilities: String): MutableList<String> {
+        workstation.reply("GET /api/status", """{"ok":true,"machineName":"test pc","endpoints":{"ordered":[]}$capabilities}""")
+        workstation.reply("GET /api/sessions", """{"sessions":[{"id":"$SESSION","title":"Main","isActive":true}]}""")
+        repo.settings.setShowGrawd(false) // It never stops moving
+        repo.connect()
+        eventuallyTrue("list") { repo.sessions.value.isNotEmpty() && repo.connectionState.value is ConnectionState.Connected }
+        val opened = mutableListOf<String>()
+        compose.setContent {
+            GrawdTheme(themeMode = ThemeMode.DARK, language = AppLanguage.ENGLISH) {
+                SessionsScreen(repo, onOpenSession = { opened += it.id }, onOpenCreatedSession = {}, onOpenSettings = {})
+            }
+        }
+        waitForText("Main")
+        return opened
+    }
+
+    @Test
+    fun `a long press on a session offers to rename or delete it`() {
+        workstation.reply("POST /api/sessions/$SESSION/rename", """{"ok":true,"title":"Better","scope":"agy"}""")
+        workstation.reply("DELETE /api/sessions/$SESSION", """{"ok":true}""")
+        val opened = showList(""","capabilities":["rename"]""")
+        eventuallyTrue("capabilities") { "rename" in repo.capabilities.value }
+        longPress("Main")
+        compose.onNodeWithText(EnglishStrings.deleteSessionTitle).assertDoesNotExist()
+        workstation.reply("GET /api/sessions", """{"sessions":[{"id":"$SESSION","title":"Better","isActive":true}]}""")
+        compose.onNodeWithText(EnglishStrings.rename).performClick()
+        compose.onNodeWithContentDescription(EnglishStrings.sessionName).performTextReplacement("Better")
+        compose.onNode(hasText(EnglishStrings.rename) and hasClickAction()).performClick()
+        compose.waitUntil(30_000) { compose.onAllNodesWithText(EnglishStrings.renameSession).fetchSemanticsNodes().isEmpty() }
+        waitForText("Better")
+
+        longPress("Better")
+        compose.onNodeWithText(EnglishStrings.delete).performClick()
+        compose.onNodeWithText(EnglishStrings.deleteSessionTitle).assertIsDisplayed()
+        assertEquals("only after it is confirmed", 0, workstation.count("DELETE /api/sessions/$SESSION"))
+        compose.onNodeWithText(EnglishStrings.delete).performClick()
+        eventuallyTrue("deletion") { workstation.count("DELETE /api/sessions/$SESSION") == 1 }
+        assertEquals(emptyList<String>(), opened)
+    }
+
+    @Test
+    fun `with an older workstation a session can only be deleted`() {
+        showList("")
+        longPress("Main")
+        compose.onNodeWithText(EnglishStrings.delete).assertIsDisplayed()
+        compose.onNodeWithText(EnglishStrings.rename).assertDoesNotExist()
     }
 }

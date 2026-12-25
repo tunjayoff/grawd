@@ -53,6 +53,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.DataUsage
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.FilterList
@@ -67,6 +68,7 @@ import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -117,6 +119,7 @@ import com.tunjayoff.grawd.ui.components.FolderPickerSheet
 import com.tunjayoff.grawd.ui.components.ModePickerSheet
 import com.tunjayoff.grawd.ui.components.ModelEffortPickerSheet
 import com.tunjayoff.grawd.ui.components.NewSessionSheet
+import com.tunjayoff.grawd.ui.components.RenameDialog
 import com.tunjayoff.grawd.ui.components.UsageBottomSheet
 import com.tunjayoff.grawd.ui.theme.AppStrings
 import com.tunjayoff.grawd.ui.theme.LocalGrawdPalette
@@ -172,6 +175,9 @@ fun SessionsScreen(
     var showModelPicker by remember { mutableStateOf(false) }
     var showModePicker by remember { mutableStateOf(false) }
     var deleteCandidate by remember { mutableStateOf<SessionSummary?>(null) }
+    var renameCandidate by remember { mutableStateOf<SessionSummary?>(null) }
+    val capabilities by repo.capabilities.collectAsState()
+    val askForName: ((SessionSummary) -> Unit)? = if ("rename" in capabilities) ({ renameCandidate = it }) else null
 
     val isSearching by remember { derivedStateOf { searchQuery.isNotBlank() } }
     // Whoever waits for an answer comes first; the others keep their order
@@ -615,7 +621,8 @@ fun SessionsScreen(
                                     session = session,
                                     isUnread = session.id in unreadSessionIds,
                                     onClick = { onOpenSession(session) },
-                                    onLongClick = { deleteCandidate = session },
+                                    onRename = askForName,
+                                    onDelete = { deleteCandidate = it },
                                 )
                             }
                         } else {
@@ -633,7 +640,8 @@ fun SessionsScreen(
                                         session = session,
                                         isUnread = session.id in unreadSessionIds,
                                         onClick = { onOpenSession(session) },
-                                        onLongClick = { deleteCandidate = session },
+                                        onRename = askForName,
+                                        onDelete = { deleteCandidate = it },
                                     )
                                 }
                             }
@@ -688,7 +696,8 @@ fun SessionsScreen(
                                         session = session,
                                         isUnread = session.id in unreadSessionIds,
                                         onClick = { onOpenSession(session) },
-                                        onLongClick = { deleteCandidate = session },
+                                        onRename = askForName,
+                                        onDelete = { deleteCandidate = it },
                                     )
                                 }
                             }
@@ -782,6 +791,14 @@ fun SessionsScreen(
                 startQuickSession()
             },
             onDismiss = { showNewOptionsSheet = false },
+        )
+    }
+
+    renameCandidate?.let { target ->
+        RenameDialog(
+            title = target.title,
+            rename = { repo.renameSession(target.id, it) },
+            onDismiss = { renameCandidate = null },
         )
     }
 
@@ -1311,11 +1328,60 @@ private fun DeviceRow(
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun CleanSessionRow(
     session: SessionSummary,
     isUnread: Boolean = false,
+    onClick: () -> Unit,
+    onRename: ((SessionSummary) -> Unit)?,
+    onDelete: (SessionSummary) -> Unit,
+) {
+    var isMenuOpen by remember { mutableStateOf(false) }
+    Box {
+        SessionRowContent(session, isUnread, onClick = onClick, onLongClick = { isMenuOpen = true })
+        // Below the row and not over its title, which tells what the menu is about
+        Box(modifier = Modifier.align(Alignment.BottomStart).padding(start = 20.dp)) {
+            SessionMenu(
+                isOpen = isMenuOpen,
+                onRename = onRename?.let { { it(session) } },
+                onDelete = { onDelete(session) },
+                onDismiss = { isMenuOpen = false },
+            )
+        }
+    }
+}
+
+@Composable
+private fun SessionMenu(isOpen: Boolean, onRename: (() -> Unit)?, onDelete: () -> Unit, onDismiss: () -> Unit) {
+    val palette = LocalGrawdPalette.current
+    val s = LocalStrings.current
+    DropdownMenu(expanded = isOpen, onDismissRequest = onDismiss, containerColor = palette.surface, shape = RoundedCornerShape(18.dp)) {
+        if (onRename != null) {
+            DropdownMenuItem(
+                text = { Text(s.rename, color = palette.textPrimary) },
+                leadingIcon = { Icon(Icons.Rounded.Edit, contentDescription = null, tint = palette.textSecondary) },
+                onClick = {
+                    onDismiss()
+                    onRename()
+                },
+            )
+        }
+        DropdownMenuItem(
+            text = { Text(s.delete, color = palette.rose) },
+            leadingIcon = { Icon(Icons.Rounded.Delete, contentDescription = null, tint = palette.rose) },
+            onClick = {
+                onDismiss()
+                onDelete()
+            },
+        )
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun SessionRowContent(
+    session: SessionSummary,
+    isUnread: Boolean,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
 ) {
@@ -1341,7 +1407,7 @@ private fun CleanSessionRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+            .combinedClickable(onClick = onClick, onLongClickLabel = s.sessionActions, onLongClick = onLongClick)
             .padding(horizontal = 20.dp, vertical = 13.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(14.dp),

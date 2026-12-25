@@ -3,11 +3,12 @@ import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { BoundedMap } from './bounded-map.js';
 import { isDatabaseBusy } from './errors.js';
+import { isConversationId } from './ids.js';
 
 const MAX_CACHED_RESULTS = 128;
 // On Windows an open handle keeps the file from being replaced or deleted, so an unused one is not kept for long
 const IDLE_CLOSE_MS = 60_000;
-const STEP_COUNT_BUSY_TIMEOUT_MS = 20;
+const CONVERSATION_BUSY_TIMEOUT_MS = 20;
 
 /**
  * Read-only access to agy's conversation database over one lasting connection. Results are reused until
@@ -108,17 +109,104 @@ export class ConversationDb {
 }
 
 /**
- * How many steps a conversation has according to the database that agy keeps for it, or null when that has none. Only
- * ever reads. `isInUse` tells whether there is a write-ahead log: without one, SQLite would create it even for reading
- * and leave it behind in agy's folder, unless the file is declared immutable.
+ * Opens the database that agy keeps for one conversation, only for reading. `isInUse` tells whether there is a write-ahead
+ * log: without one, SQLite would create it even for reading and leave it behind in agy's folder, unless the file is
+ * declared immutable.
  */
-export function readStepCount(filePath, { isInUse }) {
+function openForReading(filePath, isInUse) {
   const url = pathToFileURL(filePath);
   if (!isInUse) url.searchParams.set('immutable', '1');
-  const db = new DatabaseSync(url, { readOnly: true, timeout: STEP_COUNT_BUSY_TIMEOUT_MS });
+  return new DatabaseSync(url, { readOnly: true, timeout: CONVERSATION_BUSY_TIMEOUT_MS });
+}
+
+/** How many steps a conversation has according to its own database, or null when that has none. */
+export function readStepCount(filePath, { isInUse }) {
+  const db = openForReading(filePath, isInUse);
   try {
     const last = db.prepare('SELECT MAX(idx) AS last FROM steps').get()?.last;
     return Number.isInteger(last) ? last + 1 : null;
+  } finally {
+    db.close();
+  }
+}
+
+/** The fields of a protobuf message: number -> its last value, a number or bytes. Throws when it is none. */
+function readFields(bytes) {
+  const fields = new Map();
+  let at = 0;
+  const take = (length) => {
+    if (at + length > bytes.length) throw new RangeError('The message is cut off');
+    at += length;
+    return bytes.subarray(at - length, at);
+  };
+  const varint = () => {
+    let value = 0;
+    for (let i = 0; i < 10; i++) {
+      const [byte] = take(1);
+      value += (byte & 0x7f) * 128 ** i;
+      if (byte < 0x80) return value;
+    }
+    throw new RangeError('The number is too long');
+  };
+  while (at < bytes.length) {
+    const tag = varint();
+    const [number, type] = [Math.floor(tag / 8), tag % 8];
+    if (type === 0) fields.set(number, varint());
+    else if (type === 1) take(8);
+    else if (type === 2) fields.set(number, take(varint()));
+    else if (type === 5) take(4);
+    else throw new RangeError(`Unknown wire type ${type}`);
+  }
+  return fields;
+}
+
+const MAX_INT32 = 0x7fffffff;
+
+/** `conversationId` is '' when agy has written something that is not understood here. */
+function parseReference(data) {
+  try {
+    const fields = readFields(data);
+    const conversationId = Buffer.from(fields.get(6)).toString('utf8');
+    const lastStep = fields.get(2) ?? 0; // Protobuf leaves zeros out
+    if (isConversationId(conversationId)) return { conversationId, lastStep: lastStep > MAX_INT32 ? -1 : lastStep };
+  } catch {
+    // Below
+  }
+  return { conversationId: '', lastStep: -1 };
+}
+
+/** When the conversation was created, in epoch milliseconds, or null. */
+function parseCreatedAt(data) {
+  try {
+    const time = readFields(readFields(data).get(2));
+    return time.get(1) * 1000 + Math.floor((time.get(2) ?? 0) / 1e6) || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Where a conversation comes from: its number of steps, when it was created, and `references`, one for every rewind and
+ * every fork that led to it, oldest first. Each names a conversation and the last step that was kept of it. That of a
+ * rewind names the conversation itself; a fork also has all references of the conversation that it was made from.
+ */
+export function readOrigin(filePath, { isInUse }) {
+  const db = openForReading(filePath, isInUse);
+  const rows = (sql) => {
+    try {
+      return db.prepare(sql).all();
+    } catch (err) {
+      if (isDatabaseBusy(err)) throw err;
+      return []; // Older versions of agy do not have every table
+    }
+  };
+  try {
+    const last = rows('SELECT MAX(idx) AS last FROM steps')[0]?.last;
+    return {
+      stepCount: Number.isInteger(last) ? last + 1 : null,
+      createdAt: parseCreatedAt(rows('SELECT data FROM trajectory_metadata_blob LIMIT 1')[0]?.data),
+      references: rows('SELECT data FROM parent_references ORDER BY idx').map(({ data }) => parseReference(data)),
+    };
   } finally {
     db.close();
   }

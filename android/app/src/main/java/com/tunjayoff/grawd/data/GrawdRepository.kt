@@ -74,6 +74,8 @@ data class ActiveChatState(
     val queuedMessages: List<QueuedMessageItem> = emptyList(),
     val pendingQuestion: PendingQuestion? = null,
     val terminalState: String = "none",
+    val forkedFrom: ForkedFrom? = null,
+    val actions: SessionActions = SessionActions(),
     val isArchived: Boolean = false,
     val error: String? = null,
 ) {
@@ -146,6 +148,17 @@ class GrawdRepository(
 
     private val _commands = MutableStateFlow<List<SlashCommandInfo>>(emptyList())
     val commands: StateFlow<List<SlashCommandInfo>> = _commands.asStateFlow()
+
+    /** What the workstation can do that older ones cannot. */
+    private val _capabilities = MutableStateFlow<Set<String>>(emptySet())
+    val capabilities: StateFlow<Set<String>> = _capabilities.asStateFlow()
+
+    /** The messages that sessions are being forked at. */
+    private val _forkingMessageIds = MutableStateFlow<Set<String>>(emptySet())
+    val forkingMessageIds: StateFlow<Set<String>> = _forkingMessageIds.asStateFlow()
+
+    /** The ids of forks whose answer got lost: asked for again, they must not become second ones. */
+    private val forkClientIds = ConcurrentHashMap<String, String>()
 
     private val _pendingPermissions = MutableStateFlow<List<PermissionRequest>>(emptyList())
     val pendingPermissions: StateFlow<List<PermissionRequest>> = _pendingPermissions.asStateFlow()
@@ -362,6 +375,8 @@ class GrawdRepository(
         _workspaces.value = emptyList()
         _models.value = emptyList()
         _commands.value = emptyList()
+        _capabilities.value = emptySet()
+        forkClientIds.clear()
         _customizations.value = CustomizationsSummary()
         _usage.value = UsageResponse()
         _pendingPermissions.value = emptyList()
@@ -394,6 +409,7 @@ class GrawdRepository(
         if (status.models.isNotEmpty()) _models.value = status.models
         _customizations.value = status.customizations
         if (status.commands.isNotEmpty()) _commands.value = status.commands
+        _capabilities.value = status.capabilities.toSet()
         _pendingPermissions.value = status.pendingPermissions
         _connectionState.value = ConnectionState.Connected(machineName, endpoint, transport)
 
@@ -673,6 +689,7 @@ class GrawdRepository(
                 if (status.models.isNotEmpty()) _models.value = status.models
                 _customizations.value = status.customizations
                 if (status.commands.isNotEmpty()) _commands.value = status.commands
+                _capabilities.value = status.capabilities.toSet()
                 mergePermissions(knownPermissions, status.pendingPermissions)
             } catch (_: Exception) {
             } finally {
@@ -734,6 +751,8 @@ class GrawdRepository(
                 queuedMessages = live?.queuedMessages.orEmpty(),
                 pendingQuestion = live?.pendingQuestion,
                 terminalState = summary?.terminalState ?: cached.meta.terminalState,
+                forkedFrom = cached.forkedFrom,
+                actions = cached.actions,
                 isArchived = summary?.let { !it.isActive } ?: (!cached.meta.isActive && live?.running != true),
             )
         } else {
@@ -914,6 +933,8 @@ class GrawdRepository(
                 // An event that overtook this response is the newer information
                 pendingQuestion = if (prev.pendingQuestion != knownChat?.pendingQuestion) prev.pendingQuestion else live?.pendingQuestion,
                 terminalState = detail.meta.terminalState,
+                forkedFrom = detail.forkedFrom,
+                actions = detail.actions,
                 isArchived = !detail.meta.isActive && live?.running != true,
                 error = error,
             )
@@ -945,6 +966,66 @@ class GrawdRepository(
             }
         }
     }
+
+    /**
+     * Loads everything from the message [messageId] on, however far away it is. Returns whether the open chat contains
+     * it then.
+     */
+    suspend fun loadMessagesUntil(sessionId: String, messageId: String): Boolean {
+        repeat(MAX_JUMP_REQUESTS) {
+            // A page that the user is scrolling to may be on its way
+            val chat = activeChat.first { it?.sessionId != sessionId || it.earlier.status != EarlierMessages.Status.LOADING }
+            if (chat == null || chat.sessionId != sessionId) return false
+            if (chat.contains(messageId)) return true
+            val before = chat.oldestMessageId ?: return false
+            if (!chat.hasMoreEarlier) return false
+            updateChat(sessionId) { it.withEarlierStatus(EarlierMessages.Status.LOADING) }
+            var page: EarlierMessagesResponse? = null
+            try {
+                page = api.getEarlierMessages(sessionId, before, until = messageId)
+            } finally {
+                updateChat(sessionId) {
+                    page?.let { loaded -> it.withEarlierPage(before, loaded) } ?: it.withEarlierStatus(EarlierMessages.Status.IDLE)
+                }
+            }
+        }
+        return activeChat.value?.takeIf { it.sessionId == sessionId }?.contains(messageId) == true
+    }
+
+    suspend fun searchMessages(sessionId: String, query: String): ChatMatchesResponse = api.searchMessages(sessionId, query)
+
+    /** Gives the session another name, and shows it at once wherever the session is named. */
+    suspend fun renameSession(sessionId: String, title: String): RenameResponse {
+        val renamed = api.renameSession(sessionId, title)
+        _sessions.update { list -> list.map { if (it.id == sessionId) it.copy(title = renamed.title) else it } }
+        updateChat(sessionId) { it.copy(title = renamed.title) }
+        synchronized(chatLock) {
+            sessionCache.update(sessionId) { CachedSession(it.detail.copy(meta = it.detail.meta.copy(title = renamed.title)), etag = null) }
+        }
+        refreshSessions()
+        return renamed
+    }
+
+    /** Opens nothing by itself: whoever asked for it may be somewhere else by now. Null while that is already going on. */
+    suspend fun forkSession(sessionId: String, messageId: String): ForkResponse? {
+        if (messageId in _forkingMessageIds.getAndUpdate { it + messageId }) return null
+        val key = "$sessionId $messageId"
+        val clientId = forkClientIds.getOrPut(key) { UUID.randomUUID().toString() }
+        try {
+            val fork = api.forkSession(sessionId, messageId, clientId)
+            forkClientIds.remove(key)
+            refreshSessions()
+            return fork
+        } catch (e: ApiException) {
+            if (e.statusCode < HTTP_SERVER_ERROR) forkClientIds.remove(key)
+            throw e
+        } finally {
+            _forkingMessageIds.update { it - messageId }
+        }
+    }
+
+    /** For what the screen has asked for itself. */
+    fun showError(sessionId: String, e: Throwable) = updateChat(sessionId) { it.copy(error = explain(e)) }
 
     /** Applies [change] to the open chat and keeps what is cached for it up to date. */
     private fun updateTranscript(sessionId: String, change: (ActiveChatState) -> ActiveChatState) {
@@ -1569,6 +1650,9 @@ class GrawdRepository(
     }
 
     companion object {
+        /** So far that nobody is going to read it all, and a workstation that sends nonsense cannot keep the phone busy. */
+        private const val MAX_JUMP_REQUESTS = 24
+
         /** Two bytes each at most, so this is up to 32 MB of transcripts. */
         private const val MAX_CACHED_CHARS = 16L * 1024 * 1024
 

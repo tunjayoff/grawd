@@ -326,11 +326,15 @@ class MainActivity : ComponentActivity() {
                                         repo = repo,
                                         deferMessageList = isChatEntering,
                                         onBack = { navigateBackFromChat() },
-                                        onOpenSubagent = { subId ->
-                                            repo.activeChat.value?.sessionId?.let { cur ->
-                                                parentSessionStack = parentSessionStack + cur
+                                        onOpenRelated = { id ->
+                                            if (parentSessionStack.lastOrNull() == id) {
+                                                navigateBackFromChat() // A fork that was opened from there
+                                            } else {
+                                                repo.activeChat.value?.sessionId?.let { cur ->
+                                                    parentSessionStack = parentSessionStack + cur
+                                                }
+                                                repo.openSession(id)
                                             }
-                                            repo.openSession(subId)
                                         },
                                     )
                                 }

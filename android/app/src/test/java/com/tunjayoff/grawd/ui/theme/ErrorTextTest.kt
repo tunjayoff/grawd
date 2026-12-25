@@ -29,6 +29,16 @@ class ErrorTextTest {
     }
 
     @Test
+    fun `renaming and forking explain themselves in both languages`() {
+        val codes = listOf("title_empty", "session_missing", "session_running", "fork_not_supported", "fork_target_gone", "fork_mismatch")
+        val texts = codes.map { TurkishStrings.errorText(ApiException(409, "English", it)) }
+        assertEquals(codes.size, (texts - "English").distinct().size)
+        assertEquals("Bu mesaj artık oturumda yok.", texts[4])
+        assertEquals("‘A’ oturumundan dallandı" to "Forked from ‘A’", TurkishStrings.forkedFrom("A") to EnglishStrings.forkedFrom("A"))
+        assertEquals("Forked from another session", EnglishStrings.forkedFrom(" "))
+    }
+
+    @Test
     fun `a translation keeps the details`() {
         val folder = ApiException(400, "Folder not found: /a", "folder_not_found", buildJsonObject { put("path", "/a") })
         assertEquals("Klasör bulunamadı: /a", TurkishStrings.errorText(folder))

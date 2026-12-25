@@ -291,11 +291,18 @@ internal enum class SheetCommand(val command: String) {
     TASKS("/tasks"),
     AGENTS("/agents"),
     ARTIFACT("/artifact"),
+    RENAME("/rename"),
 }
 
 /** Only the command on its own: with an argument, like "/model <id>", it is up to agy. */
 internal fun sheetCommand(text: String): SheetCommand? =
     SheetCommand.entries.firstOrNull { it.command.equals(text.trim(), ignoreCase = true) }
+
+/** The new name in "/rename <name>", or null if this is something else. A prompt that goes on in further lines is. */
+internal fun renameCommand(text: String): String? =
+    RENAME_COMMAND.matchEntire(text.trim())?.groupValues?.get(1)
+
+private val RENAME_COMMAND = Regex("""/rename[ \t]+(\S.*)""", RegexOption.IGNORE_CASE)
 
 /** Commands that begin with the query first, then those that contain it, then those that only mention it. */
 internal fun matchCommands(query: String, commands: List<SlashCommandInfo>): List<SlashCommandInfo> {
@@ -494,6 +501,8 @@ internal fun ChatComposer(
     onStop: () -> Unit,
     onSend: (text: String, images: List<ImageAttachmentPayload>, clientId: String?) -> Unit,
     onOpenSheet: ((SheetCommand) -> Unit)? = null,
+    /** Null when the workstation cannot rename the session. Then it gets the command like any other. */
+    onRename: ((String) -> Unit)? = null,
     searchFiles: (suspend (query: String) -> List<WorkspaceFile>?)? = null,
 ) {
     val palette = LocalGrawdPalette.current
@@ -747,8 +756,13 @@ internal fun ChatComposer(
                                 val images = draft.images
                                 val clientId = draft.clientIdFor(text, images)
                                 val sheet = if (images.isEmpty()) sheetCommand(text) else null
+                                val newName = if (images.isEmpty()) renameCommand(text) else null
                                 draft.clear()
-                                if (sheet != null && onOpenSheet != null) onOpenSheet(sheet) else onSend(text, images, clientId)
+                                when {
+                                    sheet != null && onOpenSheet != null -> onOpenSheet(sheet)
+                                    newName != null && onRename != null -> onRename(newName)
+                                    else -> onSend(text, images, clientId)
+                                }
                             },
                         contentAlignment = Alignment.Center,
                     ) {

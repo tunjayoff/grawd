@@ -82,6 +82,45 @@ class LiveUpdateTest {
     }
 
     @Test
+    fun `a page that reaches back to a match joins what is there`() {
+        val chat = ActiveChatState("s", messages = window("8", "9"), hasEarlierMessages = true)
+            .withEarlierPage("8", EarlierMessagesResponse(window("6", "7"), hasEarlierMessages = true))
+        assertTrue(listOf("6", "9").all(chat::contains))
+        assertFalse(chat.contains("2"))
+        val part = chat.withEarlierPage("6", EarlierMessagesResponse(window("4", "5"), hasEarlierMessages = true, truncated = true))
+        val whole = part.withEarlierPage("4", EarlierMessagesResponse(window("1", "2", "3")))
+        assertEquals((1..9).map { "$it" }, whole.ids())
+        assertTrue(whole.contains("2"))
+        assertFalse(whole.hasMoreEarlier)
+    }
+
+    @Test
+    fun `where a fork comes from and what can be done survive updates that do not mention them`() {
+        val json = ApiClient().json
+        val parent = ForkedFrom("p", "Parent", exists = true)
+        val chat = ActiveChatState("s", forkedFrom = parent, actions = SessionActions(fork = true, rename = "grawd"))
+        for (update in listOf("{}", """{"forkedFrom":null,"actions":null}""")) {
+            val next = chat.withTranscript(json.decodeFromString(update), 2, window("1"))
+            assertEquals(update, parent to chat.actions, next.forkedFrom to next.actions)
+        }
+        // A terminal has been opened meanwhile
+        val opened = json.decodeFromString<TranscriptUpdate>("""{"actions":{"fork":true,"rename":"agy","rewind":"terminal"}}""")
+        assertEquals("agy", chat.withTranscript(opened, 2, window("1")).actions.rename)
+        assertEquals(parent, SessionDetailResponse(meta = SessionSummary()).withTranscriptOf(chat).forkedFrom)
+    }
+
+    @Test
+    fun `an older workstation offers nothing new, a newer one may say more`() {
+        val json = ApiClient().json
+        val old = json.decodeFromString<SessionDetailResponse>("""{"meta":{"id":"s"}}""")
+        assertEquals(SessionActions() to null, old.actions to old.forkedFrom)
+        assertFalse(old.actions.canRename)
+        assertTrue(json.decodeFromString<StatusResponse>("""{"ok":true}""").capabilities.isEmpty())
+        assertFalse(json.decodeFromString<SessionActions>("""{"fork":true,"rename":"none"}""").canRename)
+        assertFalse(json.decodeFromString<SessionActions>("""{"rename":"somewhere else"}""").canRename)
+    }
+
+    @Test
     fun `messages that a rewind has taken back are gone`() {
         val update = TranscriptUpdate(hasEarlierMessages = true)
         val chat = ActiveChatState("s", messages = window("4", "5", "6", "7"), hasEarlierMessages = true)

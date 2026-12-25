@@ -13,7 +13,7 @@ function toAgentError(error) {
   if (/authentication required/i.test(message)) {
     return new HttpError(502, 'agy is signed out. Run agy on the PC and sign in.', { code: 'agent_signed_out' });
   }
-  return new Error(message);
+  return Object.assign(new Error(message), { rpcCode: error.code });
 }
 
 /** One `agy acp` child process speaking newline-delimited JSON-RPC over stdio. */

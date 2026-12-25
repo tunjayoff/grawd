@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 
 const CHUNK_BYTES = 1024 * 1024;
+const LINE_BYTES = 64 * 1024;
 const NEWLINE = 0x0a;
 
 function readFully(fd, position, length) {
@@ -59,6 +60,20 @@ export function isLineStart(filePath, offset) {
   }
 }
 
+/** The line that starts at the position `offset`, whether or not it has been finished yet. */
+export function readLineAt(filePath, offset) {
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    for (let length = LINE_BYTES; ; length *= 4) {
+      const data = readFully(fd, offset, length);
+      const newlineAt = data.indexOf(NEWLINE);
+      if (newlineAt >= 0 || data.length < length) return data.toString('utf8', 0, newlineAt < 0 ? data.length : newlineAt);
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 /** Remembers its position in an append-only JSONL file so each call only parses newly completed lines. */
 export class JsonlFollower {
   #offset = 0;
@@ -75,9 +90,9 @@ export class JsonlFollower {
 
   /**
    * Calls `onLine(line, offset)` for each new line. `onRestart` precedes any read that begins at the top of the file:
-   * the first one, or after a replacement.
+   * the first one, or after a replacement. Stops after about `maxBytes`, and returns whether there is more to read.
    */
-  readNewLines({ onLine, onRestart }) {
+  readNewLines({ onLine, onRestart, maxBytes = Infinity }) {
     const fd = fs.openSync(this.filePath, 'r');
     try {
       const { ino, size } = fs.fstatSync(fd);
@@ -102,8 +117,12 @@ export class JsonlFollower {
           newlineAt = data.indexOf(NEWLINE, lineStart);
         }
         carry = data.subarray(lineStart);
+        // Only where a line has ended: the next call begins at the start of one
+        const done = position - carry.length - this.#offset;
+        if (done >= maxBytes) break;
       }
       this.#offset = position - carry.length;
+      return position < size;
     } finally {
       fs.closeSync(fd);
     }

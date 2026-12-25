@@ -2,16 +2,19 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { BoundedMap } from './bounded-map.js';
-import { AGY_BRAIN_DIR, AGY_CONVERSATIONS_DIR, AGY_DB_PATH } from './config.js';
+import { AGY_BRAIN_DIR, AGY_DB_PATH } from './config.js';
 import { ConversationDb, readStepCount } from './conversation-db.js';
 import { isDatabaseBusy } from './errors.js';
-import { JsonlFollower, JsonlTail, isLineStart, readLinesBefore } from './jsonl-reader.js';
+import { JsonlFollower, JsonlTail, isLineStart, readLineAt, readLinesBefore } from './jsonl-reader.js';
+import { conversationFiles, countSteps, forgetLineage, readLineage } from './lineage.js';
 import { planFromToolCall } from './plan.js';
 import { fileUriToPath } from './platform.js';
 
 // SQLite waits synchronously, so this is also how long one locked query may stall the whole daemon
 const DB_BUSY_TIMEOUT_MS = 1000;
 const WATCHER_BUSY_TIMEOUT_MS = 100;
+
+const nextTurn = () => new Promise((resolve) => { setImmediate(resolve); });
 
 const conversationDb = new ConversationDb(AGY_DB_PATH);
 
@@ -43,6 +46,13 @@ let isAbandoned = () => false;
  */
 export function setAbandonedCheck(check) {
   isAbandoned = check;
+}
+
+let localTitles = { settle: () => '', search: () => [] };
+
+/** Sets the `LocalTitles` that take the place of those in agy's database. */
+export function setLocalTitles(titles) {
+  localTitles = titles;
 }
 
 function quietMs(row) {
@@ -110,7 +120,9 @@ function formatSessionRow(row, liveMap, terminalMap, unarchivedSet = null, pendi
   const cwd = parseWorkspaceUri(row.workspace_uris);
   const live = liveMap?.get(row.conversation_id) || null;
   const term = terminalMap?.get(row.conversation_id) || null;
-  const title = (row.title && row.title.trim())
+  const agyTitle = (row.title || '').trim();
+  const title = localTitles.settle(row.conversation_id, agyTitle)
+    || agyTitle
     || live?.title
     || (row.preview && row.preview.trim().slice(0, 80))
     || 'Untitled session';
@@ -174,14 +186,39 @@ const SEARCH_SQL = `
   LIMIT ?
 `;
 
-/** Most pages need only the newest conversations, so older ones are fetched in growing batches on demand. */
+/** The conversations that the phone has given a title with all of `terms`, newest first. agy's index does not know it. */
+function findRenamedRows(terms) {
+  const rows = localTitles.search(terms)
+    .flatMap((id) => conversationDb.all(META_SQL, [id], DB_BUSY_TIMEOUT_MS) ?? [])
+    .filter((row) => !row.parent_conversation_id);
+  return rows.sort((a, b) => compareAge(b, a));
+}
+
+/** Orders like SQLite does. */
+function compareAge(a, b) {
+  const [older, newer] = [a, b].map((row) => String(row.last_modified_time ?? ''));
+  return older === newer ? 0 : older < newer ? -1 : 1;
+}
+
 function* iterateConversationRows(query) {
   const trimmed = query.trim();
   const terms = trimmed.replace(/["'*]/g, ' ').split(/\s+/).filter(Boolean);
   if (trimmed && terms.length === 0) return;
-  const searching = trimmed.length >= MIN_SEARCH_CHARS;
-  const sql = searching ? SEARCH_SQL : LIST_SQL;
-  const params = searching ? [terms.map((t) => `"${t}"*`).join(' ')] : [];
+  if (trimmed.length < MIN_SEARCH_CHARS) {
+    yield* iterateRows(LIST_SQL, []);
+    return;
+  }
+  const renamed = findRenamedRows(terms);
+  const sent = new Set(renamed.map((row) => row.conversation_id));
+  for (const row of iterateRows(SEARCH_SQL, [terms.map((t) => `"${t}"*`).join(' ')])) {
+    while (renamed.length > 0 && compareAge(renamed[0], row) >= 0) yield renamed.shift();
+    if (!sent.has(row.conversation_id)) yield row;
+  }
+  yield* renamed;
+}
+
+/** Most pages need only the newest conversations, so older ones are fetched in growing batches on demand. */
+function* iterateRows(sql, params) {
   let sent = 0;
   for (let limit = FIRST_ROW_BATCH; ; limit *= 4) {
     const rows = conversationDb.all(sql, [...params, limit], DB_BUSY_TIMEOUT_MS) || [];
@@ -240,13 +277,21 @@ export function getConversationMeta(
 ) {
   const row = conversationDb.all(META_SQL, [conversationId], busyTimeoutMs)?.[0];
   if (!row) return null;
-  const formatted = formatSessionRow(row, liveMap, terminalMap, unarchivedSet);
-  if (!row.title?.trim() && row.parent_conversation_id) {
+  const formatted = {
+    ...formatSessionRow(row, liveMap, terminalMap, unarchivedSet), isSubagent: Boolean(row.parent_conversation_id),
+  };
+  if (!row.title?.trim() && row.parent_conversation_id && !localTitles.settle(conversationId, '')) {
     const roleMap = getTranscriptIndex(row.parent_conversation_id).subagentRoles;
     const resolved = roleMap.get(conversationId) || row.agent_name || formatted.title;
     return { ...formatted, title: resolved };
   }
   return formatted;
+}
+
+/** The title that agy itself has for a conversation, or null when it does not know the conversation. */
+export function getAgyTitle(conversationId) {
+  const row = conversationDb.all(META_SQL, [conversationId], DB_BUSY_TIMEOUT_MS)?.[0];
+  return row ? (row.title || '').trim() : null;
 }
 
 function readFirstPromptSnippet(conversationId) {
@@ -304,6 +349,9 @@ const transcriptIndexes = new BoundedMap(32); // conversationId -> TranscriptInd
 
 // The replies to tools that are called together arrive in any order, so an index can be ahead by as many as those
 const MAX_STEPS_AHEAD = 40;
+const LATE_STEP_MS = 60_000; // Steps are not always written in the order of their times
+const LANDMARK_BYTES = 256 * 1024;
+const INDEX_CHUNK_BYTES = 1024 * 1024;
 
 /**
  * Facts that need the whole transcript, not only its visible tail. Transcripts reach tens of megabytes,
@@ -315,7 +363,8 @@ class TranscriptIndex {
   #timers = new Map(); // task -> what ends it, for tasks of the `schedule` tool
   #tools = new BoundedMap(256); // step index of the reply -> the tool call it answers
   #pendingRoles = [];
-  #cuts = []; // Rewinds: { offset, from, to, isResumed, previousStep }, see #recordPosition and endAt
+  #cuts = []; // Rewinds: { offset, at, from, to, isResumed, previousStep }, see #recordPosition and endAt
+  #landmarks = []; // { offset, at } of a step every now and then
   #lastStep = -1; // The highest step index of the conversation as it is now
   comparedWith = ''; // The files that noticeRewind has looked at last
 
@@ -325,14 +374,28 @@ class TranscriptIndex {
   }
 
   refresh() {
+    this.#read();
+    return this;
+  }
+
+  /** The same without keeping everybody else waiting: a long transcript that is new here takes a while. */
+  async refreshInSteps() {
+    while (this.#read(INDEX_CHUNK_BYTES)) await nextTurn();
+    return this;
+  }
+
+  /** Returns whether there is more to read. */
+  #read(maxBytes) {
     try {
-      this.#follower.readNewLines({
+      return this.#follower.readNewLines({
+        maxBytes,
         onRestart: () => {
           this.#tasks.clear();
           this.#timers.clear();
           this.#tools.clear();
           this.#pendingRoles = [];
           this.#cuts = [];
+          this.#landmarks = [];
           this.#lastStep = -1;
           this.comparedWith = '';
           this.subagentRoles.clear();
@@ -350,9 +413,8 @@ class TranscriptIndex {
         },
       });
     } catch {
-      // A missing or unreadable transcript simply has nothing to report yet
+      return false; // A missing or unreadable transcript simply has nothing to report yet
     }
-    return this;
   }
 
   listTasks() {
@@ -378,11 +440,16 @@ class TranscriptIndex {
     return cut?.previousStep === undefined ? '' : `${cut.offset}:${cut.from}`;
   }
 
-  /** Whether a rewind has taken this step back since it was written. */
-  isRewound({ offset, stepIndex }) {
+  /** Whether a rewind has taken this step back since it was written, until the time `asOf`. */
+  isRewound({ offset, stepIndex }, asOf = Infinity) {
     return this.#cuts.some((cut) => (
-      offset < cut.offset && stepIndex >= cut.from && (!cut.isResumed || stepIndex <= cut.to)
+      offset < cut.offset && stepIndex >= cut.from && (!cut.isResumed || stepIndex <= cut.to) && !(cut.at > asOf)
     ));
+  }
+
+  /** A position in the file from which on everything was written after `asOf`. */
+  endAsOf(asOf) {
+    return this.#landmarks.find(({ at }) => at > asOf + LATE_STEP_MS)?.offset ?? this.position;
   }
 
   /**
@@ -393,12 +460,14 @@ class TranscriptIndex {
   #recordPosition(step, offset) {
     const index = step.step_index;
     if (!Number.isInteger(index)) return;
+    const at = Date.parse(step.created_at);
+    if (at && offset - (this.#landmarks.at(-1)?.offset ?? 0) >= LANDMARK_BYTES) this.#landmarks.push({ offset, at });
     for (const cut of this.#cuts) {
       if (index > cut.to + MAX_STEPS_AHEAD) cut.isResumed = true;
       else cut.to = Math.max(cut.to, index);
     }
     if (step.type === 'USER_INPUT' && index <= this.#lastStep) {
-      this.#cuts.push({ offset, from: index, to: index, isResumed: false });
+      this.#cuts.push({ offset, at, from: index, to: index, isResumed: false });
       this.#lastStep = index;
     } else {
       this.#lastStep = Math.max(this.#lastStep, index);
@@ -415,7 +484,8 @@ class TranscriptIndex {
       this.#lastStep = this.#cuts.pop().previousStep;
     }
     if (stepCount > this.#lastStep) return;
-    this.#cuts.push({ offset: this.position, from: stepCount, to: stepCount - 1, isResumed: false, previousStep: this.#lastStep });
+    // How long ago is unknown, but whoever has forked the conversation since has only the steps that were left
+    this.#cuts.push({ offset: this.position, at: Infinity, from: stepCount, to: stepCount - 1, isResumed: false, previousStep: this.#lastStep });
     this.#lastStep = stepCount - 1;
   }
 
@@ -526,11 +596,13 @@ class TranscriptIndex {
   }
 }
 
-function getTranscriptIndex(conversationId) {
+function openTranscriptIndex(conversationId) {
   const index = transcriptIndexes.get(conversationId) || new TranscriptIndex(getTranscriptPath(conversationId));
   transcriptIndexes.set(conversationId, index);
-  return index.refresh();
+  return index;
 }
+
+const getTranscriptIndex = (conversationId) => openTranscriptIndex(conversationId).refresh();
 
 // Long enough for agy to have written the same steps to both files, even on a busy PC
 const REWIND_SETTLE_MS = 2000;
@@ -542,10 +614,9 @@ const REWIND_SETTLE_MS = 2000;
  */
 function noticeRewind(conversationId) {
   let index = transcriptIndexes.get(conversationId);
-  const dbPath = path.join(AGY_CONVERSATIONS_DIR, `${conversationId}.db`);
-  const files = [getTranscriptPath(conversationId), dbPath, `${dbPath}-wal`]
-    .map((filePath) => fs.statSync(filePath, { throwIfNoEntry: false }));
-  const [transcript, db, log] = files;
+  const { dbPath, db, log } = conversationFiles(conversationId);
+  const transcript = fs.statSync(getTranscriptPath(conversationId), { throwIfNoEntry: false });
+  const files = [transcript, db, log];
   const isSettled = files.every((file) => !file || Date.now() - file.mtimeMs >= REWIND_SETTLE_MS);
   if (!transcript || !db || !isSettled) return index?.end ?? '';
   const signature = files.map((file) => (file ? `${file.ino}:${file.size}:${file.mtimeMs}` : '')).join('|');
@@ -857,23 +928,22 @@ function hasTruncatedToolCalls(step) {
   return Array.isArray(step.truncated_fields) && step.truncated_fields.includes('tool_calls');
 }
 
-/** An entry keeps its raw step only while the untruncated text is still to be found. `offset` is its place in the file. */
-function parseTranscriptLine(text, offset) {
-  let step;
-  try {
-    step = JSON.parse(text);
-  } catch {
-    return null; // Partial trailing line while being written
-  }
-  if (!step || typeof step !== 'object') return null;
+/**
+ * An entry keeps its raw step only while the untruncated text is still to be found. `offset` is its place in the file.
+ * `tag` tells the steps of another conversation from those of the fork that has inherited them.
+ */
+function parseTranscriptLine(text, offset, tag = '') {
+  const step = parseStep(text);
+  if (!step) return null;
   // step_index repeats after a rewind; the position in the append-only file never changes or repeats
-  const uid = `step-${step.step_index}-${offset.toString(36)}`;
+  const uid = `step-${step.step_index}${tag}-${offset.toString(36)}`;
   const truncatedText = isTextTruncated(step);
   const fullCallsKey = hasTruncatedToolCalls(step) ? stepKey(step.step_index, step.created_at) : null;
   return {
     uid,
     offset,
     stepIndex: step.step_index,
+    at: Date.parse(step.created_at),
     truncatedStep: truncatedText ? step : null,
     part: truncatedText ? null : digestStep(step, uid),
     fullCallsKey,
@@ -998,25 +1068,79 @@ function getTranscriptEntries(conversationId) {
   return entries;
 }
 
-/** The steps right before the position `end` that no rewind has taken back, and where the part of the file with them starts. */
-function readEntriesBefore(conversationId, end) {
-  const filePath = getTranscriptPath(conversationId);
+/** Whether a step belongs to the conversation that `segment`, one of its `readLineage`, is a part of. */
+function belongsTo({ isInherited, lastStep, asOf }, index, entry) {
+  if (isInherited && (!(entry.stepIndex <= lastStep) || entry.at > asOf)) return false;
+  return !index.isRewound(entry, asOf);
+}
+
+/** The steps of `segment` right before the position `end`, and where the part of the file with them starts. */
+function readEntriesBefore(segment, end) {
+  const { conversationId, tag } = segment;
   const index = getTranscriptIndex(conversationId);
-  const lines = readLinesBefore(filePath, end, { maxBytes: TRANSCRIPT_TAIL_BYTES, maxLines: TRANSCRIPT_TAIL_STEPS });
-  const entries = lines.map(({ text, offset }) => parseTranscriptLine(text, offset))
-    .filter((entry) => entry && !index.isRewound(entry));
+  const lines = readLinesBefore(getTranscriptPath(conversationId), end, { maxBytes: TRANSCRIPT_TAIL_BYTES, maxLines: TRANSCRIPT_TAIL_STEPS });
+  const entries = lines.map(({ text, offset }) => parseTranscriptLine(text, offset, tag))
+    .filter((entry) => entry && belongsTo(segment, index, entry));
   hydrateTruncatedSteps(conversationId, entries, { wholeFile: true });
   return { entries, start: lines[0]?.offset ?? 0 };
 }
 
-/** The last steps of the conversation as it is now, and where the part of the file with them starts. */
+/** The end of the first transcript from `number` on that still exists, as a place to read backwards from; or null. */
+function endOfSegment(lineage, number) {
+  for (let i = number; i < lineage.length; i++) {
+    const { conversationId, asOf } = lineage[i];
+    const size = conversationId && fs.statSync(getTranscriptPath(conversationId), { throwIfNoEntry: false })?.size;
+    if (size) return { number: i, end: Math.min(size, getTranscriptIndex(conversationId).endAsOf(asOf)) };
+  }
+  return null;
+}
+
+/** Up to one page of steps before `place`, and the place to go on from, or null at the beginning of the conversation. */
+function readPageBefore(lineage, { number, end }) {
+  const { entries, start } = readEntriesBefore(lineage[number], end);
+  return { entries, bytes: end - start, next: start > 0 ? { number, end: start } : endOfSegment(lineage, number + 1) };
+}
+
+const inheritedTails = new BoundedMap(12); // conversationId of a fork -> { key, entries, next }
+
+/** The last steps that a fork has inherited. They do not change any more, unless it is rewound or loses its parent. */
+function readInheritedTail(lineage) {
+  const [{ conversationId }, ...ancestors] = lineage;
+  const inodes = ancestors.map((segment) => fs.statSync(getTranscriptPath(segment.conversationId), { throwIfNoEntry: false })?.ino);
+  const key = JSON.stringify([ancestors, inodes]);
+  const known = inheritedTails.get(conversationId);
+  if (known?.key === key) return known;
+  const tail = { key, entries: [], next: endOfSegment(lineage, 1) };
+  // Each of several forks in a row may have added only a few steps
+  for (let bytes = 0; tail.next && tail.entries.length < TRANSCRIPT_TAIL_STEPS && bytes < TRANSCRIPT_TAIL_BYTES;) {
+    const page = readPageBefore(lineage, tail.next);
+    if (page.entries.length > 0) bytes += page.bytes;
+    tail.entries.unshift(...page.entries);
+    tail.next = page.next;
+  }
+  inheritedTails.set(conversationId, tail);
+  return tail;
+}
+
+/** The last steps of the conversation as it is now, and whether there are more before them. */
 function getCurrentEntries(conversationId) {
   const all = getTranscriptEntries(conversationId);
   const index = getTranscriptIndex(conversationId);
+  const lineage = readLineage(conversationId);
   let page = { entries: all.filter((entry) => !index.isRewound(entry)), start: all[0]?.offset ?? 0 };
   // A rewind can take back more than the part of the file that is usually looked at
-  while (page.entries.length === 0 && page.start > 0) page = readEntriesBefore(conversationId, page.start);
-  return page;
+  while (page.entries.length === 0 && page.start > 0) page = readEntriesBefore(lineage[0], page.start);
+  if (page.start > 0) return { entries: page.entries, hasMore: true };
+  if (lineage.length === 1) return { entries: page.entries, hasMore: false };
+  const inherited = readInheritedTail(lineage);
+  const room = Math.max(0, TRANSCRIPT_TAIL_STEPS - page.entries.length);
+  const shown = inherited.entries.slice(Math.max(0, inherited.entries.length - room));
+  return { entries: [...shown, ...page.entries], hasMore: shown.length < inherited.entries.length || inherited.next !== null };
+}
+
+/** The id of the conversation that this one was forked from, '' when agy names it in an unknown way, or null for no fork. */
+export function getForkParent(conversationId) {
+  return readLineage(conversationId)[1]?.conversationId ?? null;
 }
 
 function finishToolCalls(toolCalls) {
@@ -1037,7 +1161,7 @@ function applyToolResult(target, { output, exitCode, status }) {
 
 /** Whether the conversation began before the part of it that `readTranscriptMessages` returns. */
 export function hasEarlierMessages(conversationId) {
-  return getCurrentEntries(conversationId).start > 0;
+  return getCurrentEntries(conversationId).hasMore;
 }
 
 function loadFullToolCalls(filePath, wantedKey, wantedIndex) {
@@ -1123,21 +1247,136 @@ export function readTranscriptMessages(conversationId, { isRunning = null } = {}
   return joinEntries(getCurrentEntries(conversationId).entries, isRunning);
 }
 
+/** Where the message with this id is, or null when the conversation does not contain it (any more). See parseTranscriptLine. */
+function placeOf(lineage, messageId) {
+  const [, tag = '', offset] = String(messageId).match(/^step-[^.]*(\.[0-9a-f]{8})?-([0-9a-z]+)$/) ?? [];
+  const number = lineage.findIndex((segment) => segment.tag === tag);
+  const end = parseInt(offset, 36);
+  if (number < 0 || !Number.isSafeInteger(end)) return null;
+  const filePath = getTranscriptPath(lineage[number].conversationId);
+  return fs.existsSync(filePath) && isLineStart(filePath, end) ? { number, end } : null;
+}
+
 /**
  * The messages right before the one with the id `messageId`, about as many as `readTranscriptMessages` returns.
  * Returns null when the transcript does not contain that message (any more).
  */
 export function readEarlierMessages(conversationId, messageId) {
-  const filePath = getTranscriptPath(conversationId);
-  let end = parseInt(messageId.match(/^step-.*-([0-9a-z]+)$/)?.[1], 36); // See parseTranscriptLine
-  if (!Number.isSafeInteger(end) || !isLineStart(filePath, end)) return null;
+  const lineage = readLineage(conversationId);
+  let place = placeOf(lineage, messageId);
+  if (!place) return null;
   for (;;) {
-    const { entries, start } = readEntriesBefore(conversationId, end);
+    const { entries, next } = readPageBefore(lineage, place);
     const messages = joinEntries(entries, false);
-    end = start;
     // Steps that show nothing must not look like the beginning of the conversation
-    if (messages.length > 0 || end === 0) return { messages, hasEarlierMessages: end > 0 };
+    if (messages.length > 0 || !next) return { messages, hasEarlierMessages: next !== null };
+    place = next;
   }
+}
+
+// What one jump to an older message may cost in memory and on the way to the phone
+const MAX_JUMP_BYTES = 6 * 1024 * 1024;
+
+/**
+ * All messages from the one with the id `untilId` up to the one before `messageId`. When that is too much for one
+ * answer, `truncated` is set, and the next one can go on from there.
+ */
+export async function readMessagesUntil(conversationId, messageId, untilId) {
+  const lineage = readLineage(conversationId);
+  const [from, until] = [placeOf(lineage, messageId), placeOf(lineage, untilId)];
+  if (!from || !until) return null;
+  const isReached = (place) => !place || place.number > until.number || (place.number === until.number && place.end <= until.end);
+  if (isReached(from)) return { ...readEarlierMessages(conversationId, messageId), truncated: false };
+  const pages = [];
+  let bytes = 0;
+  let next = from;
+  while (!isReached(next) && (bytes < MAX_JUMP_BYTES || pages.every((page) => page.length === 0))) {
+    if (pages.length > 0) await nextTurn();
+    const page = readPageBefore(lineage, next);
+    pages.unshift(page.entries);
+    if (page.entries.length > 0) bytes += page.bytes;
+    next = page.next;
+  }
+  return { messages: joinEntries(pages.flat(), false), hasEarlierMessages: next !== null, truncated: !isReached(next) };
+}
+
+/**
+ * The message with this id as a point to fork from: `role`, `text`, `stepIndex` and, with `withTurnEnd`, the number of
+ * steps up to the end of its turn. Null when a rewind has taken it back or the conversation does not have it.
+ */
+export async function findForkPoint(conversationId, messageId, { withTurnEnd = false } = {}) {
+  const lineage = readLineage(conversationId);
+  const place = placeOf(lineage, messageId);
+  if (!place) return null;
+  const segment = lineage[place.number];
+  const entry = parseTranscriptLine(readLineAt(getTranscriptPath(segment.conversationId), place.end), place.end, segment.tag);
+  if (entry?.uid !== messageId || !belongsTo(segment, getTranscriptIndex(segment.conversationId), entry)) return null;
+  hydrateTruncatedSteps(segment.conversationId, [entry], { wholeFile: true });
+  const { stepIndex, part } = entry;
+  if (part?.kind !== 'user' && part?.kind !== 'assistant') return null;
+  let turnEnd = null;
+  if (withTurnEnd) {
+    turnEnd = countSteps(conversationId);
+    const isAfter = ({ number, end }) => number < place.number || (number === place.number && end > place.end);
+    for (let next = endOfSegment(lineage, 0); next && isAfter(next);) {
+      const page = readPageBefore(lineage, next);
+      const prompts = page.entries.filter((step) => step.part?.kind === 'user' && step.stepIndex > stepIndex);
+      if (prompts.length > 0) turnEnd = prompts[0].stepIndex;
+      next = page.next;
+      await nextTurn();
+    }
+  }
+  return { role: part.kind, text: part.text, stepIndex, turnEnd };
+}
+
+/**
+ * The transcripts of a conversation for `searchTranscript`, the newest first. `read(line, offset)` returns what a line
+ * says as `{ id, role, text, createdAt, key }`, or null if it is not part of the conversation as it is now or shows no
+ * text. `key` is only set when agy has cut the text off: then `readFull(line)` finds the rest in the file `fullPath`.
+ */
+export async function openTranscriptsForSearch(conversationId, { isRunning = null } = {}) {
+  if (isRunning === false) noticeRewind(conversationId);
+  const parts = [];
+  for (const segment of readLineage(conversationId)) {
+    const filePath = getTranscriptPath(segment.conversationId);
+    if (!segment.conversationId || !fs.existsSync(filePath)) continue;
+    const index = await openTranscriptIndex(segment.conversationId).refreshInSteps();
+    parts.push({
+      filePath,
+      fullPath: getFullTranscriptPath(segment.conversationId),
+      end: index.endAsOf(segment.asOf),
+      read(line, offset) {
+        const step = parseStep(line);
+        const message = step && textOf(step);
+        if (!message || !belongsTo(segment, index, { offset, stepIndex: step.step_index, at: Date.parse(step.created_at) })) return null;
+        return { id: `step-${step.step_index}${segment.tag}-${offset.toString(36)}`, ...message };
+      },
+      readFull(line) {
+        const step = parseStep(line);
+        return step && { key: stepKey(step.step_index, step.created_at), text: textOf(step)?.text ?? '' };
+      },
+    });
+  }
+  return parts;
+}
+
+function parseStep(line) {
+  try {
+    const step = JSON.parse(line);
+    return step && typeof step === 'object' ? step : null;
+  } catch {
+    return null; // Being written
+  }
+}
+
+/** What the phone shows of a step as text, apart from thoughts and tools. */
+function textOf(step) {
+  const content = typeof step.content === 'string' ? step.content : '';
+  const isUser = step.type === 'USER_INPUT' && step.source === 'USER_EXPLICIT';
+  if (!isUser && step.type !== 'PLANNER_RESPONSE') return null;
+  const text = isUser ? stripUserRequestTags(content) : content.trim();
+  const key = isTextTruncated(step) ? stepKey(step.step_index, step.created_at) : '';
+  return text ? { role: isUser ? 'user' : 'assistant', text, createdAt: step.created_at || '', key } : null;
 }
 
 /** Joins the already parsed steps into fresh message objects; only this cheap part runs on every update. */
@@ -1431,4 +1670,6 @@ export function forgetConversation(conversationId) {
   transcriptIndexes.delete(conversationId);
   transcriptTails.delete(conversationId);
   lastStepErrorCache.delete(conversationId);
+  inheritedTails.delete(conversationId);
+  forgetLineage(conversationId);
 }

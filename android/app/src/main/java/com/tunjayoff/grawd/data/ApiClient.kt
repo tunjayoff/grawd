@@ -65,7 +65,7 @@ private const val HTTP_UNAUTHORIZED = 401
 internal const val HTTP_NOT_FOUND = 404
 private const val HTTP_PARTIAL_CONTENT = 206
 private const val HTTP_RANGE_NOT_SATISFIABLE = 416
-private const val HTTP_SERVER_ERROR = 500
+internal const val HTTP_SERVER_ERROR = 500
 private const val RETRY_DELAY_MS = 450L
 private const val COPY_BLOCK_BYTES = 64 * 1024L
 
@@ -235,9 +235,27 @@ class ApiClient {
         return SessionSnapshot(decode(reply.body), reply.etag)
     }
 
-    /** The messages right before the one with the id [before]. */
-    suspend fun getEarlierMessages(sessionId: String, before: String): EarlierMessagesResponse =
-        get("/api/sessions/$sessionId/earlier?before=${encode(before)}")
+    /** The messages right before the one with the id [before], or all from [until] on. */
+    suspend fun getEarlierMessages(sessionId: String, before: String, until: String? = null): EarlierMessagesResponse {
+        val target = until?.let { "&until=${encode(it)}" }.orEmpty()
+        return get("/api/sessions/$sessionId/earlier?before=${encode(before)}$target")
+    }
+
+    suspend fun searchMessages(sessionId: String, query: String): ChatMatchesResponse =
+        get("/api/sessions/$sessionId/search?q=${encode(query)}&limit=100")
+
+    suspend fun renameSession(sessionId: String, title: String): RenameResponse =
+        post("/api/sessions/$sessionId/rename", buildJsonObject { put("title", title) })
+
+    /** Opens a new session with everything before a message. However often it is sent with the same [clientId], it does so once. */
+    suspend fun forkSession(sessionId: String, messageId: String, clientId: String): ForkResponse {
+        val body = buildJsonObject {
+            put("messageId", messageId)
+            put("position", "before")
+            put("clientId", clientId)
+        }
+        return post("/api/sessions/$sessionId/fork", body)
+    }
 
     /** Files and folders in the working folder of the session that fit what is being typed. */
     suspend fun searchFiles(sessionId: String, query: String): WorkspaceFilesResponse =

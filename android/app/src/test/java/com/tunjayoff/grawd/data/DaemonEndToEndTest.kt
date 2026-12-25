@@ -25,7 +25,7 @@ import java.io.IOException
 @Config(application = Application::class)
 class DaemonEndToEndTest {
     @Serializable
-    private data class Started(val link: String, val home: String, val sessionId: String)
+    private data class Started(val link: String, val home: String, val sessionId: String, val threeTurnsId: String)
 
     private lateinit var daemon: Process
     private lateinit var started: Started
@@ -130,6 +130,65 @@ class DaemonEndToEndTest {
             eventuallyTrue("page") { chat.oldestMessageId != oldest }
         }
         assertEquals(listOf("the task") + (1..600).map { "r$it" }, (chat.earlier.messages + chat.messages).map { it.text })
+    }
+
+    private fun open(sessionId: String) {
+        repo.openSession(sessionId)
+        eventuallyTrue("session") { chat.sessionId == sessionId && !chat.isLoading }
+    }
+
+    @Test
+    fun `a match that is far away is loaded in one go`() {
+        val logs = File(started.home, ".gemini/antigravity-cli/brain/${started.sessionId}/.system_generated/logs").apply { mkdirs() }
+        File(logs, "transcript.jsonl").writeText(
+            """{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"İLK görev (a.*b)"}""" + "\n" +
+                (1..1200).joinToString("") { """{"step_index":$it,"type":"PLANNER_RESPONSE","content":"r$it"}""" + "\n" },
+        )
+        open(started.sessionId)
+        val found = runBlocking { repo.searchMessages(started.sessionId, "ilk gorev (A.*") }
+        val match = found.matches.single()
+        assertEquals("user" to "İLK görev (a.*b)", match.role to match.snippet)
+        assertTrue(runBlocking { repo.searchMessages(started.sessionId, "r.2") }.matches.isEmpty())
+        assertTrue(chat.oldestMessageId != match.messageId)
+        assertTrue(runBlocking { repo.loadMessagesUntil(started.sessionId, match.messageId) })
+        assertEquals(match.messageId, chat.oldestMessageId)
+        assertEquals(1201, chat.earlier.messages.size + chat.messages.size)
+        assertEquals(1201, (chat.earlier.messages + chat.messages).distinctBy { it.id }.size)
+    }
+
+    @Test
+    fun `a session is renamed and found by its new name`() {
+        eventuallyTrue("capabilities") { repo.capabilities.value.containsAll(setOf("rename", "fork", "search")) }
+        open(started.sessionId)
+        assertTrue(chat.actions.canRename)
+        val renamed = runBlocking { repo.renameSession(started.sessionId, "  Yeni\nIŞIK  ") }
+        assertEquals("Yeni IŞIK" to true, renamed.title to renamed.isOnlyInGrawd)
+        assertEquals("Yeni IŞIK", chat.title)
+        repo.searchSessions("ışık")
+        eventuallyTrue("search") { repo.sessions.value.singleOrNull()?.title == "Yeni IŞIK" }
+        val refusal = runCatching { runBlocking { repo.renameSession(started.sessionId, " ") } }.exceptionOrNull()
+        assertEquals("title_empty", (refusal as ApiException).code)
+    }
+
+    @Test
+    fun `a fork has the history before the message and leads back to where it came from`() {
+        open(started.threeTurnsId)
+        eventuallyTrue("version of agy") {
+            repo.reloadActiveSession(started.threeTurnsId)
+            chat.actions.fork
+        }
+        val message = chat.messages.first { it.text == "üç" }
+        val fork = runBlocking { repo.forkSession(started.threeTurnsId, message.id) }!!
+        assertEquals("üç", fork.text)
+        open(fork.session.sessionId)
+        assertEquals(listOf("bir", "yanıt 1", "IŞIK nerede", "yanıt 2"), chat.messages.map { it.text })
+        assertEquals(ForkedFrom(started.threeTurnsId, "Üç tur", exists = true), chat.forkedFrom)
+        val inherited = runBlocking { repo.searchMessages(chat.sessionId, "isik") }.matches.single()
+        assertEquals(chat.messages[2].id, inherited.messageId)
+
+        val gone = runCatching { runBlocking { repo.forkSession(started.threeTurnsId, "step-9-zz") } }.exceptionOrNull()
+        assertEquals("fork_target_gone", (gone as ApiException).code)
+        assertTrue(repo.forkingMessageIds.value.isEmpty())
     }
 
     @Test

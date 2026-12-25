@@ -2,6 +2,7 @@ package com.tunjayoff.grawd.ui.screens
 
 import android.content.Intent
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
@@ -22,6 +23,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -37,6 +39,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.CallSplit
 import androidx.compose.material.icons.rounded.AccountTree
 import androidx.compose.material.icons.rounded.Archive
 import androidx.compose.material.icons.rounded.ArrowDownward
@@ -51,6 +54,7 @@ import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Psychology
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
@@ -76,12 +80,17 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -91,8 +100,10 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
@@ -107,14 +118,20 @@ import com.tunjayoff.grawd.data.ActiveChatState
 import com.tunjayoff.grawd.data.ApiClient
 import com.tunjayoff.grawd.data.ChatMessage
 import com.tunjayoff.grawd.data.EarlierMessages
+import com.tunjayoff.grawd.data.ForkedFrom
 import com.tunjayoff.grawd.data.GitSummary
 import com.tunjayoff.grawd.data.GrawdRepository
+import com.tunjayoff.grawd.data.LOCAL_ID_PREFIX
+import com.tunjayoff.grawd.data.RenameResponse
+import com.tunjayoff.grawd.data.SlashCommandInfo
 import com.tunjayoff.grawd.data.ToolCallItem
 import com.tunjayoff.grawd.data.WorkspaceFile
 import com.tunjayoff.grawd.ui.components.ActivityImageStrip
 import com.tunjayoff.grawd.ui.components.ActivityInspectorSheet
 import com.tunjayoff.grawd.ui.components.ChatComposer
 import com.tunjayoff.grawd.ui.components.ChatDrafts
+import com.tunjayoff.grawd.ui.components.ChatSearch
+import com.tunjayoff.grawd.ui.components.ChatSearchBar
 import com.tunjayoff.grawd.ui.components.CircleIconPill
 import com.tunjayoff.grawd.ui.components.CodeLines
 import com.tunjayoff.grawd.ui.components.ErrorBanner
@@ -126,6 +143,7 @@ import com.tunjayoff.grawd.ui.components.ModelEffortPickerSheet
 import com.tunjayoff.grawd.ui.components.OverviewTab
 import com.tunjayoff.grawd.ui.components.PermissionDockPanel
 import com.tunjayoff.grawd.ui.components.QuestionDockPanel
+import com.tunjayoff.grawd.ui.components.RenameDialog
 import com.tunjayoff.grawd.ui.components.SessionOverviewSheet
 import com.tunjayoff.grawd.ui.components.SheetCommand
 import com.tunjayoff.grawd.ui.components.StreamingMarkdownView
@@ -140,6 +158,7 @@ import com.tunjayoff.grawd.ui.theme.AppStrings
 import com.tunjayoff.grawd.ui.theme.LocalGrawdPalette
 import com.tunjayoff.grawd.ui.theme.LocalStrings
 import com.tunjayoff.grawd.util.pathName
+import com.tunjayoff.grawd.util.showNote
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -147,6 +166,8 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import kotlinx.serialization.SerializationException
+import java.io.IOException
 
 @Immutable
 private sealed interface DisplayItem {
@@ -171,7 +192,14 @@ private sealed interface DisplayItem {
         override val key: String,
         val pairs: List<com.tunjayoff.grawd.data.QaPairItem>,
     ) : DisplayItem
-    data class AssistantReply(override val key: String, val text: String) : DisplayItem
+    data class AssistantReply(override val key: String, val messageId: String, val text: String) : DisplayItem
+
+    /** Whether this shows the text of the message. */
+    fun shows(messageId: String): Boolean = when (this) {
+        is User -> this.messageId == messageId
+        is AssistantReply -> this.messageId == messageId
+        else -> false
+    }
 }
 
 private fun activityKey(firstMessageId: String) = "act-$firstMessageId"
@@ -236,7 +264,7 @@ private fun buildDisplayItems(messages: List<ChatMessage>): List<DisplayItem> {
                 }
                 if (msg.text.isNotBlank()) {
                     flushActivity()
-                    out.add(DisplayItem.AssistantReply(unique("reply-${msg.id}"), msg.text))
+                    out.add(DisplayItem.AssistantReply(unique("reply-${msg.id}"), msg.id, msg.text))
                 }
             }
         }
@@ -251,7 +279,8 @@ fun ChatScreen(
     repo: GrawdRepository,
     deferMessageList: Boolean = false,
     onBack: () -> Unit,
-    onOpenSubagent: (String) -> Unit = {},
+    /** For a session that this one leads to: a subagent, a fork or the session it was forked from. */
+    onOpenRelated: (String) -> Unit = {},
 ) {
     val palette = LocalGrawdPalette.current
     val s = LocalStrings.current
@@ -279,7 +308,8 @@ fun ChatScreen(
         }
     }
 
-    val draft = viewModel<ChatDrafts>().of(state.sessionId)
+    val drafts = viewModel<ChatDrafts>()
+    val draft = drafts.of(state.sessionId)
     LaunchedEffect(draft, unsentDrafts) {
         draft.putBack(repo.takeUnsentDrafts(state.sessionId))
     }
@@ -297,12 +327,13 @@ fun ChatScreen(
     var overviewSheetTab by remember { mutableStateOf<OverviewTab?>(null) }
     var showMoreMenu by remember { mutableStateOf(false) }
     var showCloseTabConfirm by remember { mutableStateOf(false) }
+    var renaming by remember(state.sessionId) { mutableStateOf<Renaming?>(null) }
     var inspectedActivity by remember { mutableStateOf<DisplayItem.ActivityGroup?>(null) }
     var previewFilePath by remember { mutableStateOf<String?>(null) }
 
     // Never allow Android WindowFocus restoration to auto-reopen IME when closing any sheet/overlay
     val anyOverlayOpen = showModelSheet || showModeSheet || showUsageSheet || showGitSheet ||
-        overviewSheetTab != null || showMoreMenu ||
+        overviewSheetTab != null || showMoreMenu || renaming != null ||
         inspectedActivity != null || previewFilePath != null
     LaunchedEffect(anyOverlayOpen) {
         dismissKeyboard()
@@ -345,8 +376,11 @@ fun ChatScreen(
     }
     val showsList = isPrepared && !deferMessageList
 
+    val search = rememberSaveable(state.sessionId, saver = ChatSearch.Saver) { ChatSearch() }
+    BackHandler(enabled = search.isOpen) { search.close() }
+
     // Something else may take its place at the bottom
-    val showsComposer = permissions.isEmpty() && !state.isArchived && state.pendingQuestion == null
+    val showsComposer = permissions.isEmpty() && !state.isArchived && state.pendingQuestion == null && !search.isOpen
 
     var didInitialScroll by remember(state.sessionId) { mutableStateOf(false) }
     LaunchedEffect(state.sessionId, state.isLoading, displayItems.size, showsList) {
@@ -362,7 +396,9 @@ fun ChatScreen(
         }
     }
 
-    HoldPlace(listState, displayItems, firstIndex = if (state.hasMoreEarlier) 1 else 0)
+    val firstIndex = (if (state.forkedFrom != null) 1 else 0) + (if (state.hasMoreEarlier) 1 else 0)
+    HoldPlace(listState, displayItems, firstIndex)
+    val foundMessageId = ShowMatch(search, repo, state.sessionId, listState, displayItems, firstIndex, isListReady = didInitialScroll)
     if (didInitialScroll && state.hasMoreEarlier && state.earlier.status == EarlierMessages.Status.IDLE) {
         LaunchedEffect(state.sessionId) {
             withFrameNanos {} // Until then the list still looks like before the page that has just arrived
@@ -370,14 +406,53 @@ fun ChatScreen(
             repo.loadEarlierMessages()
         }
     }
-    if (didInitialScroll) FollowTail(listState, isRunning = state.isRunning, isStreaming = state.isStreaming)
+    if (didInitialScroll && !search.isOpen) FollowTail(listState, isRunning = state.isRunning, isStreaming = state.isStreaming)
     val listAlpha by animateFloatAsState(
         targetValue = if (didInitialScroll) 1f else 0f,
         animationSpec = if (didInitialScroll) tween(120) else snap(),
         label = "chatListFade",
     )
 
+    val forkingMessageIds by repo.forkingMessageIds.collectAsState()
+    val openRelated by rememberUpdatedState(onOpenRelated)
+    // Always the same instance, like [openLink]
+    val fork: (DisplayItem.User) -> Unit = remember(repo, drafts, state.sessionId, context, s) {
+        { message ->
+            scope.launch {
+                try {
+                    val (session, text) = repo.forkSession(state.sessionId, message.messageId) ?: return@launch
+                    drafts.of(session.sessionId).reuse(text)
+                    context.showNote(s.forkSharesFolder)
+                    openRelated(session.sessionId)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    repo.showError(state.sessionId, e)
+                }
+            }
+        }
+    }
+
+    val rename: suspend (String) -> RenameResponse = { repo.renameSession(state.sessionId, it) }
+    /** Without a dialog, which only opens to say what went wrong. Then the name is still there. */
+    fun renameTo(title: String) {
+        scope.launch {
+            try {
+                if (rename(title).isOnlyInGrawd) context.showNote(s.renamedOnlyInGrawd)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                renaming = Renaming(title, s.errorText(e))
+            }
+        }
+    }
+
     val globalCommands by repo.commands.collectAsState()
+    val commands = remember(state.availableCommands, globalCommands, state.actions, s) {
+        val offered = state.availableCommands.ifEmpty { globalCommands }
+        // Older apps would send it as a prompt, so the workstation does not list it
+        if (offered.isEmpty() || !state.actions.canRename) offered else offered + SlashCommandInfo("rename", s.renameCommandHint)
+    }
     val usageRingPct = remember(state.usage, usage) {
         val u = state.usage
         if (u != null && u.size > 0 && u.used > 0) {
@@ -407,7 +482,9 @@ fun ChatScreen(
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
             // Top bar — tactile circular buttons + usage ring
-            Row(
+            if (search.isOpen) {
+                ChatSearchBar(search, onClose = search::close, modifier = Modifier.padding(start = 14.dp, end = 6.dp, top = 10.dp, bottom = 10.dp))
+            } else Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .pointerInput(Unit) { detectTapGestures(onTap = { dismissKeyboard() }) }
@@ -421,7 +498,19 @@ fun ChatScreen(
                     onClick = onBack,
                 )
 
-                Column(modifier = Modifier.weight(1f)) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .then(
+                            if (!state.actions.canRename) Modifier else Modifier.combinedClickable(
+                                interactionSource = null,
+                                indication = null,
+                                onClick = dismissKeyboard,
+                                onLongClickLabel = s.renameSession,
+                                onLongClick = { renaming = Renaming(state.title) },
+                            )
+                        ),
+                ) {
                     Text(
                         text = state.title.ifBlank { if (state.isLoading) s.loading else s.session },
                         style = MaterialTheme.typography.titleMedium,
@@ -553,6 +642,24 @@ fun ChatScreen(
                             )
                         }
                         DropdownMenuItem(
+                            text = { Text(s.searchInChat, color = palette.textPrimary) },
+                            leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, tint = palette.textSecondary) },
+                            onClick = {
+                                showMoreMenu = false
+                                search.open()
+                            },
+                        )
+                        if (state.actions.canRename) {
+                            DropdownMenuItem(
+                                text = { Text(s.rename, color = palette.textPrimary) },
+                                leadingIcon = { Icon(Icons.Rounded.Edit, contentDescription = null, tint = palette.textSecondary) },
+                                onClick = {
+                                    showMoreMenu = false
+                                    renaming = Renaming(state.title)
+                                },
+                            )
+                        }
+                        DropdownMenuItem(
                             text = { Text(s.refreshTranscript, color = palette.textPrimary) },
                             leadingIcon = { Icon(Icons.Rounded.Refresh, contentDescription = null, tint = palette.textSecondary) },
                             onClick = {
@@ -616,6 +723,11 @@ fun ChatScreen(
                             contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 20.dp, bottom = 20.dp),
                             verticalArrangement = Arrangement.spacedBy(18.dp),
                         ) {
+                            state.forkedFrom?.let { parent ->
+                                item(key = FORK_KEY) {
+                                    ForkDivider(parent, onOpen = { onOpenRelated(parent.id) })
+                                }
+                            }
                             if (state.hasMoreEarlier) {
                                 item(key = EARLIER_KEY) {
                                     EarlierMessagesRow(state.earlier.status, onRetry = repo::loadEarlierMessages)
@@ -623,12 +735,17 @@ fun ChatScreen(
                             }
                             items(displayItems, key = { it.key }) { item ->
                                 when (item) {
-                                    is DisplayItem.User -> UserBubble(
-                                        message = item,
-                                        onOpenAttachment = openLink,
-                                        onTap = dismissKeyboard,
-                                        onReuse = if (showsComposer) draft::reuse else null,
-                                    )
+                                    is DisplayItem.User -> SearchHighlight(isFound = item.shows(foundMessageId)) {
+                                        UserBubble(
+                                            message = item,
+                                            onOpenAttachment = openLink,
+                                            onTap = dismissKeyboard,
+                                            onReuse = if (showsComposer) draft::reuse else null,
+                                            // The workstation does not know the message yet, so it could not find it
+                                            onFork = if (state.actions.fork && !item.messageId.startsWith(LOCAL_ID_PREFIX)) fork else null,
+                                            isForking = item.messageId in forkingMessageIds,
+                                        )
+                                    }
                                     is DisplayItem.SystemNote -> SystemDividerNote(item.text)
                                     is DisplayItem.ActivityGroup -> CompactActivityRow(
                                         group = item,
@@ -642,10 +759,9 @@ fun ChatScreen(
                                         onOpenImage = openLink,
                                     )
                                     is DisplayItem.AnsweredQuestions -> AnsweredQuestionsBlock(pairs = item.pairs)
-                                    is DisplayItem.AssistantReply -> AssistantProseBlock(
-                                        text = item.text,
-                                        onLinkClick = openLink,
-                                    )
+                                    is DisplayItem.AssistantReply -> SearchHighlight(isFound = item.shows(foundMessageId)) {
+                                        AssistantProseBlock(text = item.text, onLinkClick = openLink)
+                                    }
                                 }
                             }
 
@@ -744,7 +860,7 @@ fun ChatScreen(
                             repo.respondToPermission(permission, null, cancelled = true)
                         },
                     )
-                } else if (state.isArchived) {
+                } else if (state.isArchived && !search.isOpen) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -795,10 +911,13 @@ fun ChatScreen(
                         },
                         isAnswering = pq.requestId in answeringQuestionIds,
                     )
+                } else if (search.isOpen) {
+                    // What is found must not be behind the keyboard
+                    Spacer(Modifier.navigationBarsPadding().imePadding())
                 } else {
                     ChatComposer(
                         draft = draft,
-                        commands = state.availableCommands.ifEmpty { globalCommands },
+                        commands = commands,
                         isRunning = state.isRunning,
                         modeId = state.currentModeId,
                         modelLabel = modelShort,
@@ -822,8 +941,12 @@ fun ChatScreen(
                                 SheetCommand.TASKS -> overviewSheetTab = OverviewTab.TASKS
                                 SheetCommand.AGENTS -> overviewSheetTab = OverviewTab.AGENTS
                                 SheetCommand.ARTIFACT -> overviewSheetTab = OverviewTab.FILES
+                                // An older workstation explains itself why it cannot do that
+                                SheetCommand.RENAME ->
+                                    if (state.actions.canRename) renaming = Renaming(state.title) else repo.sendPrompt(sheet.command)
                             }
                         },
+                        onRename = if (state.actions.canRename) ::renameTo else null,
                     )
                 }
             }
@@ -903,7 +1026,7 @@ fun ChatScreen(
             initialTab = tab,
             onOpenSubagent = { subId ->
                 overviewSheetTab = null
-                onOpenSubagent(subId)
+                onOpenRelated(subId)
             },
             onOpenArtifact = { path ->
                 overviewSheetTab = null
@@ -911,6 +1034,10 @@ fun ChatScreen(
             },
             onDismiss = { overviewSheetTab = null },
         )
+    }
+
+    renaming?.let { (title, error) ->
+        RenameDialog(title = title, error = error, rename = rename, onDismiss = { renaming = null })
     }
 
     if (showCloseTabConfirm) {
@@ -946,6 +1073,107 @@ fun ChatScreen(
 private const val PREPARED_ITEMS = 16
 
 private const val EARLIER_KEY = "earlier"
+private const val FORK_KEY = "forked-from"
+
+/** What stands above the messages. */
+private val HEADER_KEYS = setOf(EARLIER_KEY, FORK_KEY)
+
+/** The name that the dialog begins with, and why it was refused if that has been tried. */
+private data class Renaming(val title: String, val error: String? = null)
+
+/** Stands above a fork, the history of which began in another session. */
+@Composable
+private fun ForkDivider(parent: ForkedFrom, onOpen: () -> Unit) {
+    val palette = LocalGrawdPalette.current
+    Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+        Text(
+            text = LocalStrings.current.forkedFrom(parent.title),
+            fontSize = 12.5.sp,
+            color = if (parent.exists) palette.textSecondary else palette.textMuted,
+            textAlign = TextAlign.Center,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier
+                .clip(RoundedCornerShape(10.dp))
+                .then(if (parent.exists) Modifier.clickable(role = Role.Button, onClick = onOpen) else Modifier)
+                .padding(horizontal = 12.dp, vertical = 6.dp),
+        )
+    }
+}
+
+/**
+ * Runs the search of a chat and goes to the match that is chosen, loading the chat back to there if necessary. Returns the
+ * id of the message to point out for a moment, or "".
+ */
+@Composable
+private fun ShowMatch(
+    search: ChatSearch,
+    repo: GrawdRepository,
+    sessionId: String,
+    listState: LazyListState,
+    items: List<DisplayItem>,
+    firstIndex: Int,
+    isListReady: Boolean,
+): String {
+    LaunchedEffect(search, search.query) { search.run { repo.searchMessages(sessionId, it) } }
+
+    var wantedId by remember(search) { mutableStateOf("") } // Loaded, but not on the screen yet
+    var foundId by remember(search) { mutableStateOf("") }
+    val current = search.current
+    LaunchedEffect(search, current) {
+        wantedId = ""
+        foundId = ""
+        if (current == null) return@LaunchedEffect
+        try {
+            if (repo.loadMessagesUntil(sessionId, current.messageId)) wantedId = current.messageId
+        } catch (e: IOException) {
+            search.fail(e)
+        } catch (e: SerializationException) {
+            search.fail(e)
+        }
+    }
+    LaunchedEffect(wantedId, items, isListReady) {
+        val position = if (wantedId.isEmpty() || !isListReady) -1 else items.indexOfFirst { it.shows(wantedId) }
+        if (position < 0) return@LaunchedEffect
+        val target = wantedId
+        try {
+            listState.scrollToItem(firstIndex + position)
+            foundId = target
+        } finally {
+            wantedId = "" // If the user has scrolled meanwhile, nothing may jump there later
+        }
+    }
+    LaunchedEffect(foundId) {
+        if (foundId.isEmpty()) return@LaunchedEffect
+        delay(HIGHLIGHT_MS)
+        foundId = ""
+    }
+    return foundId
+}
+
+private const val HIGHLIGHT_MS = 1600L
+
+/** Points out the message that a search has led to. */
+@Composable
+private fun SearchHighlight(isFound: Boolean, content: @Composable () -> Unit) {
+    val color = LocalGrawdPalette.current.accent
+    val strength by animateFloatAsState(if (isFound) 0.16f else 0f, tween(if (isFound) 120 else 600), label = "searchHighlight")
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .drawBehind {
+                if (strength == 0f) return@drawBehind
+                val margin = 8.dp.toPx()
+                drawRoundRect(
+                    color = color.copy(alpha = strength),
+                    topLeft = Offset(-margin, -margin),
+                    size = Size(size.width + 2 * margin, size.height + 2 * margin),
+                    cornerRadius = CornerRadius(16.dp.toPx()),
+                )
+            }
+            .then(if (isFound) Modifier.semantics { selected = true } else Modifier),
+    ) { content() }
+}
 
 /** Stands above the oldest message that is shown while there are older ones. */
 @Composable
@@ -991,8 +1219,8 @@ private fun HoldPlace(listState: LazyListState, items: List<DisplayItem>, firstI
         // Still the layout from before this change
         val visible = listState.layoutInfo.visibleItemsInfo
         val top = visible.firstOrNull() ?: return@SideEffect
-        if (top.key != EARLIER_KEY && items.any { it.key == top.key }) return@SideEffect
-        val anchor = visible.firstOrNull { it.key != EARLIER_KEY } ?: return@SideEffect
+        if (top.key !in HEADER_KEYS && items.any { it.key == top.key }) return@SideEffect
+        val anchor = visible.firstOrNull { it.key !in HEADER_KEYS } ?: return@SideEffect
         val position = items.indexOfFirst { item ->
             item.key == anchor.key ||
                 (item is DisplayItem.ActivityGroup && item.messageIds.any { activityKey(it) == anchor.key })
@@ -1010,7 +1238,7 @@ private fun FollowTail(listState: LazyListState, isRunning: Boolean, isStreaming
     val running by rememberUpdatedState(isRunning)
     val streaming by rememberUpdatedState(isStreaming)
     LaunchedEffect(listState) {
-        var follows = true
+        var follows = !listState.canScrollForward // A search may have ended somewhere else
         // Changes of the layout that are not caused by new messages, like an expanded table, must not scroll
         var settledCount = listState.layoutInfo.totalItemsCount
         var isSettled = true
@@ -1113,13 +1341,16 @@ private fun UserBubble(
     onOpenAttachment: (String) -> Unit,
     onTap: () -> Unit,
     onReuse: ((String) -> Unit)?,
+    onFork: ((DisplayItem.User) -> Unit)?,
+    isForking: Boolean,
 ) {
     val palette = LocalGrawdPalette.current
     val s = LocalStrings.current
     val (_, messageId, text, imageCount, attachments) = message
     // The menu leaves together with its message, for example when that is rewound on the PC
     var isMenuOpen by remember(messageId, text) { mutableStateOf(false) }
-    // Images alone have nothing to copy or to reuse
+    val forkHere: (() -> Unit)? = if (onFork == null) null else ({ onFork(message) })
+    // Images alone have nothing to copy, to reuse or to write anew in a fork
     val openMenu: (() -> Unit)? = if (text.isBlank()) null else ({ isMenuOpen = true })
     Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
         Column(
@@ -1127,7 +1358,7 @@ private fun UserBubble(
                 .widthIn(max = 310.dp)
                 .clip(RoundedCornerShape(20.dp, 20.dp, 6.dp, 20.dp))
                 .background(palette.userBubble)
-                .then(if (openMenu == null) Modifier else Modifier.messageActions(text, onTap, onReuse, openMenu))
+                .then(if (openMenu == null) Modifier else Modifier.messageActions(text, onTap, onReuse, forkHere, openMenu))
                 .padding(horizontal = 16.dp, vertical = 11.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -1175,6 +1406,12 @@ private fun UserBubble(
             if (text.isNotBlank()) {
                 Text(text = text, style = MaterialTheme.typography.bodyLarge, color = palette.textPrimary)
             }
+            if (isForking) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    CircularProgressIndicator(modifier = Modifier.size(12.dp), strokeWidth = 2.dp, color = palette.accent)
+                    Text(s.forking, fontSize = 12.5.sp, color = palette.textSecondary)
+                }
+            }
         }
         // The menu opens at the edge of what surrounds it, which is to be the end of the bubble
         Box(modifier = Modifier.align(Alignment.BottomEnd)) {
@@ -1183,6 +1420,7 @@ private fun UserBubble(
                 text = text,
                 hasAttachments = imageCount > 0 || attachments.isNotEmpty(),
                 onReuse = onReuse,
+                onFork = forkHere,
                 onDismiss = { isMenuOpen = false },
             )
         }
@@ -1195,6 +1433,7 @@ private fun Modifier.messageActions(
     text: String,
     onTap: () -> Unit,
     onReuse: ((String) -> Unit)?,
+    onFork: (() -> Unit)?,
     onOpenMenu: () -> Unit,
 ): Modifier {
     val s = LocalStrings.current
@@ -1208,6 +1447,7 @@ private fun Modifier.messageActions(
             true
         })
         if (onReuse != null) add(CustomAccessibilityAction(s.reuseMessage) { onReuse(text); true })
+        if (onFork != null) add(CustomAccessibilityAction(s.forkFromHere) { onFork(); true })
     }
     return this
         .semantics { customActions = actions }
@@ -1226,6 +1466,7 @@ private fun MessageMenu(
     text: String,
     hasAttachments: Boolean,
     onReuse: ((String) -> Unit)?,
+    onFork: (() -> Unit)?,
     onDismiss: () -> Unit,
 ) {
     val palette = LocalGrawdPalette.current
@@ -1272,6 +1513,16 @@ private fun MessageMenu(
                 onClick = {
                     onDismiss()
                     onReuse(text)
+                },
+            )
+        }
+        if (onFork != null) {
+            DropdownMenuItem(
+                text = { Text(s.forkFromHere, color = palette.textPrimary) },
+                leadingIcon = { Icon(Icons.AutoMirrored.Rounded.CallSplit, contentDescription = null, tint = palette.textSecondary) },
+                onClick = {
+                    onDismiss()
+                    onFork()
                 },
             )
         }

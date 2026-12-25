@@ -5,8 +5,11 @@ import path from 'node:path';
 import { AcpWorker } from './acp-worker.js';
 import { HttpError } from './errors.js';
 import { CONFIG_DIR } from './config.js';
+import { isConversationId } from './ids.js';
+import { countSteps } from './lineage.js';
 import { OwnTurns } from './own-turns.js';
 import { planFromToolCall } from './plan.js';
+import { deleteConversation } from './system.js';
 import { askedArguments } from './tool-arguments.js';
 import { findMentionedFiles } from './workspace-files.js';
 
@@ -18,6 +21,12 @@ const ACP_MODE_FOR_BYPASS = 'auto';
 const COMPLETION_ECHO_MS = 30_000;
 // Tokens arrive far faster than a phone can draw them
 const STREAM_FLUSH_MS = 40;
+// Older versions fork the whole conversation, whatever message is named
+const FIRST_VERSION_WITH_FORK_POINTS = [1, 5, 28];
+const FORK_RECORDED_MS = 3000;
+const FORK_POLL_MS = 50;
+const INVALID_PARAMS = -32602;
+const METHOD_NOT_FOUND = -32601;
 
 export class AcpManager {
   #workers = new Set();
@@ -138,10 +147,52 @@ export class AcpManager {
       await this.#dispose(state);
       throw err;
     }
+    return this.#addSession(state);
+  }
+
+  #addSession(state) {
     this.sessions.set(state.sessionId, state);
     this.#touchIdle(state);
     this.broadcast({ type: 'session_created', session: this.getSessionState(state.sessionId) });
     return this.getSessionState(state.sessionId);
+  }
+
+  /**
+   * Opens a new session that has the first `stepCount` steps of another one, which stays as it is and may be open
+   * elsewhere. Where to fork is told in a field that agy does not document, and one that it does not understand it
+   * ignores without a word. So the result is counted, and thrown away if it is not what was asked for.
+   */
+  async forkSession(sourceId, { cwd, lastStep, stepCount }) {
+    const state = createSessionState(null, resolveResumeDirectory(cwd));
+    state.userInitiated = true;
+    const worker = this.#spawnWorker(state, false);
+    try {
+      if (!canForkAtMessage(await initialize(worker))) throw forkNotSupported();
+      const res = await worker.request('session/fork', {
+        sessionId: sourceId,
+        cwd: state.cwd,
+        mcpServers: [],
+        _meta: { jetbrains: { air: { fork: { messageId: `step-${lastStep}` } } } },
+      }).catch((err) => { throw toForkError(err); });
+      if (!isConversationId(res?.sessionId) || res.sessionId === sourceId) throw forkMismatch();
+      state.sessionId = res.sessionId;
+      if (!await hasSteps(state.sessionId, stepCount)) throw forkMismatch();
+      hydrateMetadata(state, res);
+    } catch (err) {
+      await this.#dispose(state);
+      if (state.sessionId) {
+        await deleteConversation(state.sessionId).catch((failure) => {
+          console.error(`[grawd-daemon] the failed fork ${state.sessionId} could not be deleted: ${failure.message}`);
+        });
+      }
+      throw err;
+    }
+    return this.#addSession(state);
+  }
+
+  /** Whether a turn of this session is running or about to start. */
+  isBusy(sessionId) {
+    return Boolean(this.sessions.get(sessionId)?.running) || this.#starting.has(sessionId);
   }
 
   /** Concurrent callers share one attach, so a conversation is never opened by two `agy` processes. */
@@ -811,6 +862,41 @@ function initialize(worker) {
     protocolVersion: 1,
     clientCapabilities: { elicitation: { form: {} } },
   });
+}
+
+/** Whether this version of agy can fork at a message, going by its number. */
+export function isForkVersion(version) {
+  const parts = String(version ?? '').match(/^(\d+)\.(\d+)\.(\d+)/)?.slice(1).map(Number);
+  if (!parts) return false;
+  const differing = parts.findIndex((part, i) => part !== FIRST_VERSION_WITH_FORK_POINTS[i]);
+  return differing < 0 || parts[differing] > FIRST_VERSION_WITH_FORK_POINTS[differing];
+}
+
+const canForkAtMessage = (agent) => (
+  Boolean(agent?.agentCapabilities?.sessionCapabilities?.fork) && isForkVersion(agent.agentInfo?.version)
+);
+
+const forkNotSupported = () => new HttpError(409, 'The installed agy cannot fork at a message. Update agy on the PC.', {
+  code: 'fork_not_supported',
+});
+const forkMismatch = () => new HttpError(409, 'agy did not fork at this message. The new session was removed again.', {
+  code: 'fork_mismatch',
+});
+
+function toForkError(err) {
+  if (err.rpcCode === METHOD_NOT_FOUND) return forkNotSupported();
+  if (err.rpcCode !== INVALID_PARAMS) return err;
+  return new HttpError(409, 'This message is no longer part of the session.', { code: 'fork_target_gone' });
+}
+
+/** Whether agy has recorded exactly this many steps. It writes them right away, but may not be done with that yet. */
+async function hasSteps(sessionId, expected) {
+  for (const end = Date.now() + FORK_RECORDED_MS; ;) {
+    const count = countSteps(sessionId);
+    if (count === expected) return true;
+    if (count > expected || Date.now() > end) return false;
+    await new Promise((resolve) => { setTimeout(resolve, FORK_POLL_MS); });
+  }
 }
 
 function createSessionState(sessionId, cwd) {

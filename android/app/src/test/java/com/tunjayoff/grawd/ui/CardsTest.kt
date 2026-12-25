@@ -12,6 +12,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -23,6 +24,7 @@ import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.assertWidthIsEqualTo
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
@@ -31,15 +33,21 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.tunjayoff.grawd.data.ApiException
 import com.tunjayoff.grawd.data.AppLanguage
+import com.tunjayoff.grawd.data.ChatMatch
+import com.tunjayoff.grawd.data.ChatMatchesResponse
 import com.tunjayoff.grawd.data.PairingConfig
 import com.tunjayoff.grawd.data.PendingQuestion
 import com.tunjayoff.grawd.data.PermissionOption
 import com.tunjayoff.grawd.data.PermissionRequest
+import com.tunjayoff.grawd.data.RenameResponse
 import com.tunjayoff.grawd.data.QuestionAnswerInput
 import com.tunjayoff.grawd.data.QuestionItem
 import com.tunjayoff.grawd.data.SlashCommandInfo
@@ -51,6 +59,10 @@ import com.tunjayoff.grawd.ui.components.MarkdownView
 import com.tunjayoff.grawd.ui.components.PairingConfirmDialog
 import com.tunjayoff.grawd.ui.components.PermissionDockPanel
 import com.tunjayoff.grawd.ui.components.QuestionDockPanel
+import com.tunjayoff.grawd.ui.components.ChatSearch
+import com.tunjayoff.grawd.ui.components.ChatSearchBar
+import com.tunjayoff.grawd.ui.components.MAX_TITLE_CHARS
+import com.tunjayoff.grawd.ui.components.RenameDialog
 import com.tunjayoff.grawd.ui.components.SheetCommand
 import com.tunjayoff.grawd.ui.components.StreamingMarkdownView
 import com.tunjayoff.grawd.ui.components.permissionDetails
@@ -74,6 +86,7 @@ import org.junit.runner.RunWith
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowToast
 
 @RunWith(AndroidJUnit4::class)
 @Config(application = Application::class)
@@ -262,6 +275,90 @@ class CardsTest {
         assertEquals(1, opened.size)
     }
 
+    @Test
+    fun `a new name in the message box is not sent, unless the workstation cannot rename`() {
+        val draft = ChatDraft()
+        val names = mutableListOf<String>()
+        val sent = mutableListOf<String>()
+        var onRename by mutableStateOf<((String) -> Unit)?>({ names += it })
+        show { ChatComposer(draft, emptyList(), false, "auto", "Neon", "High", {}, {}, {}, {}, {}, { text, _, _ -> sent += text }, onRename = onRename) }
+        fun send(text: String) {
+            draft.append(text)
+            compose.waitForIdle()
+            compose.onNodeWithContentDescription(EnglishStrings.send).performClick()
+            assertEquals("", draft.text.text.toString())
+        }
+        send("/rename Yeni ad")
+        send("/rename a\nand do b")
+        onRename = null
+        send("/rename again")
+        assertEquals(listOf("Yeni ad"), names)
+        assertEquals(listOf("/rename a\nand do b", "/rename again"), sent)
+    }
+
+    @Test
+    fun `the rename dialog stays open until the name is accepted`() {
+        val asked = mutableListOf<String>()
+        var closed = 0
+        var answer: () -> RenameResponse = { throw ApiException(409, "The terminal is in use right now.", "terminal_busy") }
+        show { RenameDialog("Old name", rename = { asked += it; answer() }, onDismiss = { closed++ }) }
+        val field = compose.onNodeWithContentDescription(EnglishStrings.sessionName)
+        val save = compose.onNodeWithText(EnglishStrings.rename)
+        field.performTextReplacement("   ")
+        save.assertIsNotEnabled()
+        field.performTextReplacement("x".repeat(500))
+        field.assertTextEquals("x".repeat(MAX_TITLE_CHARS))
+        field.performTextReplacement(" New name ")
+        save.performClick()
+        waitForText("The terminal is in use right now.")
+        field.assertTextEquals(" New name ")
+        assertEquals(0, closed)
+
+        answer = { RenameResponse("New name", "grawd") }
+        save.performClick()
+        compose.waitUntil(30_000) { compose.waitForIdle(); closed == 1 }
+        assertEquals(listOf("New name", "New name"), asked)
+        assertEquals(EnglishStrings.renamedOnlyInGrawd, ShadowToast.getTextOfLatestToast())
+    }
+
+    @Test
+    fun `the search bar counts the matches and goes from one to the next`() {
+        val search = ChatSearch().apply { open() }
+        var answer: suspend (String) -> ChatMatchesResponse = { ChatMatchesResponse(List(3) { ChatMatch("m$it") }, truncated = true) }
+        show {
+            LaunchedEffect(search.query) { search.run { answer(it) } }
+            if (search.isOpen) ChatSearchBar(search, onClose = search::close)
+        }
+        val field = compose.onNodeWithContentDescription(EnglishStrings.searchInChat)
+        val older = compose.onNodeWithContentDescription(EnglishStrings.olderMatch)
+        val newer = compose.onNodeWithContentDescription(EnglishStrings.newerMatch)
+        older.assertIsNotEnabled()
+        field.performTextInput("x")
+        waitForText("3/3+")
+        assertEquals("the latest one first", "m2", search.current?.messageId)
+        newer.assertIsNotEnabled()
+        older.performClick()
+        older.performClick()
+        compose.onNodeWithText("1/3+").assertIsDisplayed()
+        older.assertIsNotEnabled()
+        newer.performClick()
+        assertEquals("m1", search.current?.messageId)
+
+        answer = { ChatMatchesResponse() }
+        field.performTextInput("y")
+        waitForText(EnglishStrings.noMatches)
+        answer = { throw ApiException(503, "The Antigravity database is busy, try again.", "database_busy") }
+        field.performTextInput("z")
+        waitForText("The Antigravity database is busy, try again.")
+        answer = { throw ApiException(404, "Not found") }
+        field.performTextInput("w")
+        waitForText(EnglishStrings.searchUnsupported)
+        compose.onNodeWithContentDescription(EnglishStrings.closeSearch).performClick()
+        compose.waitForIdle()
+        field.assertDoesNotExist()
+        assertNull(search.error)
+    }
+
     private fun showComposer(draft: ChatDraft, searchFiles: suspend (String) -> List<WorkspaceFile>?) = show {
         ChatComposer(draft, emptyList(), false, "auto", "Neon", "High", {}, {}, {}, {}, {}, { _, _, _ -> }, searchFiles = searchFiles)
     }
@@ -362,6 +459,12 @@ class CardsTest {
         assertTrue(EnglishStrings.signedOutReason != TurkishStrings.signedOutReason)
         assertEquals("Yeniden kullan" to "Dosya bulunamadı", TurkishStrings.reuseMessage to TurkishStrings.noFilesFound)
         assertEquals("Komutlar için /, dosyalar için @", TurkishStrings.composerHint)
+        val pairs = listOf(EnglishStrings, TurkishStrings).map {
+            listOf(it.rename, it.renameSession, it.sessionName, it.renamedOnlyInGrawd, it.renameCommandHint, it.sessionActions, it.forkFromHere, it.forking,
+                it.forkSharesFolder, it.searchInChat, it.olderMatch, it.newerMatch, it.closeSearch, it.noMatches, it.searchUnsupported)
+        }
+        assertTrue(pairs[0].zip(pairs[1]).none { (en, tr) -> en == tr })
+        assertEquals("Bu ad yalnızca Grawd’da görünür", TurkishStrings.renamedOnlyInGrawd)
         assertTrue(EnglishStrings.fallbackCommands.zip(TurkishStrings.fallbackCommands).none { (en, tr) -> en.description == tr.description })
     }
 

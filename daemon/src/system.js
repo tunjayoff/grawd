@@ -102,6 +102,24 @@ export function getNetworkEndpoints(
 
 let refreshingModels = false;
 let refreshingUsage = false;
+let refreshingVersion = false;
+let cachedVersion = '';
+let cachedVersionAt = 0;
+
+/** The version of the installed agy, or '' until it is known. */
+export function getAgyVersion(force = false) {
+  if ((force || Date.now() - cachedVersionAt >= MODELS_TTL_MS) && !refreshingVersion) {
+    refreshingVersion = true;
+    execFileAsync(resolveAgyBinary(), ['--version'], { timeout: 15_000 })
+      .then(({ stdout }) => { cachedVersion = stdout.match(/\d+\.\d+\.\d+/)?.[0] ?? ''; })
+      .catch(() => {})
+      .finally(() => {
+        cachedVersionAt = Date.now();
+        refreshingVersion = false;
+      });
+  }
+  return cachedVersion;
+}
 
 export function getAgyModels(force = false) {
   const stale = !cachedModels || Date.now() - cachedModelsAt >= MODELS_TTL_MS;
@@ -183,6 +201,7 @@ export async function getAgyUsageFresh() {
 export function warmSystemCaches() {
   getAgyModels(true);
   getAgyUsage(true);
+  getAgyVersion(true);
 }
 
 export async function deleteConversation(conversationId) {
@@ -680,7 +699,8 @@ const BUILTIN_SLASH_COMMANDS = [
 ];
 
 // In a terminal they open a panel or an editor that the phone does not show, or change what the terminal shows.
-// `agy acp` does not know them and would pass them on to the model as plain text
+// `agy acp` does not know them and would pass them on to the model as plain text. For /rename and /fork the phone has
+// something of its own, which does not send them as a prompt
 const TERMINAL_ONLY_COMMANDS = new Set([
   'resume', 'theme', 'config', 'mcp', 'skills', 'help', 'permissions', 'keybindings', 'context', 'rewind', 'undo', 'rename', 'fork',
 ]);

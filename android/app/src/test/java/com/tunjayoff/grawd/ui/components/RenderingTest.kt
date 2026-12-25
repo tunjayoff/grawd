@@ -92,10 +92,17 @@ class RenderingTest {
 
     @Test
     fun `only a command on its own opens a sheet`() {
-        val expected = listOf("/model", "/mode", "/usage", "/diff", "/tasks", "/agents", "/artifact")
+        val expected = listOf("/model", "/mode", "/usage", "/diff", "/tasks", "/agents", "/artifact", "/rename")
         assertEquals(expected, SheetCommand.entries.map { it.command })
         for (sheet in SheetCommand.entries) assertEquals(sheet, sheetCommand(" ${sheet.command.uppercase(java.util.Locale.ROOT)}\n"))
         listOf("/model neon", "/models", "model", "/", "", "/compact", "/plan", "/diff\nplease").forEach { assertNull(it, sheetCommand(it)) }
+    }
+
+    @Test
+    fun `a name after the command renames, on a single line`() {
+        assertEquals("Yeni ad", renameCommand(" /rename  Yeni ad\n"))
+        assertEquals("/x", renameCommand("/RENAME /x"))
+        listOf("/rename", "/rename ", "/renamed x", "rename x", "/rename x\nand then do y", "/rename\nx").forEach { assertNull(it, renameCommand(it)) }
     }
 
     /** "|" stands for the cursor. */

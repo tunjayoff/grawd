@@ -22,11 +22,12 @@ const STRIP_KEYS = 'ctrl+k approve · alt+j manage';
 
 const MODES = ['auto', 'accept-edits', 'plan'];
 const ORCHESTRATOR = 'Orchestrator';
+const RENAMED = /^Conversation renamed to: (.*)$/;
 const MODEL_SET = /⎿\s+Model (?:already )?set to (.+)$/;
 
 const collapse = (text) => text.replace(/\s+/g, ' ').trim();
 /** Texts are only compared without white space, since long lines break anywhere, and without signs that the bridge gives no cell. */
-const squash = (text) => String(text ?? '').replace(/[\s\p{Mn}\p{Me}\u200d]+/gu, '');
+export const squash = (text) => String(text ?? '').replace(/[\s\p{Mn}\p{Me}\u200d]+/gu, '');
 
 const trimBlank = (lines) => {
   const from = lines.findIndex((line) => line.trim());
@@ -278,6 +279,16 @@ export const isOrchestrator = (model) => Boolean(model?.name.startsWith(ORCHESTR
 /** The model that agy has last reported as set in reply to "/model", if that is still on the screen. */
 export function readModelReply(lines) {
   return lines.findLast((line) => MODEL_SET.test(line))?.match(MODEL_SET)[1].trim() ?? '';
+}
+
+/** The title that agy has last confirmed in reply to "/rename", if that is still on the screen. A long one goes on below. */
+export function readRenameReply(lines) {
+  const start = lines.findLastIndex((line) => /⎿\s+Conversation\b/.test(line));
+  if (start < 0) return '';
+  const rest = lines.slice(start + 1);
+  const end = rest.findIndex((line) => !/^ {4,}\S/.test(line));
+  const reply = collapse([lines[start].replace(/^.*?⎿/, ''), ...rest.slice(0, end < 0 ? rest.length : end)].join(' '));
+  return reply.match(RENAMED)?.[1] ?? '';
 }
 
 /**

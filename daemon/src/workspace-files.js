@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { BoundedMap } from './bounded-map.js';
+import { fold } from './fold.js';
 import { isInsideDirectory } from './platform.js';
 import { isSecretPath, realPath, runGit, secretLocations } from './system.js';
 
@@ -25,12 +26,6 @@ const changes = new BoundedMap(4); // the same -> { at, listing: Promise<paths> 
 
 const toPosix = (relativePath, platform = process.platform) =>
   (platform === 'win32' ? relativePath.replaceAll('\\', '/') : relativePath);
-
-/**
- * What names are compared by. macOS may store "ü" as two characters, and nobody types the accents of a file name on
- * purpose; Turkish has four letters i that lower case alone does not bring together.
- */
-const fold = (text) => text.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replaceAll('ı', 'i');
 
 /** `relativePath` with "/" as its separator; a folder ends with one. */
 function toEntry(relativePath) {

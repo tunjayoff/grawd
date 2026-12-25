@@ -6,7 +6,9 @@ import path from 'node:path';
 import readline from 'node:readline';
 import crypto from 'node:crypto';
 
+process.removeAllListeners('warning'); // node:sqlite announces itself
 const home = process.env.HOME;
+const conversationsDir = path.join(home, '.gemini', 'antigravity-cli', 'conversations');
 const args = process.argv.slice(2);
 const log = (entry) => fs.appendFileSync(path.join(home, 'agy-log.jsonl'), JSON.stringify({ pid: process.pid, ...entry }) + '\n');
 const behavior = () => {
@@ -21,8 +23,11 @@ if (args[0] === 'models') {
   console.log('model-a   Model A\nmodel-b   Model B');
 } else if (args[0] === 'usage') {
   console.log('Gemini\tWeekly Limit Remaining\t80%\tsoon');
+} else if (args[0] === '--version') {
+  console.log(behavior().version ?? '1.5.32');
 } else if (args[0] === 'conversations') {
   log({ event: 'conversations', args });
+  for (const suffix of ['', '-wal', '-shm']) fs.rmSync(path.join(conversationsDir, `${args.at(-1)}.db${suffix}`), { force: true });
 } else if (args[0] === 'acp') {
   serveAcp();
 }
@@ -112,12 +117,28 @@ function serveAcp() {
     if (failures[method]?.hold) {
       while (behavior()[method]?.hold) await new Promise((resolve) => { setTimeout(resolve, 10); });
     } else if (failures[method]) throw new Error(failures[method]);
-    if (method === 'initialize') return {};
+    if (method === 'initialize') {
+      return {
+        agentCapabilities: { sessionCapabilities: { resume: {}, ...(!failures.withoutFork && { fork: {} }) } },
+        agentInfo: { name: 'Antigravity ACP Server', version: failures.version ?? '1.5.32' },
+      };
+    }
     if (method === 'session/new') return { sessionId: crypto.randomUUID(), ...meta };
     if (method === 'session/resume') return meta;
+    if (method === 'session/fork') return fork(params, failures);
     if (method === 'session/set_model' && params.modelId === 'broken-model') throw new Error('unknown model');
     if (method === 'session/prompt') return runPrompt(params);
     return {};
+  }
+
+  /** A field that agy does not know is ignored: then everything is forked. */
+  async function fork({ sessionId, _meta: extra }, { ignoresForkPoint }) {
+    const { forkConversation } = await import('../../helpers/agy-files.js');
+    const step = extra?.jetbrains?.air?.fork?.messageId?.match(/^step-(\d+)$/)?.[1];
+    const id = crypto.randomUUID();
+    const isForked = forkConversation(conversationsDir, sessionId, id, step === undefined || ignoresForkPoint ? null : Number(step));
+    if (!isForked) throw Object.assign(new Error(`conversation has no step ${step} to fork from`), { code: -32602 });
+    return { sessionId: id, ...meta };
   }
 
   readline.createInterface({ input: process.stdin }).on('line', async (line) => {
@@ -133,7 +154,7 @@ function serveAcp() {
     try {
       send({ id: msg.id, result: await handle(msg.method, msg.params) });
     } catch (err) {
-      send({ id: msg.id, error: { code: -32000, message: err.message } });
+      send({ id: msg.id, error: { code: err.code ?? -32000, message: err.message } });
     }
   }).on('close', () => process.exit(0));
 }

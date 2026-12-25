@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { WebSocketServer } from 'ws';
 import { BoundedMap } from './bounded-map.js';
-import { AGY_BRAIN_DIR } from './config.js';
+import { AGY_BRAIN_DIR, CONFIG_DIR } from './config.js';
 import { CredentialStore } from './credentials.js';
 import { HttpError, isDatabaseBusy, toHttpError } from './errors.js';
 import { sendFile } from './file-response.js';
@@ -19,8 +19,11 @@ import {
   extractLatestPlan,
   extractLiveActivity,
   extractPendingQuestion,
+  findForkPoint,
   forgetConversation,
+  getAgyTitle,
   getConversationMeta,
+  getForkParent,
   hasEarlierMessages,
   isDatabaseReadable,
   listBackgroundTasks,
@@ -32,9 +35,11 @@ import {
   plainMentions,
   readAgyDefaultSettings,
   readEarlierMessages,
+  readMessagesUntil,
   readTranscriptMessages,
   readWaitingCalls,
   setAbandonedCheck,
+  setLocalTitles,
   TranscriptWatcher,
 } from './store.js';
 import {
@@ -45,6 +50,7 @@ import {
   getAgyModels,
   getAgyUsage,
   getAgyUsageFresh,
+  getAgyVersion,
   getCustomizationsSummary,
   getGitDiff,
   getGitSummary,
@@ -53,12 +59,14 @@ import {
   resolveSafeUserFile,
   warmSystemCaches,
 } from './system.js';
-import { AcpManager } from './acp-manager.js';
+import { AcpManager, isForkVersion } from './acp-manager.js';
 import { TerminalBridge, detectModeFromCmdline } from './terminal-bridge.js';
 import { TerminalApprovals } from './terminal-approvals.js';
-import { configureTerminal } from './terminal-config.js';
+import { configureTerminal, renameInTerminal } from './terminal-config.js';
 import { answerTerminalQuestion } from './terminal-question.js';
 import { isOrchestrator, readStatusRow, readTerminalState } from './terminal-screen.js';
+import { LocalTitles, cleanTitle } from './titles.js';
+import { searchTranscript } from './transcript-search.js';
 import { searchWorkspaceFiles } from './workspace-files.js';
 
 const MAX_BODY_BYTES = 16 * 1024 * 1024; // Allow image attachments up to 16MB
@@ -143,6 +151,9 @@ const INJECTION_ERRORS = {
 /** Whether typed text would reach neither the input box nor an approval or a question. */
 const isPanel = (kind) => kind === 'panel' || kind === 'unknown';
 
+/** What an app cannot tell from the version of the daemon. Apps that know a feature hide it when it is missing here. */
+const CAPABILITIES = ['rename', 'fork', 'search'];
+
 const CLIENT_ID_RE = /^[A-Za-z0-9-]{1,64}$/;
 
 /** Collapses the line breaks and runs of spaces that a terminal shows differently from the original text. */
@@ -187,13 +198,23 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
     }
   }
 
+  const titles = new LocalTitles(path.join(CONFIG_DIR, 'titles.json'));
+  setLocalTitles(titles);
+
   function broadcast(event) {
     sendTo(clients, event);
   }
 
+  /** `agy acp` only knows its own titles. */
+  function broadcastFromAcp(event) {
+    const { type, sessionId, title } = event;
+    const local = type === 'session_info' ? titles.resolve(sessionId, title) : type === 'turn_completed' ? titles.get(sessionId) : '';
+    broadcast(local ? { ...event, title: local } : event);
+  }
+
   warmSystemCaches();
 
-  const acp = new AcpManager(broadcast);
+  const acp = new AcpManager(broadcastFromAcp);
   setAbandonedCheck((sessionId, quietMs) => {
     if (acp.getSessionState(sessionId)?.running) return false;
     const isOpen = terminalBridge.isKnownOpen?.(sessionId) ?? null;
@@ -201,7 +222,7 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
     if (isOpen !== false) return false;
     return acp.ownTurns.has(sessionId) || quietMs > ABANDONED_AFTER_MS;
   });
-  const unarchivedFile = path.join(os.homedir(), '.config', 'grawd', 'unarchived.json');
+  const unarchivedFile = path.join(CONFIG_DIR, 'unarchived.json');
   const unarchivedSet = new Set();
   try {
     if (fs.existsSync(unarchivedFile)) {
@@ -343,6 +364,20 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
 
   const revisions = new SessionRevisions();
 
+  /** The session that this one was forked from. Its title is missing when it is gone, and its id when agy does not tell. */
+  function readForkedFrom(sessionId) {
+    const id = getForkParent(sessionId);
+    if (id === null) return null;
+    const parent = id && getConversationMeta(id, acp.getLiveMap());
+    return { id, title: parent?.title ?? '', exists: Boolean(parent) };
+  }
+
+  /** What can be done with a session right now. */
+  function readActions(meta, termInfo) {
+    if (meta?.isSubagent) return { fork: false, rename: 'none' };
+    return { fork: isForkVersion(getAgyVersion()), rename: termInfo?.state === 'synced' ? 'agy' : 'grawd' };
+  }
+
   /** What the chat screen shows of a session. HTTP and WebSocket clients both get it from here. */
   async function readSessionState(sessionId) {
     const terminalMap = await terminalBridge.getTerminalStateMap();
@@ -358,7 +393,9 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
     const state = {
       messages,
       hasEarlierMessages: hasEarlierMessages(sessionId),
-      title: meta?.title || live?.title || 'New session',
+      title: meta?.title || titles.get(sessionId) || live?.title || 'New session',
+      forkedFrom: readForkedFrom(sessionId),
+      actions: readActions(meta, termInfo),
       status: meta?.status || (live?.running ? 'running' : 'idle'),
       isRunning,
       terminalState: termInfo?.state || 'none',
@@ -619,23 +656,36 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
     if (conflict) throw conflict;
   }
 
-  const configuring = new Map(); // sessionId -> Promise of the change that is typed last
+  const typing = new Map(); // sessionId -> Promise of what is typed last
 
-  /** The changes of one terminal follow each other: their keys must not mix. */
-  function configureInTerminal(sessionId, term, body) {
-    const change = (configuring.get(sessionId) ?? Promise.resolve()).then(async () => {
+  /** What the phone changes in a terminal is typed one after the other: the keys of two changes must not mix. */
+  function inTerminal(sessionId, term, task) {
+    const change = (typing.get(sessionId) ?? Promise.resolve()).then(async () => {
       if (!term.screen) {
         throw new HttpError(409, 'This terminal tab was opened with an older version of Grawd. Close it and open the session again with agy -c.', {
           code: 'terminal_tab_outdated',
         });
       }
+      return task(async () => {
+        const current = await terminalBridge.readScreen(term.sockPath);
+        await requireNoDialog(sessionId, { ...term, screen: current?.lines ?? term.screen, approvalOpen: current?.approvalOpen });
+      });
+    });
+    const settled = change.catch(() => {}).then(() => {
+      if (typing.get(sessionId) === settled) typing.delete(sessionId);
+    });
+    typing.set(sessionId, settled);
+    return change;
+  }
+
+  function configureInTerminal(sessionId, term, body) {
+    return inTerminal(sessionId, term, async (requireInput) => {
       if (body.modeId && body.modeId !== term.mode && [body.modeId, term.mode].includes('bypass')) {
         throw new HttpError(409, 'Skipping permissions is decided when agy starts. Open the session again on the PC, with or without --dangerously-skip-permissions.', {
           code: 'bypass_in_terminal',
         });
       }
-      const current = await terminalBridge.readScreen(term.sockPath);
-      await requireNoDialog(sessionId, { ...term, screen: current?.lines ?? term.screen, approvalOpen: current?.approvalOpen });
+      await requireInput();
       await configureTerminal({
         sockPath: term.sockPath,
         bridge: terminalBridge,
@@ -648,11 +698,40 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
       const screen = (await terminalBridge.readScreen(term.sockPath))?.lines ?? term.screen;
       return publishTerminalConfig(sessionId, { ...term, screen });
     });
-    const settled = change.catch(() => {}).then(() => {
-      if (configuring.get(sessionId) === settled) configuring.delete(sessionId);
-    });
-    configuring.set(sessionId, settled);
-    return change;
+  }
+
+  const stillRunning = () => new HttpError(409, 'The agent is still working in this session. Try again when it is done.', {
+    code: 'session_running',
+  });
+
+  /**
+   * In a terminal, agy renames the session itself. Elsewhere it has no way to be asked for that, so the title is only kept
+   * here: `scope` tells which. agy's own files are never written to.
+   */
+  async function renameSession(sessionId, body) {
+    const title = cleanTitle(body.title);
+    if (!title) throw new HttpError(400, 'A session needs a name.', { code: 'title_empty' });
+    const term = await terminalBridge.findTerminalForSession(sessionId, { fresh: true });
+    const live = acp.getSessionState(sessionId);
+    const agyTitle = getAgyTitle(sessionId);
+    if (agyTitle === null && !live && !term) {
+      throw new HttpError(409, 'This session no longer exists.', { code: 'session_missing' });
+    }
+    const isInTerminal = term?.state === 'synced' && !live?.running;
+    if (isInTerminal && title !== agyTitle) {
+      await inTerminal(sessionId, term, async (requireInput) => {
+        if (isTurnInTerminal(sessionId)) throw stillRunning();
+        await requireInput();
+        await renameInTerminal({
+          sockPath: term.sockPath, bridge: terminalBridge, title, readTitle: () => getAgyTitle(sessionId) ?? '', sleep,
+        });
+      });
+    }
+    const isKnownToAgy = isInTerminal || title === agyTitle;
+    if (isKnownToAgy) titles.delete(sessionId);
+    else titles.set(sessionId, title, agyTitle ?? '');
+    broadcast({ type: 'session_info', sessionId, title });
+    return { ok: true, title, scope: isKnownToAgy ? 'agy' : 'grawd' };
   }
 
   async function attachForConfig(sessionId, body) {
@@ -681,6 +760,7 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
       map.delete(sessionId);
     }
     if (unarchivedSet.delete(sessionId)) saveUnarchivedSet();
+    titles.delete(sessionId);
   }
 
   const answeringSessions = new Set();
@@ -800,25 +880,54 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
     });
   }
 
-  const promptsByClientId = new BoundedMap(256); // sessionId + clientId -> Promise<result>
-
-  /** A phone that missed the response repeats its request; the same `clientId` never sends a prompt twice. */
-  async function sendPromptOnce(sessionId, body) {
-    const { clientId } = body;
-    if (clientId === undefined || clientId === null) return sendPrompt(sessionId, body);
-    if (typeof clientId !== 'string' || !CLIENT_ID_RE.test(clientId)) {
-      throw new HttpError(400, 'Invalid clientId', { code: 'invalid_client_id' });
-    }
-    const key = `${sessionId}/${clientId}`;
-    const earlier = promptsByClientId.get(key);
-    if (earlier) return earlier;
-    const sending = sendPrompt(sessionId, body);
-    promptsByClientId.set(key, sending);
-    const forget = () => { if (promptsByClientId.get(key) === sending) promptsByClientId.delete(key); };
-    // Nothing was sent, or nobody knows: the retry decides
-    sending.then((result) => { if (result.cancelled) forget(); }, forget);
-    return sending;
+  /**
+   * Makes a request that `run` carries out safe to repeat, which a phone does that missed the response: the same `clientId`
+   * never has an effect twice. After a failure, or a result that `isVoid`, the repeated request is a new one.
+   */
+  function oncePerClientId(run, isVoid = () => false) {
+    const results = new BoundedMap(256); // sessionId + clientId -> Promise<result>
+    return async (sessionId, body) => {
+      const { clientId } = body;
+      if (clientId === undefined || clientId === null) return run(sessionId, body);
+      if (typeof clientId !== 'string' || !CLIENT_ID_RE.test(clientId)) {
+        throw new HttpError(400, 'Invalid clientId', { code: 'invalid_client_id' });
+      }
+      const key = `${sessionId}/${clientId}`;
+      const earlier = results.get(key);
+      if (earlier) return earlier;
+      const running = run(sessionId, body);
+      results.set(key, running);
+      const forget = () => { if (results.get(key) === running) results.delete(key); };
+      // Nothing has happened, or nobody knows: the retry decides
+      running.then((result) => { if (isVoid(result)) forget(); }, forget);
+      return running;
+    };
   }
+
+  const sendPromptOnce = oncePerClientId(sendPrompt, (result) => result.cancelled);
+
+  /**
+   * Opens a new session with everything before one of the user's messages, or with everything up to the end of the turn
+   * that a message belongs to. The session itself is only read, so it does not matter where else it is open.
+   */
+  async function forkSession(sessionId, { messageId, position = 'before' }) {
+    if (position !== 'before' && position !== 'after') throw new HttpError(400, 'Unknown position');
+    const meta = getConversationMeta(sessionId, acp.getLiveMap());
+    const isTyped = Date.now() - (promptTypedAt.get(sessionId) ?? 0) < TURN_START_MS;
+    const isRouting = [...routingPrompts].some((route) => route.sessionId === sessionId);
+    if (acp.isBusy(sessionId) || isTyped || isRouting || meta?.status === 'running') throw stillRunning();
+    const point = await findForkPoint(sessionId, String(messageId ?? ''), { withTurnEnd: position === 'after' });
+    if (!point) throw new HttpError(409, 'This message is no longer part of the session.', { code: 'fork_target_gone' });
+    if (position === 'before' && point.role !== 'user') throw new HttpError(400, 'Only a message of the user can be forked before');
+    const cwd = sessionFolder(sessionId);
+    const stepCount = position === 'before' ? point.stepIndex : point.turnEnd;
+    const session = stepCount === 0
+      ? await acp.createSession({ cwd: cwd || os.homedir() })
+      : await acp.forkSession(sessionId, { cwd, lastStep: position === 'before' ? stepCount - 1 : point.stepIndex, stepCount });
+    return { session, text: point.text };
+  }
+
+  const forkSessionOnce = oncePerClientId(forkSession);
 
   async function handleRequest(req, res) {
     const url = new URL(req.url || '/', 'https://localhost');
@@ -851,6 +960,7 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
         models,
         customizations,
         commands: getSlashCommands(),
+        capabilities: CAPABILITIES,
         pendingPermissions: pendingPermissions(),
       });
     }
@@ -902,7 +1012,7 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
           rev,
           meta: meta || {
             id: sessionId,
-            title: live?.title || 'New session',
+            title: state.title,
             cwd,
             workspaceName: cwd ? path.basename(cwd) : '',
             status: live?.running ? 'running' : 'idle',
@@ -931,11 +1041,14 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
           artifacts: state.artifacts,
           messages: state.messages,
           hasEarlierMessages: state.hasEarlierMessages,
+          forkedFrom: state.forkedFrom,
+          actions: state.actions,
         }, { revalidate: true });
       }
 
       if (action === 'earlier' && method === 'GET') {
-        const page = readEarlierMessages(sessionId, url.searchParams.get('before') || '');
+        const [before, until] = ['before', 'until'].map((name) => url.searchParams.get(name) || '');
+        const page = until ? await readMessagesUntil(sessionId, before, until) : readEarlierMessages(sessionId, before);
         // Not 404: that is how a daemon without this route answers
         if (!page) throw new HttpError(409, 'The transcript has changed, load the session again.');
         return sendJson(res, 200, page);
@@ -944,6 +1057,23 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
       if (!action && method === 'DELETE') {
         await removeConversation(sessionId);
         return sendJson(res, 200, { ok: true });
+      }
+
+      if (action === 'search' && method === 'GET') {
+        const { searchParams } = url;
+        return sendJson(res, 200, await searchTranscript(sessionId, searchParams.get('q'), {
+          limit: searchParams.get('limit'),
+          isRunning: acp.isBusy(sessionId) || getConversationMeta(sessionId)?.status === 'running',
+          isCancelled: () => res.destroyed, // While somebody types, every further letter is a new search
+        }));
+      }
+
+      if (action === 'rename' && method === 'POST') {
+        return sendJson(res, 200, await renameSession(sessionId, await readJsonBody(req)));
+      }
+
+      if (action === 'fork' && method === 'POST') {
+        return sendJson(res, 201, await forkSessionOnce(sessionId, await readJsonBody(req)));
       }
 
       if (action === 'prompt' && method === 'POST') {
