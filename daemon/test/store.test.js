@@ -14,6 +14,7 @@ import {
 const store = await import('../src/store.js');
 const { JsonlFollower, isLineStart, readLinesBefore } = await import('../src/jsonl-reader.js');
 const { getGitDiff, getGitSummary, parseGitStatus } = await import('../src/system.js');
+const { searchWorkspaceFiles } = await import('../src/workspace-files.js');
 
 before(createDatabase);
 
@@ -699,6 +700,9 @@ describe('git', () => {
         touchFiles(10);
         await getGitSummary(dir);
         await getGitDiff(dir);
+        for (const query of ['', 'file']) {
+          assert.ok((await searchWorkspaceFiles(dir, query)).files.some((file) => file.path === 'file.txt'), 'still searchable');
+        }
         assert.equal(fs.existsSync(ran), false);
       });
     }

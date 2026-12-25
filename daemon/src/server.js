@@ -59,6 +59,7 @@ import { TerminalApprovals } from './terminal-approvals.js';
 import { configureTerminal } from './terminal-config.js';
 import { answerTerminalQuestion } from './terminal-question.js';
 import { isOrchestrator, readStatusRow, readTerminalState } from './terminal-screen.js';
+import { searchWorkspaceFiles } from './workspace-files.js';
 
 const MAX_BODY_BYTES = 16 * 1024 * 1024; // Allow image attachments up to 16MB
 const MAX_DISCARDED_BYTES = 8 * MAX_BODY_BYTES;
@@ -712,6 +713,9 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
   // A new session is not in the database before its first turn
   const sessionFolders = () => [...acp.sessions.values()].map((s) => s.cwd).filter(Boolean).concat(listSessionFolders());
 
+  const sessionFolder = (sessionId) =>
+    acp.getSessionState(sessionId)?.cwd || getConversationMeta(sessionId, acp.getLiveMap())?.cwd || '';
+
   const routingPrompts = new Set(); // { sessionId, cancelled } of prompts still looking for their terminal or agent
 
   const promptTypedAt = new BoundedMap(256); // sessionId -> epoch ms of the prompt that started a turn in its terminal
@@ -1023,12 +1027,18 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
       }
 
       if (action === 'git' && method === 'GET') {
-        const meta = getConversationMeta(sessionId, acp.getLiveMap());
-        const live = acp.getSessionState(sessionId);
-        const cwd = live?.cwd || meta?.cwd || '';
+        const cwd = sessionFolder(sessionId);
         const filePath = url.searchParams.get('file') || '';
         const [summary, diff] = await Promise.all([getGitSummary(cwd, { fresh: true }), getGitDiff(cwd, filePath)]);
         return sendJson(res, 200, { ...summary, diff: diff.diff });
+      }
+
+      if (action === 'files' && method === 'GET') {
+        const { searchParams } = url;
+        const found = await searchWorkspaceFiles(sessionFolder(sessionId), searchParams.get('q'), searchParams.get('limit') ?? undefined);
+        // Not 404: that is how a daemon without this route answers
+        if (!found) throw new HttpError(409, 'The working folder of this session does not exist.', { code: 'session_folder_missing' });
+        return sendJson(res, 200, found);
       }
     }
 

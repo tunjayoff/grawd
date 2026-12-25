@@ -1,6 +1,7 @@
 package com.tunjayoff.grawd.ui.screens
 
 import android.content.Intent
+import android.widget.Toast
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
@@ -8,6 +9,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -44,6 +46,7 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Difference
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Psychology
@@ -87,7 +90,9 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
@@ -105,6 +110,7 @@ import com.tunjayoff.grawd.data.EarlierMessages
 import com.tunjayoff.grawd.data.GitSummary
 import com.tunjayoff.grawd.data.GrawdRepository
 import com.tunjayoff.grawd.data.ToolCallItem
+import com.tunjayoff.grawd.data.WorkspaceFile
 import com.tunjayoff.grawd.ui.components.ActivityImageStrip
 import com.tunjayoff.grawd.ui.components.ActivityInspectorSheet
 import com.tunjayoff.grawd.ui.components.ChatComposer
@@ -148,6 +154,8 @@ private sealed interface DisplayItem {
 
     data class User(
         override val key: String,
+        /** What the workstation calls the message; [key] may differ from it. */
+        val messageId: String,
         val text: String,
         val imageCount: Int,
         val attachments: List<String>,
@@ -201,7 +209,7 @@ private fun buildDisplayItems(messages: List<ChatMessage>): List<DisplayItem> {
         when (msg.role) {
             "user" -> {
                 flushActivity()
-                out.add(DisplayItem.User(unique(msg.id), msg.text, msg.imageCount, msg.attachments))
+                out.add(DisplayItem.User(unique(msg.id), msg.id, msg.text, msg.imageCount, msg.attachments))
             }
             "system" -> {
                 flushActivity()
@@ -278,6 +286,10 @@ fun ChatScreen(
     val attachPhoto = rememberPhotoAttacher(draft)
     val dictate = rememberDictation(draft, repo.settings.language.collectAsState().value)
 
+    val searchFiles: suspend (String) -> List<WorkspaceFile>? = remember(repo, state.sessionId) {
+        { query -> repo.searchFiles(state.sessionId, query) }
+    }
+
     var showModelSheet by remember { mutableStateOf(false) }
     var showModeSheet by remember { mutableStateOf(false) }
     var showUsageSheet by remember { mutableStateOf(false) }
@@ -332,6 +344,9 @@ fun ChatScreen(
         isPrepared = true
     }
     val showsList = isPrepared && !deferMessageList
+
+    // Something else may take its place at the bottom
+    val showsComposer = permissions.isEmpty() && !state.isArchived && state.pendingQuestion == null
 
     var didInitialScroll by remember(state.sessionId) { mutableStateOf(false) }
     LaunchedEffect(state.sessionId, state.isLoading, displayItems.size, showsList) {
@@ -609,10 +624,10 @@ fun ChatScreen(
                             items(displayItems, key = { it.key }) { item ->
                                 when (item) {
                                     is DisplayItem.User -> UserBubble(
-                                        text = item.text,
-                                        imageCount = item.imageCount,
-                                        attachments = item.attachments,
+                                        message = item,
                                         onOpenAttachment = openLink,
+                                        onTap = dismissKeyboard,
+                                        onReuse = if (showsComposer) draft::reuse else null,
                                     )
                                     is DisplayItem.SystemNote -> SystemDividerNote(item.text)
                                     is DisplayItem.ActivityGroup -> CompactActivityRow(
@@ -794,6 +809,7 @@ fun ChatScreen(
                         onPickModel = { showModelSheet = true },
                         onStop = { repo.cancelActiveTurn() },
                         onSend = { text, images, clientId -> repo.sendPrompt(text, images, clientId) },
+                        searchFiles = searchFiles,
                         onOpenSheet = { sheet ->
                             when (sheet) {
                                 SheetCommand.MODEL -> showModelSheet = true
@@ -1093,19 +1109,25 @@ private fun StatusStripPill(strip: StatusStrip, onClick: () -> Unit) {
 
 @Composable
 private fun UserBubble(
-    text: String,
-    imageCount: Int,
-    attachments: List<String>,
+    message: DisplayItem.User,
     onOpenAttachment: (String) -> Unit,
+    onTap: () -> Unit,
+    onReuse: ((String) -> Unit)?,
 ) {
     val palette = LocalGrawdPalette.current
     val s = LocalStrings.current
-    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+    val (_, messageId, text, imageCount, attachments) = message
+    // The menu leaves together with its message, for example when that is rewound on the PC
+    var isMenuOpen by remember(messageId, text) { mutableStateOf(false) }
+    // Images alone have nothing to copy or to reuse
+    val openMenu: (() -> Unit)? = if (text.isBlank()) null else ({ isMenuOpen = true })
+    Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
         Column(
             modifier = Modifier
                 .widthIn(max = 310.dp)
                 .clip(RoundedCornerShape(20.dp, 20.dp, 6.dp, 20.dp))
                 .background(palette.userBubble)
+                .then(if (openMenu == null) Modifier else Modifier.messageActions(text, onTap, onReuse, openMenu))
                 .padding(horizontal = 16.dp, vertical = 11.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -1121,7 +1143,11 @@ private fun UserBubble(
                                 .clip(RoundedCornerShape(10.dp))
                                 .background(palette.pill)
                                 .border(1.dp, palette.border, RoundedCornerShape(10.dp))
-                                .clickable { onOpenAttachment(filePath) }
+                                .combinedClickable(
+                                    onClick = { onOpenAttachment(filePath) },
+                                    onLongClickLabel = s.messageActions,
+                                    onLongClick = openMenu,
+                                )
                                 .padding(horizontal = 10.dp, vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -1150,8 +1176,110 @@ private fun UserBubble(
                 Text(text = text, style = MaterialTheme.typography.bodyLarge, color = palette.textPrimary)
             }
         }
+        // The menu opens at the edge of what surrounds it, which is to be the end of the bubble
+        Box(modifier = Modifier.align(Alignment.BottomEnd)) {
+            MessageMenu(
+                isOpen = isMenuOpen,
+                text = text,
+                hasAttachments = imageCount > 0 || attachments.isNotEmpty(),
+                onReuse = onReuse,
+                onDismiss = { isMenuOpen = false },
+            )
+        }
     }
 }
+
+/** Long press opens the menu; a screen reader offers its entries directly. A tap does what it does anywhere in the chat. */
+@Composable
+private fun Modifier.messageActions(
+    text: String,
+    onTap: () -> Unit,
+    onReuse: ((String) -> Unit)?,
+    onOpenMenu: () -> Unit,
+): Modifier {
+    val s = LocalStrings.current
+    val context = LocalContext.current
+    @Suppress("DEPRECATION")
+    val clipboard = LocalClipboardManager.current
+    val actions = buildList {
+        add(CustomAccessibilityAction(s.copyMessage) {
+            clipboard.setText(AnnotatedString(text))
+            Toast.makeText(context, s.copied, Toast.LENGTH_SHORT).show()
+            true
+        })
+        if (onReuse != null) add(CustomAccessibilityAction(s.reuseMessage) { onReuse(text); true })
+    }
+    return this
+        .semantics { customActions = actions }
+        .combinedClickable(
+            interactionSource = null,
+            indication = null,
+            onClick = onTap,
+            onLongClickLabel = s.messageActions,
+            onLongClick = onOpenMenu,
+        )
+}
+
+@Composable
+private fun MessageMenu(
+    isOpen: Boolean,
+    text: String,
+    hasAttachments: Boolean,
+    onReuse: ((String) -> Unit)?,
+    onDismiss: () -> Unit,
+) {
+    val palette = LocalGrawdPalette.current
+    val s = LocalStrings.current
+    @Suppress("DEPRECATION")
+    val clipboard = LocalClipboardManager.current
+    var copied by remember { mutableStateOf(false) }
+    LaunchedEffect(copied) {
+        if (copied) {
+            delay(COPIED_IN_MENU_MS)
+            onDismiss()
+            copied = false
+        }
+    }
+    DropdownMenu(
+        expanded = isOpen,
+        onDismissRequest = onDismiss,
+        containerColor = palette.surface,
+        shape = RoundedCornerShape(18.dp),
+    ) {
+        DropdownMenuItem(
+            text = { Text(if (copied) s.copied else s.copy, color = palette.textPrimary) },
+            leadingIcon = {
+                Icon(
+                    imageVector = if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                    contentDescription = null,
+                    tint = if (copied) palette.emerald else palette.textSecondary,
+                )
+            },
+            onClick = {
+                clipboard.setText(AnnotatedString(text))
+                copied = true
+            },
+        )
+        if (onReuse != null) {
+            DropdownMenuItem(
+                text = {
+                    Column {
+                        Text(s.reuseMessage, color = palette.textPrimary)
+                        if (hasAttachments) Text(s.reuseTextOnly, fontSize = 12.sp, color = palette.textMuted)
+                    }
+                },
+                leadingIcon = { Icon(Icons.Rounded.Edit, contentDescription = null, tint = palette.textSecondary) },
+                onClick = {
+                    onDismiss()
+                    onReuse(text)
+                },
+            )
+        }
+    }
+}
+
+/** Long enough to see that it worked. */
+private const val COPIED_IN_MENU_MS = 600L
 
 @Composable
 private fun SystemDividerNote(text: String) {

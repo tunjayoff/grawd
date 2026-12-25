@@ -14,6 +14,8 @@ const DIALOG_KEYS = /^\s*(?:Keyboard: |↑\/↓ (?:[Nn]avigate|[Ss]croll)\b|←\
 // The list of agents beside the chat (agy 1.6): the keyboard belongs to it, and this key leads back
 const AGENTS_VIEW = /alt\+\] chat\s+│/;
 const RULE = /^\s*─{10,}\s*$/;
+// Keep in sync with scripts/grawd-bridge.py
+const ENDS_IN_MENTION = /(?:^|\s)@\S*$/;
 
 /** The messages waiting in agy's queue: the block of rows whose last one names the key that sends them now. */
 export function extractQueued(lines) {
@@ -53,3 +55,9 @@ export function showsLines(lines, expected) {
   const wanted = expected.map(plain);
   return lines.some((_, i) => wanted.every((line, j) => i + j < lines.length && plain(lines[i + j]) === line));
 }
+
+/**
+ * While a file is being named at the end of the text, agy lists matches, and Enter would pick one instead of sending.
+ * A space closes that list; agy drops it from the message.
+ */
+export const closeMention = (text) => (ENDS_IN_MENTION.test(text) ? `${text} ` : text);

@@ -133,6 +133,19 @@ class DaemonEndToEndTest {
     }
 
     @Test
+    fun `files of the session are searched by name`() = runBlocking {
+        val folder = File(started.home, "proje").apply { mkdirs() }
+        File(folder, "alt klasör").mkdirs()
+        File(folder, "alt klasör/çıktı.txt").writeText("")
+        val sessionId = repo.createAndOpenSession(folder.path, null, null, null)
+        assertEquals(listOf(WorkspaceFile("alt klasör/çıktı.txt", "file")), repo.searchFiles(sessionId, "çıktı"))
+        assertEquals(listOf(WorkspaceFile("alt klasör/", "directory")), repo.searchFiles(sessionId, ""))
+        assertEquals(emptyList<WorkspaceFile>(), repo.searchFiles(sessionId, "../"))
+        assertEquals("not a daemon without this route", null, repo.searchFiles("3f2504e0-4f89-11d3-9a0c-0305e82c3301", "a"))
+        assertEquals(1, repo.searchFiles(sessionId, "alt")?.count { it.isDirectory })
+    }
+
+    @Test
     fun `files are read with ranges over the pinned connection`() = runBlocking {
         val log = File(started.home, "task çıktı.log").apply { writeText("begin\n" + "x".repeat(5000) + "\nend") }
         assertEquals("begin", String(repo.api.readFileBytes(log.path, "", 5)))

@@ -227,27 +227,27 @@ export function configOverrides(configOutput) {
   });
 }
 
-async function readConfigOverrides(cwd) {
+async function readConfigOverrides(cwd, timeoutMs) {
   const args = ['config', '-z', '--show-scope', '--get-regexp', '^(filter|hook)\\..*\\.'];
-  const { stdout, truncated } = await spawnGit(cwd, args, GIT_STATUS_MAX_BYTES, { emptyExitCode: 1 });
+  const { stdout, truncated } = await spawnGit(cwd, args, GIT_STATUS_MAX_BYTES, { emptyExitCode: 1, timeoutMs });
   if (truncated) throw new Error('too much git configuration to check');
   return configOverrides(stdout);
 }
 
 /** Runs git without letting the repository choose any command to execute. */
-async function runGit(cwd, args, maxBytes) {
-  const config = [...GIT_SAFE_CONFIG, ...GIT_OUTPUT_CONFIG, ...await readConfigOverrides(cwd)];
-  return spawnGit(cwd, [...config.flatMap((entry) => ['-c', entry]), ...args], maxBytes);
+export async function runGit(cwd, args, maxBytes, { timeoutMs = GIT_TIMEOUT_MS } = {}) {
+  const config = [...GIT_SAFE_CONFIG, ...GIT_OUTPUT_CONFIG, ...await readConfigOverrides(cwd, timeoutMs)];
+  return spawnGit(cwd, [...config.flatMap((entry) => ['-c', entry]), ...args], maxBytes, { timeoutMs });
 }
 
 /** Keeps at most `maxBytes` of output, so an oversized result is cut instead of lost. */
-function spawnGit(cwd, args, maxBytes, { emptyExitCode = 0 } = {}) {
+function spawnGit(cwd, args, maxBytes, { emptyExitCode = 0, timeoutMs = GIT_TIMEOUT_MS } = {}) {
   return new Promise((resolve, reject) => {
     // The agent and the user run git here too; a viewer must never take the index lock
     const proc = spawn('git', ['--no-optional-locks', ...args], {
       cwd,
       env: { ...process.env, ...GIT_SAFE_ENV },
-      timeout: GIT_TIMEOUT_MS,
+      timeout: timeoutMs,
       stdio: ['ignore', 'pipe', 'ignore'],
       windowsHide: true,
     });
@@ -373,7 +373,7 @@ export async function getGitDiff(cwd, filePath = '') {
 }
 
 // The native variant also returns the real spelling where file names ignore case, or have 8.3 aliases
-const realPath = (target) => fs.realpathSync.native(target);
+export const realPath = (target) => fs.realpathSync.native(target);
 
 /** Resolves symlinks before comparing, so a link inside the home directory cannot lead out of it. */
 /**
@@ -513,8 +513,14 @@ const SECRET_HOME_PATHS = [
   'AppData/Local/BraveSoftware',
 ];
 
-/** A secret folder is often a link itself, for example into a dotfiles repository; both places count. */
-function secretLocations() {
+// Ignoring case everywhere is the safe side: macOS and Windows do so for file names
+const comparable = (resolvedPath) => resolvedPath.normalize('NFC').toLowerCase();
+
+/**
+ * Where credentials are kept, for `isSecretPath`: look it up once to check many paths. A secret folder is often a link
+ * itself, for example into a dotfiles repository; both places count.
+ */
+export function secretLocations() {
   const home = realPath(os.homedir());
   return SECRET_HOME_PATHS.flatMap((secret) => {
     const location = path.join(home, secret);
@@ -523,13 +529,13 @@ function secretLocations() {
     } catch {
       return [location]; // Does not exist
     }
-  });
+  }).map(comparable);
 }
 
-function isSecretPath(resolvedPath) {
-  // Ignoring case everywhere is the safe side: macOS and Windows do so for file names
-  const target = resolvedPath.toLowerCase();
-  return secretLocations().some((secret) => isInsideDirectory(secret.toLowerCase(), target));
+/** `resolvedPath` has to be absolute and normalized. */
+export function isSecretPath(resolvedPath, locations = secretLocations()) {
+  const target = comparable(resolvedPath);
+  return locations.some((secret) => target.startsWith(secret) && (target.length === secret.length || target[secret.length] === path.sep));
 }
 
 /** The existing file a link points to, or ''. */

@@ -14,7 +14,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { AGY_PRESENCE_DIR, TERMINALS_DIR } from '../daemon/src/config.js';
 import { Screen } from './screen.js';
-import { extractQueued, isKeyboardTaken, showsLines } from './tui-queue.js';
+import { closeMention, extractQueued, isKeyboardTaken, showsLines } from './tui-queue.js';
 
 const PASTE_START = '\x1b[200~';
 const PASTE_END = '\x1b[201~';
@@ -169,7 +169,7 @@ async function runBridged(agyBin, args, pty, native) {
   function injectPrompt(text, attachments) {
     // Every image path needs its own paste for the TUI to attach it natively
     for (const filePath of attachments) send(bracketedPaste(filePath), 160);
-    if (text) send(bracketedPaste(text), 100);
+    if (text) send(bracketedPaste(closeMention(text)), 100);
     send('\r');
   }
 

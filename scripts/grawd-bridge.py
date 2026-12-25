@@ -61,6 +61,9 @@ TERMINAL_TOKEN_RE = re.compile(
     r"|([^\x00-\x1f\x7f]+)"
 )
 MAX_PENDING_SEQUENCE = 4096
+# While a file is being named at the end of the text, agy lists matches, and Enter would pick one instead of sending.
+# Keep in sync with windows/tui-queue.js
+ENDS_IN_MENTION_RE = re.compile(r"(?:^|\s)@\S*$")
 
 
 class Screen:
@@ -693,6 +696,8 @@ def main() -> int:
                                 # Paste each image path in its own standalone bracketed paste so agy TUI attaches it natively
                                 for img_path in attachments:
                                     pty_writer.send(bracketed_paste(img_path), settle=ATTACHMENT_SETTLE_S)
+                                if ENDS_IN_MENTION_RE.search(text):
+                                    text += " "
                                 if text:
                                     pty_writer.send(bracketed_paste(text), settle=PASTE_SETTLE_S)
                                 pty_writer.send(b"\r")

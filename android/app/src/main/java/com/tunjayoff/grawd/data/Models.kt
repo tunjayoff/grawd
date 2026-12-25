@@ -141,6 +141,23 @@ data class SlashCommandInfo(
     val description: String = "",
 )
 
+/** A file or folder in the working folder of a session. [path] is relative to it and uses "/"; that of a folder ends with one. */
+@Serializable
+data class WorkspaceFile(
+    val path: String = "",
+    val kind: String = "file",
+) {
+    val isDirectory: Boolean get() = kind == "directory"
+    val name: String get() = path.trimEnd('/').substringAfterLast('/')
+    val parent: String get() = path.trimEnd('/').substringBeforeLast('/', "")
+}
+
+@Serializable
+data class WorkspaceFilesResponse(
+    val files: List<WorkspaceFile> = emptyList(),
+    val truncated: Boolean = false,
+)
+
 @Serializable
 data class PlanEntry(
     val content: String = "",

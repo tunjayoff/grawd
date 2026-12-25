@@ -1281,6 +1281,24 @@ class GrawdRepository(
         return git
     }
 
+    /** The connection to a daemon that is too old to search files. An updated one comes with a new connection. */
+    @Volatile
+    private var connectionWithoutFileSearch: ConnectionState? = null
+
+    /** Suggestions while a file is being named, or null when there are none to be had: that is no reason to disturb. */
+    suspend fun searchFiles(sessionId: String, query: String): List<WorkspaceFile>? {
+        val connection = connectionState.value
+        if (connection === connectionWithoutFileSearch) return null
+        return try {
+            api.searchFiles(sessionId, query).files
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if ((e as? ApiException)?.statusCode == HTTP_NOT_FOUND) connectionWithoutFileSearch = connection
+            null
+        }
+    }
+
     suspend fun browseDirectories(path: String = ""): DirectoryBrowseResponse = api.browseDirs(path)
 
     suspend fun createDirectory(parentPath: String, name: String, gitInit: Boolean = false): CreateDirectoryResponse =

@@ -239,6 +239,10 @@ class ApiClient {
     suspend fun getEarlierMessages(sessionId: String, before: String): EarlierMessagesResponse =
         get("/api/sessions/$sessionId/earlier?before=${encode(before)}")
 
+    /** Files and folders in the working folder of the session that fit what is being typed. */
+    suspend fun searchFiles(sessionId: String, query: String): WorkspaceFilesResponse =
+        get("/api/sessions/$sessionId/files?q=${encode(query)}&limit=30")
+
     suspend fun createSession(
         cwd: String,
         modelId: String? = null,

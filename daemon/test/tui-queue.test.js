@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { Screen } from '../../windows/screen.js';
 import { readTerminalState } from '../src/terminal-screen.js';
-import { extractQueued, isDialogOpen, isKeyboardTaken } from '../../windows/tui-queue.js';
+import { closeMention, extractQueued, isDialogOpen, isKeyboardTaken } from '../../windows/tui-queue.js';
 import { PANELS } from './fixtures/panels.js';
 
 // Output as agy 1.5.32 writes it to a terminal of 24 x 80
@@ -104,6 +104,11 @@ test('an editor that agy has started takes the keyboard', () => {
   for (const [name, [chunks, expected]] of Object.entries(EDITORS)) {
     assert.equal(isKeyboardTaken(draw(chunks)), expected, name);
   }
+});
+
+test('a mention at the end of a prompt is closed with a space', () => {
+  for (const text of ['@a', 'see @src/a.txt', 'see\n@çalışma.txt', '@src/', '@']) assert.equal(closeMention(text), `${text} `, text);
+  for (const text of ['see @a.txt please', 'me@example.com', '', 'a @b\nc']) assert.equal(closeMention(text), text);
 });
 
 test('the screen follows the cursor', () => {

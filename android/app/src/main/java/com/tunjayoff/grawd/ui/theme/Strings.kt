@@ -127,7 +127,12 @@ data class AppStrings(
     val sessionArchivedBanner: String,
     val unarchive: String,
     val scrollToBottom: String,
-    val typeSlashForCommands: String,
+    val composerHint: String,
+    val noFilesFound: String,
+    val folder: String,
+    val messageActions: String,
+    val reuseMessage: String,
+    val reuseTextOnly: String,
     val attachImage: String,
     val removeImage: String,
     val stop: String,
@@ -313,6 +318,7 @@ data class AppStrings(
             "permission_not_pending" -> "Bu izin isteği artık beklemiyor."
             "bypass_change_while_running" -> "İzin atlama yalnızca turlar arasında değiştirilebilir. Önce bu turu durdur."
             "folder_not_selected" -> "Çalışma klasörü seçilmedi."
+            "session_folder_missing" -> "Bu oturumun çalışma klasörü yok."
             "folder_not_found" -> "Klasör bulunamadı: ${detail("path")}"
             "agent_exited" -> "agy beklenmedik şekilde kapandı. Mesajı tekrar göndermeyi dene."
             "agent_signed_out" -> "agy'de oturum kapalı. Bilgisayarda agy'yi çalıştırıp giriş yap."
@@ -737,7 +743,12 @@ val EnglishStrings = AppStrings(
     sessionArchivedBanner = "This session has been archived.",
     unarchive = "Unarchive",
     scrollToBottom = "Scroll to bottom",
-    typeSlashForCommands = "Type / for commands",
+    composerHint = "Type / for commands, @ for files",
+    noFilesFound = "No files found",
+    folder = "Folder",
+    messageActions = "Message actions",
+    reuseMessage = "Reuse",
+    reuseTextOnly = "Text only, without attachments",
     attachImage = "Attach image",
     removeImage = "Remove image",
     stop = "Stop",
@@ -972,7 +983,12 @@ val TurkishStrings = AppStrings(
     sessionArchivedBanner = "Bu oturum arşivlendi.",
     unarchive = "Arşivden çıkar",
     scrollToBottom = "En alta kaydır",
-    typeSlashForCommands = "Komutlar için / yazın",
+    composerHint = "Komutlar için /, dosyalar için @",
+    noFilesFound = "Dosya bulunamadı",
+    folder = "Klasör",
+    messageActions = "Mesaj eylemleri",
+    reuseMessage = "Yeniden kullan",
+    reuseTextOnly = "Yalnızca metin, ekler olmadan",
     attachImage = "Görsel ekle",
     removeImage = "Görseli kaldır",
     stop = "Durdur",

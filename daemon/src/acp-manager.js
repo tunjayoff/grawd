@@ -8,6 +8,7 @@ import { CONFIG_DIR } from './config.js';
 import { OwnTurns } from './own-turns.js';
 import { planFromToolCall } from './plan.js';
 import { askedArguments } from './tool-arguments.js';
+import { findMentionedFiles } from './workspace-files.js';
 
 const IDLE_TIMEOUT_MS = 15 * 60 * 1000;
 const BYPASS_MODE = 'bypass';
@@ -339,11 +340,13 @@ export class AcpManager {
     state.running = true;
     this.#starting.set(sessionId, start);
     this.#clearIdle(state);
+    let mentioned;
     try {
       await this.ensureAttached(sessionId, state.cwd, { preferredModeId: modeId || '' });
       if (modelId && modelId !== state.currentModelId) await this.#applyModel(state, modelId);
       if (modeId && modeId !== state.currentModeId) await this.#applyMode(state, modeId);
       if (thoughtLevel) await this.#applyConfigOption(state, 'thought_level', thoughtLevel);
+      mentioned = await findMentionedFiles(state.cwd, text);
       if (!isAttached(state)) throw new Error('ACP process exited before the turn could start');
     } catch (err) {
       state.running = false;
@@ -369,6 +372,7 @@ export class AcpManager {
 
     const prompt = [
       ...(text ? [{ type: 'text', text }] : []),
+      ...mentionBlocks(mentioned),
       ...images.map(({ data, mimeType }) => ({ type: 'image', data, mimeType })),
     ];
     // Deliberately not awaited: progress arrives through notifications
@@ -789,6 +793,17 @@ function requireDirectory(cwd) {
 /** Conversations started without a workspace have no folder on record; those belong to the home directory. */
 function resolveResumeDirectory(cwd) {
   return cwd ? requireDirectory(cwd) : os.homedir();
+}
+
+/**
+ * agy puts the blocks of a prompt together without anything in between, and a link becomes "@[/path]". In lines of their
+ * own at the end they leave the text as it was typed; `withoutMentionLinks()` in store.js takes them off again.
+ */
+function mentionBlocks(files) {
+  return files.flatMap(({ uri, name }, i) => [
+    { type: 'text', text: i === 0 ? '\n\n' : '\n' },
+    { type: 'resource_link', uri, name },
+  ]);
 }
 
 function initialize(worker) {

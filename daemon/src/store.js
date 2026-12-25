@@ -690,6 +690,22 @@ const MENTION = /(?<![\w@])@\[([^\]\n]+)\](?!\()/g;
 /** agy records a file that was typed as "@src/a.txt" as "@[src/a.txt]". */
 export const plainMentions = (text) => text.replace(MENTION, '@$1');
 
+const MENTION_LINK = /^@\[(.+)\]$/;
+
+/** Without the links that `mentionBlocks()` in acp-manager.js has added for files which the text itself names. */
+function withoutMentionLinks(text) {
+  const lines = text.split('\n');
+  let end = lines.length;
+  while (end > 0 && MENTION_LINK.test(lines[end - 1])) end--;
+  if (end === lines.length || end < 2 || lines[end - 1] !== '') return text;
+  const typed = lines.slice(0, end - 1).join('\n').replaceAll('\\', '/');
+  const isNamed = (line) => {
+    const parts = line.match(MENTION_LINK)[1].replaceAll('\\', '/').split('/');
+    return parts.some((_, i) => i > 0 && ['@', '@[', '@./', '@[./'].some((start) => typed.includes(start + parts.slice(i).join('/'))));
+  };
+  return lines.slice(end).every(isNamed) ? lines.slice(0, end - 1).join('\n') : text;
+}
+
 export function stripUserRequestTags(text, platform = process.platform) {
   if (!text) return '';
   const match = text.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/);
@@ -699,7 +715,7 @@ export function stripUserRequestTags(text, platform = process.platform) {
   cleaned = cleaned
     .replace(new RegExp(`${uploadPath.source}\\s*`, 'gi'), '')
     .trim();
-  return plainMentions(cleaned);
+  return plainMentions(withoutMentionLinks(cleaned));
 }
 
 export function findAttachmentPaths(text, platform = process.platform) {

@@ -9,11 +9,13 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
@@ -42,6 +44,7 @@ import com.tunjayoff.grawd.data.QuestionAnswerInput
 import com.tunjayoff.grawd.data.QuestionItem
 import com.tunjayoff.grawd.data.SlashCommandInfo
 import com.tunjayoff.grawd.data.ThemeMode
+import com.tunjayoff.grawd.data.WorkspaceFile
 import com.tunjayoff.grawd.ui.components.ChatComposer
 import com.tunjayoff.grawd.ui.components.ChatDraft
 import com.tunjayoff.grawd.ui.components.MarkdownView
@@ -56,6 +59,7 @@ import com.tunjayoff.grawd.ui.theme.EnglishStrings
 import com.tunjayoff.grawd.ui.theme.GrawdTheme
 import com.tunjayoff.grawd.ui.theme.TurkishStrings
 import java.io.File
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
@@ -258,6 +262,63 @@ class CardsTest {
         assertEquals(1, opened.size)
     }
 
+    private fun showComposer(draft: ChatDraft, searchFiles: suspend (String) -> List<WorkspaceFile>?) = show {
+        ChatComposer(draft, emptyList(), false, "auto", "Neon", "High", {}, {}, {}, {}, {}, { _, _, _ -> }, searchFiles = searchFiles)
+    }
+
+    private fun waitForText(text: String) =
+        compose.waitUntil(30_000) { compose.onAllNodesWithText(text).fetchSemanticsNodes().isNotEmpty() }
+
+    @Test
+    fun `an @ suggests files, and a folder leads to what is in it`() {
+        val draft = ChatDraft()
+        val asked = mutableListOf<String>()
+        showComposer(draft) { query ->
+            asked += query
+            if (query == "my docs/") listOf(WorkspaceFile("my docs/plan.md")) else listOf(WorkspaceFile("my docs/", "directory"), WorkspaceFile("lib/my.kt"))
+        }
+        draft.append("see @my")
+        waitForText("my docs/")
+        compose.onNodeWithText("lib").assertIsDisplayed()
+        compose.onNodeWithContentDescription(EnglishStrings.folder).assertExists()
+        compose.onNodeWithText("my docs/").performClick()
+        assertEquals("see @my docs/", draft.text.text.toString())
+        waitForText("plan.md")
+        compose.onNodeWithText("plan.md").performClick()
+        assertEquals("see @my docs/plan.md ", draft.text.text.toString())
+        compose.waitForIdle()
+        compose.onNodeWithText("plan.md").assertDoesNotExist()
+        assertEquals(listOf("my", "my docs/"), asked)
+    }
+
+    @Test
+    fun `only the name that is typed last is searched for`() {
+        val draft = ChatDraft()
+        val asked = mutableListOf<String>()
+        val finished = mutableListOf<String>()
+        val answers = mapOf("a" to CompletableDeferred(), "abc" to CompletableDeferred<List<WorkspaceFile>?>())
+        compose.mainClock.autoAdvance = false
+        showComposer(draft) { query -> asked += query; answers.getValue(query).await().also { finished += query } }
+        fun type(text: String, forMs: Long) {
+            draft.text.setTextAndPlaceCursorAtEnd(text)
+            Snapshot.sendApplyNotifications()
+            compose.mainClock.advanceTimeBy(forMs)
+        }
+        type("@a", 300)
+        assertEquals(listOf("a"), asked)
+        type("@ab", 60)
+        type("@abc", 300)
+        assertEquals("the one in between was never sent", listOf("a", "abc"), asked)
+        answers.getValue("a").complete(listOf(WorkspaceFile("outdated.txt")))
+        answers.getValue("abc").complete(emptyList())
+        compose.mainClock.advanceTimeBy(300)
+        assertEquals(listOf("abc"), finished)
+        compose.onNodeWithText("outdated.txt").assertDoesNotExist()
+        compose.onNodeWithText(EnglishStrings.noFilesFound).assertIsDisplayed()
+        type("@abc ", 300)
+        compose.onNodeWithText(EnglishStrings.noFilesFound).assertDoesNotExist()
+    }
+
     @Test
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
     fun `the number of a list item stays on one line`() {
@@ -299,6 +360,8 @@ class CardsTest {
     fun `every new text exists in both languages`() {
         assertTrue(EnglishStrings.confirmPairingBody != TurkishStrings.confirmPairingBody)
         assertTrue(EnglishStrings.signedOutReason != TurkishStrings.signedOutReason)
+        assertEquals("Yeniden kullan" to "Dosya bulunamadı", TurkishStrings.reuseMessage to TurkishStrings.noFilesFound)
+        assertEquals("Komutlar için /, dosyalar için @", TurkishStrings.composerHint)
         assertTrue(EnglishStrings.fallbackCommands.zip(TurkishStrings.fallbackCommands).none { (en, tr) -> en.description == tr.description })
     }
 

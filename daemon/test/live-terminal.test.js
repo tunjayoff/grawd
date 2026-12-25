@@ -64,6 +64,19 @@ test('a bridged terminal reports its conversation and receives long prompts inta
   assert.deepEqual(fs.readdirSync(SOCK_DIR), []);
 });
 
+test('a prompt that ends in a mention closes the list of files before Enter', async () => {
+  const bridge = new TerminalBridge();
+  const { id, child, readInput } = await startBridged(bridge);
+  let typed = '';
+  for (const [text, pasted] of [['see @src/ü.txt', 'see @src/ü.txt '], ['@a', '@a '], ['see @a now', 'see @a now'], ['me@a.com', 'me@a.com']]) {
+    assert.equal((await bridge.injectPrompt(id, text)).ok, true);
+    typed += `\x1b[200~${pasted}\x1b[201~\r`;
+    await waitFor(() => readInput() === typed, JSON.stringify(pasted));
+  }
+  await bridge.sendRawKeys(id, 'quit');
+  await child.exited;
+});
+
 test('a malformed bridge request is rejected instead of being acknowledged', async () => {
   const bridge = new TerminalBridge();
   const { id, child, term } = await startBridged(bridge);

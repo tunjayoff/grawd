@@ -88,6 +88,11 @@ test('Windows terminal bridge', { skip: process.platform !== 'win32' && 'needs C
     assert.equal(pasted.replace(/\r\n?/g, '\n'), text);
   });
 
+  await t.test('a mention at the end is closed before Enter', async () => {
+    assert.equal((await bridge.injectPrompt(id, 'see @a.txt')).ok, true);
+    await waitFor(() => main.input().includes(`${PASTE_START}see @a.txt ${PASTE_END}\r`), 'the prompt');
+  });
+
   await t.test('attachments are pasted one by one', async () => {
     const image = path.join(home, 'my photo.png');
     assert.equal((await bridge.injectPrompt(id, 'look', [image])).ok, true);

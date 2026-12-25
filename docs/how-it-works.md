@@ -52,6 +52,17 @@ Both can be changed from the message box. In a terminal, the bridge does what yo
 
 Unsent text in the terminal's input box is left alone; the model can be changed once it is gone. While the list of agents (`Alt+[`, `agy` 1.6) is open beside the chat, the phone types nothing. Terminal tabs opened before an update of Grawd have to be opened again.
 
+## Mentioning files
+
+Typing `@` suggests files and folders from the working folder of the session. In a Git repository these are the tracked and new files, without what `.gitignore` leaves out. Elsewhere the search goes six levels deep and skips hidden folders and `node_modules`; for a session in the home directory it only lists the top level.
+
+`agy` treats the result differently, measured with 1.5.32 on Linux:
+
+- **Outside of a terminal**, `agy acp` leaves `@src/a.txt` as plain text. The daemon therefore adds a link to every mentioned file that exists in the working folder. The phone does not show these links.
+- **In a terminal**, the mention is typed as plain text. The agent can open the file, but `agy` does not announce it to the model as it does for a file picked from its own list.
+
+`agy` opens that list while a message ends in a mention, and `Enter` would then pick a file instead of sending. The bridge closes it with a space first; terminal tabs opened before this update have to be opened again for that.
+
 ## Commands and rewinding
 
 The phone answers `/model`, `/mode`, `/usage`, `/diff`, `/tasks`, `/agents` and `/artifact` with a sheet of its own. Commands that only open a panel in the terminal or change what it shows, such as `/resume`, `/config` or `/rewind`, are refused, and nothing is sent. Outside of a terminal they would reach the model as plain text.
@@ -70,7 +81,8 @@ For that to work while you use other apps, turn on *Settings → Notifications �
 - A pairing link opened on the phone only takes effect after confirmation. Compare the fingerprint with the output of `npm run pair`.
 - The access token is stored encrypted with the Android Keystore and is only sent in the `Authorization` header. It does not expire by itself; renew it with `--rotate-token` or in the app under *Settings → Workstation*.
 - Whoever has the token can run commands on the PC through `agy`. File previews are limited to the home directory, without credential folders such as `~/.ssh` or browser profiles.
-- Looking at a session never runs commands that its repository configures, such as Git filters, hooks or a file system monitor. Filters from your own Git configuration, such as Git LFS, keep working.
+- The file search for `@` only covers the working folder that the session itself has; the phone cannot name another one. It returns relative names, never contents, and leaves out credential folders and links that lead out of the working folder.
+- Looking at a session never runs commands that its repository configures, such as Git filters, hooks or a file system monitor. The file search is held to the same. Filters from your own Git configuration, such as Git LFS, keep working.
 - While a terminal shows a question or an approval, the daemon types no prompt into it, because Enter would answer the dialog. Only an answer to exactly that question or approval is typed.
 - The same goes for the panels of `agy`, such as `/tasks`, `/resume` or `/rewind`, and for an editor that it has opened: as long as the input box does not have the keyboard, the phone types nothing.
 

@@ -1,17 +1,21 @@
 package com.tunjayoff.grawd.ui
 
 import android.app.Application
+import android.content.ClipboardManager
 import android.content.ComponentName
 import androidx.activity.ComponentActivity
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.assertIsNotFocused
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
@@ -161,7 +165,7 @@ class ScreensTest {
             input.performTextInput(command)
             compose.onNodeWithContentDescription("Send").performClick()
             waitForText(shown)
-            input.assertTextContains(EnglishStrings.typeSlashForCommands) // Empty again
+            input.assertTextContains(EnglishStrings.composerHint) // Empty again
             compose.onNode(SemanticsMatcher.keyIsDefined(SemanticsActions.Dismiss)).performSemanticsAction(SemanticsActions.Dismiss)
             compose.waitUntil(30_000) { compose.onAllNodesWithText(shown).fetchSemanticsNodes().isEmpty() }
         }
@@ -202,5 +206,163 @@ class ScreensTest {
         assertTrue(sent, "/grill-me now" in sent)
         compose.mainClock.advanceTimeBy(100)
         assertEquals(0, compose.onAllNodesWithText("/grill-me now").fetchSemanticsNodes().count { it.config.contains(androidx.compose.ui.semantics.SemanticsActions.SetText) })
+    }
+
+    private fun showMessages(vararg messages: String, live: String = "") {
+        workstation.reply(
+            "GET /api/sessions/$SESSION",
+            """{"rev":1,"meta":{"id":"$SESSION","title":"t","cwd":"/w","isActive":true},"live":{$live},"messages":[${messages.joinToString(",")}]}""",
+        )
+        repo.openSession(SESSION)
+        eventuallyTrue("session") { repo.activeChat.value?.isLoading == false }
+        compose.setContent {
+            GrawdTheme(themeMode = ThemeMode.DARK, language = AppLanguage.ENGLISH) { ChatScreen(repo, onBack = {}) }
+        }
+    }
+
+    private fun longPress(text: String) = compose.onNodeWithText(text).performTouchInput { longClick() }
+
+    private val clipboardText
+        get() = ApplicationProvider.getApplicationContext<Application>().getSystemService(ClipboardManager::class.java)
+            .primaryClip?.getItemAt(0)?.text?.toString()
+
+    @Test
+    fun `a long press on an own message copies it`() {
+        showChat(messages = 3)
+        waitForText("message 3")
+        longPress("message 1")
+        compose.onNodeWithText(EnglishStrings.reuseTextOnly).assertDoesNotExist()
+        compose.mainClock.autoAdvance = false
+        compose.onNodeWithText(EnglishStrings.copy).performClick()
+        compose.waitForIdle()
+        compose.mainClock.advanceTimeBy(100)
+        assertEquals("message 1", clipboardText)
+        compose.onNodeWithText(EnglishStrings.copied).assertIsDisplayed()
+        compose.mainClock.autoAdvance = true
+        compose.waitUntil(30_000) { compose.onAllNodesWithText(EnglishStrings.copied).fetchSemanticsNodes().isEmpty() }
+        compose.onNodeWithText(EnglishStrings.reuseMessage).assertDoesNotExist()
+    }
+
+    @Test
+    fun `a message is reused after what has been typed, and not sent by itself`() {
+        showChat(messages = 3)
+        waitForText("message 3")
+        val input = compose.onNode(hasSetTextAction())
+        longPress("message 1")
+        compose.onNodeWithText(EnglishStrings.reuseMessage).performClick()
+        compose.waitForIdle()
+        input.assertTextEquals("message 1").assertIsFocused()
+        longPress("message 3")
+        compose.onNodeWithText(EnglishStrings.reuseMessage).performClick()
+        input.assertTextEquals("message 1\nmessage 3")
+        assertEquals(0, workstation.count("POST /api/sessions/$SESSION/prompt"))
+    }
+
+    @Test
+    fun `a tap on an own message still leaves the message box`() {
+        showChat(messages = 3)
+        waitForText("message 3")
+        val input = compose.onNode(hasSetTextAction())
+        input.performClick().assertIsFocused()
+        compose.onNodeWithText("message 1").performClick()
+        input.assertIsNotFocused()
+        input.performClick().assertIsFocused()
+        compose.onNodeWithText("message 2").performClick()
+        input.assertIsNotFocused()
+    }
+
+    @Test
+    fun `the menu only offers what the message has`() {
+        showMessages(
+            """{"id":"1","role":"user","text":"","imageCount":2}""",
+            """{"id":"2","role":"user","text":"look at this","attachments":["/w/shot.png"]}""",
+        )
+        waitForText("look at this")
+        longPress(EnglishStrings.imagesAttachedCount(2))
+        compose.onNodeWithText(EnglishStrings.copy).assertDoesNotExist()
+        longPress(EnglishStrings.imageAttachment)
+        compose.onNodeWithText(EnglishStrings.reuseTextOnly).assertIsDisplayed()
+        compose.onNodeWithText(EnglishStrings.reuseMessage).performClick()
+        compose.onNode(hasSetTextAction()).assertTextEquals("look at this")
+        // A tap still opens the attachment
+        compose.onNodeWithText(EnglishStrings.imageAttachment).performClick()
+        waitForText("shot.png")
+    }
+
+    @Test
+    fun `without a message box there is nothing to reuse a message in`() {
+        val question = """"pendingQuestion":{"requestId":"q","questions":[{"key":"k","question":"Which?","options":["one"]}]}"""
+        showMessages(message(1), live = question)
+        waitForText("message 1")
+        longPress("message 1")
+        compose.onNodeWithText(EnglishStrings.copy).assertIsDisplayed()
+        compose.onNodeWithText(EnglishStrings.reuseMessage).assertDoesNotExist()
+    }
+
+    @Test
+    fun `the menu of a message that is rewound on the PC closes`() {
+        showChat(messages = 3)
+        waitForText("message 3")
+        longPress("message 3")
+        compose.onNodeWithText(EnglishStrings.copy).assertIsDisplayed()
+        workstation.send(
+            """{"type":"session_delta","sessionId":"$SESSION","baseRev":1,"rev":2,"payload":{"rev":2,""" +
+                """"upserts":[],"removedIds":["2","3"],"messageOrder":["1"]}}""",
+        )
+        eventuallyTrue("rewind") { repo.activeChat.value?.rev == 2L }
+        compose.waitUntil(30_000) { compose.onAllNodesWithText(EnglishStrings.copy).fetchSemanticsNodes().isEmpty() }
+        compose.onNodeWithText("message 3").assertDoesNotExist()
+        longPress("message 1")
+        compose.onNodeWithText(EnglishStrings.copy).assertIsDisplayed()
+    }
+
+    @Test
+    fun `a screen reader offers the actions of a message by name`() {
+        showChat(messages = 3)
+        waitForText("message 3")
+        val config = compose.onNodeWithText("message 1").fetchSemanticsNode().config
+        assertEquals(EnglishStrings.messageActions, config[SemanticsActions.OnLongClick].label)
+        val actions = config[SemanticsActions.CustomActions]
+        assertEquals(listOf(EnglishStrings.copyMessage, EnglishStrings.reuseMessage), actions.map { it.label })
+        compose.runOnIdle { actions.forEach { it.action() } }
+        assertEquals("message 1", clipboardText)
+        compose.onNode(hasSetTextAction()).assertTextEquals("message 1")
+    }
+
+    @Test
+    fun `an @ searches the files of the session`() {
+        workstation.reply(
+            "GET /api/sessions/$SESSION/files",
+            """{"files":[{"path":"src/çalışma notu.txt","kind":"file"}],"truncated":false}""",
+        )
+        showChat(messages = 2)
+        waitForText("message 2")
+        val input = compose.onNode(hasSetTextAction())
+        input.performTextInput("mail a@b.com about @çal&ış")
+        waitForText("çalışma notu.txt")
+        compose.onNodeWithText("çalışma notu.txt").performClick()
+        input.assertTextEquals("mail a@b.com about @src/çalışma notu.txt ")
+        val asked = workstation.requests.filter { "/files" in it.path.orEmpty() }.map { it.requestUrl!!.queryParameter("q") }
+        assertEquals(listOf("çal&ış"), asked)
+    }
+
+    @Test
+    fun `with an older daemon an @ is just a character`() {
+        workstation.reply("POST /api/sessions/$SESSION/prompt", """{"ok":true}""")
+        showChat(messages = 2)
+        waitForText("message 2")
+        val input = compose.onNode(hasSetTextAction())
+        val searches = { workstation.count("GET /api/sessions/$SESSION/files") }
+        input.performTextInput("see @al")
+        compose.waitUntil(30_000) { searches() == 1 }
+        input.performTextInput("pha")
+        compose.mainClock.advanceTimeBy(1_000)
+        compose.waitForIdle()
+        assertEquals("is not asked again", 1, searches())
+        compose.onNodeWithText(EnglishStrings.noFilesFound).assertDoesNotExist()
+        assertEquals(null, repo.activeChat.value!!.error)
+        input.assertTextEquals("see @alpha")
+        compose.onNodeWithContentDescription("Send").performClick()
+        eventuallyTrue("prompt") { workstation.count("POST /api/sessions/$SESSION/prompt") == 1 }
     }
 }
