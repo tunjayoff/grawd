@@ -721,6 +721,19 @@ def main() -> int:
                             else:
                                 resp["ok"] = False
                                 resp["error"] = "Empty prompt"
+                        elif action == "stage_attachments":
+                            # Without Enter: what is attached waits in the input box until somebody sends a message
+                            attachments = [str(p).strip() for p in (req.get("attachments") or []) if str(p).strip()]
+                            if resp["approvalOpen"]:
+                                resp["ok"] = False
+                                resp["error"] = "approval_open"
+                            elif attachments:
+                                for img_path in attachments:
+                                    pty_writer.send(bracketed_paste(img_path), settle=ATTACHMENT_SETTLE_S)
+                                resp["staged"] = True
+                            else:
+                                resp["ok"] = False
+                                resp["error"] = "No attachments"
                         elif action == "cancel":
                             pty_writer.send(encode_keys("\x1b", screen.reports_keys))
                             resp["cancelled"] = True

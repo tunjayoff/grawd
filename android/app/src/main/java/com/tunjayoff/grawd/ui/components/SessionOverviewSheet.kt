@@ -2,6 +2,7 @@ package com.tunjayoff.grawd.ui.components
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -42,7 +43,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.ModalBottomSheetProperties
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -54,9 +55,18 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -271,16 +281,52 @@ private fun StopAllFooter(onClick: () -> Unit) {
     val palette = LocalGrawdPalette.current
     val s = LocalStrings.current
     Column(modifier = Modifier.fillMaxWidth().padding(top = 12.dp)) {
-        TextButton(onClick = onClick) {
-            Text(s.stopAll, fontSize = 15.sp, fontWeight = FontWeight.Medium, color = palette.rose)
-        }
+        StopPillButton(label = s.stopAll, onClick = onClick, modifier = Modifier.padding(horizontal = 8.dp))
         Text(
             text = s.stopAllBody,
             fontSize = 12.5.sp,
             lineHeight = 17.sp,
             color = palette.textMuted,
-            modifier = Modifier.padding(horizontal = 12.dp),
+            modifier = Modifier.padding(start = 8.dp, end = 8.dp, top = 4.dp),
         )
+    }
+}
+
+/** What all buttons that stop something look like: calm, but not to be taken for anything else. */
+@Composable
+private fun Modifier.stopSurface(shape: Shape, onClick: () -> Unit): Modifier {
+    val rose = LocalGrawdPalette.current.rose
+    return clip(shape)
+        .background(rose.copy(alpha = 0.12f))
+        .border(1.dp, rose.copy(alpha = 0.25f), shape)
+        .clickable(role = Role.Button, onClick = onClick)
+}
+
+/** For a row that leads somewhere else when it is tapped. */
+@Composable
+private fun StopIconButton(contentDescription: String, onClick: () -> Unit) {
+    Box(
+        modifier = Modifier.minimumInteractiveComponentSize().size(34.dp).stopSurface(CircleShape, onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(Icons.Rounded.Stop, contentDescription = contentDescription, tint = LocalGrawdPalette.current.rose, modifier = Modifier.size(15.dp))
+    }
+}
+
+@Composable
+private fun StopPillButton(label: String, onClick: () -> Unit, modifier: Modifier = Modifier) {
+    val rose = LocalGrawdPalette.current.rose
+    Row(
+        modifier = modifier
+            .minimumInteractiveComponentSize()
+            .height(38.dp)
+            .stopSurface(RoundedCornerShape(19.dp), onClick)
+            .padding(start = 13.dp, end = 16.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(7.dp),
+    ) {
+        Icon(Icons.Rounded.Stop, contentDescription = null, tint = rose, modifier = Modifier.size(15.dp))
+        Text(label, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = rose, maxLines = 1)
     }
 }
 
@@ -574,9 +620,7 @@ private fun TaskDetailDrillView(
         }
 
         if (onStop != null) {
-            TextButton(onClick = onStop, modifier = Modifier.padding(horizontal = 8.dp)) {
-                Text(s.stop, fontSize = 15.sp, fontWeight = FontWeight.Medium, color = palette.rose)
-            }
+            StopPillButton(label = s.stop, onClick = onStop, modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp))
         }
     }
 }
@@ -631,6 +675,37 @@ private fun PlanTabContent(entries: List<PlanEntry>) {
     }
 }
 
+/**
+ * One row of the subagents. [level] is how deep it is among those that are listed with it, and [continues] tells for each
+ * level down to its own whether another one follows there, to which the line goes on.
+ */
+internal data class AgentRow(val sub: SubagentSummary, val level: Int, val continues: List<Boolean>, val parentTitle: String)
+
+/** The [subs] as a tree. The workstation lists each one below the one that has started it; one without that is at the top. */
+internal fun agentRows(subs: List<SubagentSummary>): List<AgentRow> {
+    val byId = subs.associateBy { it.id }
+    val levels = HashMap<String, Int>()
+    for (sub in subs) levels[sub.id] = if (sub.depth > 0) levels[sub.parentId]?.plus(1) ?: 0 else 0
+    return subs.mapIndexed { index, sub ->
+        val level = levels.getValue(sub.id)
+        val following = subs.subList(index + 1, subs.size)
+        val continues = List(level) { above -> following.map { levels.getValue(it.id) }.firstOrNull { it <= above + 1 } == above + 1 }
+        AgentRow(sub, level, continues, if (level > 0) byId[sub.parentId]?.title.orEmpty() else "")
+    }
+}
+
+/** Those that work, together with the ones they belong to, which can be done or stopped already. */
+internal fun busyBranches(subs: List<SubagentSummary>): Set<String> {
+    val byId = subs.associateBy { it.id }
+    val busy = HashSet<String>()
+    for (sub in subs) {
+        if (!sub.isAtWork) continue
+        var at: SubagentSummary? = sub
+        while (at != null && busy.add(at.id)) at = byId[at.parentId]
+    }
+    return busy
+}
+
 @Composable
 private fun AgentsTabContent(
     subagents: List<SubagentSummary>,
@@ -639,8 +714,10 @@ private fun AgentsTabContent(
 ) {
     val palette = LocalGrawdPalette.current
     val s = LocalStrings.current
-    val activeSubs = remember(subagents) { subagents.filter { it.isAtWork } }
-    val pastSubs = remember(subagents) { subagents.filterNot { it.isAtWork } }
+    val (activeSubs, pastSubs) = remember(subagents) {
+        val busy = busyBranches(subagents)
+        subagents.partition { it.id in busy }.let { (active, past) -> agentRows(active) to agentRows(past) }
+    }
     var pastExpanded by remember { mutableStateOf(false) }
 
     LazyColumn(
@@ -648,13 +725,13 @@ private fun AgentsTabContent(
         verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
         if (activeSubs.isNotEmpty()) {
-            itemsIndexed(activeSubs, key = { _, s -> "act-${s.id}" }) { idx, sub ->
+            itemsIndexed(activeSubs, key = { _, row -> "act-${row.sub.id}" }) { idx, row ->
                 OverviewAgentRow(
-                    sub = sub,
+                    row = row,
                     isFirst = idx == 0,
                     isLast = idx == activeSubs.lastIndex,
-                    onClick = { onOpenSubagent(sub.id) },
-                    onStop = onStop?.let { stop -> { stop(sub) } },
+                    onClick = { onOpenSubagent(row.sub.id) },
+                    onStop = onStop?.takeIf { row.sub.isAtWork }?.let { stop -> { stop(row.sub) } },
                 )
             }
         } else {
@@ -695,12 +772,12 @@ private fun AgentsTabContent(
                 }
             }
             if (pastExpanded) {
-                itemsIndexed(pastSubs, key = { _, s -> "past-${s.id}" }) { idx, sub ->
+                itemsIndexed(pastSubs, key = { _, row -> "past-${row.sub.id}" }) { idx, row ->
                     OverviewAgentRow(
-                        sub = sub,
+                        row = row,
                         isFirst = idx == 0,
                         isLast = idx == pastSubs.lastIndex,
-                        onClick = { onOpenSubagent(sub.id) },
+                        onClick = { onOpenSubagent(row.sub.id) },
                     )
                 }
             }
@@ -708,9 +785,38 @@ private fun AgentsTabContent(
     }
 }
 
+private val AGENT_ROW_START = 16.dp
+private val AGENT_DOT = 8.dp
+private val AGENT_INDENT = 20.dp
+
+/** Deeper ones are drawn below each other: the names need the room. */
+private const val MAX_DRAWN_LEVEL = 4
+
+/** The lines that lead from the dot of a subagent down to those that it has started. */
+private fun DrawScope.drawBranches(continues: List<Boolean>, color: Color) {
+    val width = 1.25.dp.toPx()
+    val middle = size.height / 2
+    val radius = 6.dp.toPx()
+    val shown = continues.takeLast(MAX_DRAWN_LEVEL)
+    shown.forEachIndexed { index, goesOn ->
+        val x = (AGENT_ROW_START + AGENT_DOT / 2 + AGENT_INDENT * index).toPx()
+        val isOwn = index == shown.lastIndex
+        if (goesOn) drawLine(color, Offset(x, if (isOwn) middle - radius else 0f), Offset(x, size.height), width)
+        if (isOwn) {
+            val branch = Path().apply {
+                moveTo(x, 0f)
+                lineTo(x, middle - radius)
+                quadraticTo(x, middle, x + radius, middle)
+                lineTo(x + (AGENT_INDENT - AGENT_DOT / 2 - 4.dp).toPx(), middle)
+            }
+            drawPath(branch, color, style = Stroke(width))
+        }
+    }
+}
+
 @Composable
 private fun OverviewAgentRow(
-    sub: SubagentSummary,
+    row: AgentRow,
     isFirst: Boolean,
     isLast: Boolean,
     onClick: () -> Unit,
@@ -718,7 +824,9 @@ private fun OverviewAgentRow(
 ) {
     val palette = LocalGrawdPalette.current
     val s = LocalStrings.current
+    val sub = row.sub
     val running = sub.isAtWork
+    val lineColor = palette.textMuted.copy(alpha = 0.45f)
     val topR = if (isFirst) 18.dp else 4.dp
     val botR = if (isLast) 18.dp else 4.dp
 
@@ -728,13 +836,21 @@ private fun OverviewAgentRow(
             .clip(RoundedCornerShape(topStart = topR, topEnd = topR, bottomStart = botR, bottomEnd = botR))
             .background(palette.surface)
             .clickable(onClick = onClick)
-            .padding(horizontal = 16.dp, vertical = 13.dp),
+            .drawBehind { drawBranches(row.continues, lineColor) }
+            // Not higher for the button, which needs more room than it shows
+            .padding(
+                start = AGENT_ROW_START + AGENT_INDENT * minOf(row.level, MAX_DRAWN_LEVEL),
+                end = 16.dp,
+                top = if (onStop == null) 13.dp else 7.dp,
+                bottom = if (onStop == null) 13.dp else 7.dp,
+            )
+            .semantics { if (row.parentTitle.isNotEmpty()) stateDescription = s.startedBy(row.parentTitle) },
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Box(
             modifier = Modifier
-                .size(8.dp)
+                .size(AGENT_DOT)
                 .clip(CircleShape)
                 .background(if (running) palette.emerald else palette.textMuted),
         )
@@ -755,13 +871,11 @@ private fun OverviewAgentRow(
                 text = "${sub.agentName} · ${s.stepsCount(sub.stepCount)} · $statusLabel",
                 fontSize = 12.5.sp,
                 color = palette.textMuted,
+                maxLines = 1,
+                overflow = TextOverflow.StartEllipsis, // How it is going comes last
             )
         }
-        if (onStop != null) {
-            IconButton(onClick = onStop, modifier = Modifier.size(36.dp)) {
-                Icon(Icons.Rounded.Stop, contentDescription = s.stopSubject(sub.title), tint = palette.rose, modifier = Modifier.size(19.dp))
-            }
-        }
+        if (onStop != null) StopIconButton(contentDescription = s.stopSubject(sub.title), onClick = onStop)
         Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = palette.textMuted, modifier = Modifier.size(18.dp))
     }
 }

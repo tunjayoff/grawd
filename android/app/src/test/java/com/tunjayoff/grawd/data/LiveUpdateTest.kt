@@ -70,6 +70,28 @@ class LiveUpdateTest {
         assertFalse(SessionActions().canStopEach || SessionActions().canStopAll)
     }
 
+    @Test
+    fun `what is attached on the PC stays until it is said to be gone, and older workstations say nothing`() {
+        val json = ApiClient().json
+        val attached = TerminalAttachments(2, "95 KB, image/png; 10 KB, image/png")
+        var chat = ActiveChatState("s").withTranscript(
+            json.decodeFromString("""{"terminalAttachments":{"count":2,"summary":"95 KB, image/png; 10 KB, image/png"}}"""), 1, emptyList(),
+        )
+        assertEquals(attached, chat.terminalAttachments)
+        chat = chat.withTranscript(json.decodeFromString("{}"), 2, emptyList())
+        assertEquals("not mentioned", attached, chat.terminalAttachments)
+        assertEquals(attached, ActiveChatState("s").withTranscriptOf(chat).terminalAttachments)
+        chat = chat.withTranscript(json.decodeFromString("""{"terminalAttachments":null}"""), 3, emptyList())
+        assertNull(chat.terminalAttachments)
+
+        val old = json.decodeFromString<SubagentSummary>("""{"id":"a","title":"Runner","status":"running"}""")
+        assertEquals("" to 0, old.parentId to old.depth)
+        val ready = ActiveChatState("s", terminalState = "synced", actions = SessionActions(stageAttachments = true))
+        assertTrue(ready.canStageAttachments)
+        assertFalse(ready.copy(isRunning = true).canStageAttachments || ready.copy(terminalState = "none").canStageAttachments)
+        assertFalse(ready.copy(actions = SessionActions()).canStageAttachments)
+    }
+
     private fun window(vararg ids: String) = ids.map { message(it) }
     private fun ActiveChatState.ids() = (earlier.messages + messages).map { it.id }
 

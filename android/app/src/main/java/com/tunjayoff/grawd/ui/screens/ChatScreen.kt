@@ -152,6 +152,7 @@ import com.tunjayoff.grawd.ui.components.QuestionDockPanel
 import com.tunjayoff.grawd.ui.components.RenameDialog
 import com.tunjayoff.grawd.ui.components.RewindSheet
 import com.tunjayoff.grawd.ui.components.SessionOverviewSheet
+import com.tunjayoff.grawd.ui.components.TerminalAttachmentsPill
 import com.tunjayoff.grawd.ui.components.TerminalMovedBanner
 import com.tunjayoff.grawd.ui.components.TerminalPanelBanner
 import com.tunjayoff.grawd.ui.components.TerminalScreenSheet
@@ -171,12 +172,14 @@ import com.tunjayoff.grawd.ui.theme.LocalStrings
 import com.tunjayoff.grawd.util.pathName
 import com.tunjayoff.grawd.util.showNote
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerializationException
 import java.io.IOException
 
@@ -493,6 +496,14 @@ fun ChatScreen(
             } finally {
                 isClosingPanel = false
             }
+        }
+    }
+
+    /** Goes on when the chat is left meanwhile: otherwise the images would be on the PC and still here. */
+    fun stageImages() {
+        val sessionId = state.sessionId
+        scope.launch {
+            withContext(NonCancellable) { draft.stageImages { repo.stageAttachments(sessionId, it) } }
         }
     }
 
@@ -969,6 +980,7 @@ fun ChatScreen(
                             onShow = { showTerminal = true },
                         )
                     }
+                    state.terminalAttachments?.takeIf { it.count > 0 }?.let { TerminalAttachmentsPill(it) }
                     ChatComposer(
                         draft = draft,
                         commands = commands,
@@ -1005,6 +1017,7 @@ fun ChatScreen(
                         },
                         onRename = if (state.actions.canRename) ::renameTo else null,
                         isSendingBlocked = state.terminalPanel != null,
+                        onStageImages = if (state.canStageAttachments) ::stageImages else null,
                     )
                 }
             }

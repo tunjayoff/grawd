@@ -297,6 +297,9 @@ data class AppStrings(
             "terminal_no_response" -> "Terminal yanıt vermedi; PC'den kontrol et."
             "config_in_terminal" -> "Bu oturum PC terminalinde açık; mod ve modeli oradan değiştir."
             "terminal_tab_outdated" -> "Bu terminal sekmesi Grawd'ın eski sürümüyle açılmış. Sekmeyi kapatıp oturumu agy -c ile yeniden aç."
+            "terminal_attachments" -> "Terminalin yazı kutusunda ekli bir dosya var; geri sarmak onu silerdi. Önce PC'de gönder veya kaldır."
+            "stage_unconfirmed" -> "Terminal görsellerin eklendiğini doğrulamadı. Yeniden eklemeden önce PC'den kontrol et."
+            "stage_not_supported" -> "Bir alt ajana görsel eklenemez."
             "bypass_in_terminal" -> "İzinleri atlama, agy açılırken belirlenir. Oturumu PC'de --dangerously-skip-permissions ile (veya onsuz) yeniden aç."
             "terminal_draft" -> "Terminalin yazı kutusunda gönderilmemiş bir metin var. Önce onu gönder veya sil."
             "mode_not_offered" -> "Bu oturumda bu mod yok."
@@ -369,6 +372,15 @@ data class AppStrings(
         else -> if (isTurkish) "PC'de bir panel açık: $title" else "A panel is open on PC: $title"
     }
 
+    fun attachedOnPc(count: Int): String = when {
+        isTurkish -> "PC'de $count ek hazır"
+        count == 1 -> "1 attachment ready on PC"
+        else -> "$count attachments ready on PC"
+    }
+
+    /** Of a subagent that another one has started. */
+    fun startedBy(parent: String): String = if (isTurkish) "Başlatan: $parent" else "Started by $parent"
+
     fun stopTitle(subject: String): String = if (isTurkish) "\"$subject\" durdurulsun mu?" else "Stop \"$subject\"?"
 
     fun stopSubject(subject: String): String = if (isTurkish) "Durdur: $subject" else "Stop $subject"
@@ -383,6 +395,8 @@ data class AppStrings(
     fun moreFiles(count: Int): String = if (isTurkish) "ve $count dosya daha" else "and $count more"
 
     // Not parameters like the texts above: the JVM allows a constructor only 255, and there is little room left
+    val sendToPc: String get() = if (isTurkish) "PC'ye ekle" else "Send to PC"
+    val sendingToPc: String get() = if (isTurkish) "PC'ye ekleniyor..." else "Sending to PC..."
     val rename: String get() = if (isTurkish) "Yeniden adlandır" else "Rename"
     val renameSession: String get() = if (isTurkish) "Oturumu yeniden adlandır" else "Rename session"
     val sessionName: String get() = if (isTurkish) "Oturum adı" else "Session name"

@@ -79,6 +79,8 @@ data class ActiveChatState(
     val actions: SessionActions = SessionActions(),
     /** Set while typed text would not reach the message box of the terminal. */
     val terminalPanel: TerminalPanel? = null,
+    /** What waits in the message box of the terminal, and goes along with the next message from either side. */
+    val terminalAttachments: TerminalAttachments? = null,
     /** The session that the terminal of this one has gone on with since the chat was opened. */
     val terminalMovedTo: String? = null,
     val isArchived: Boolean = false,
@@ -87,6 +89,10 @@ data class ActiveChatState(
     /** A reply is arriving piece by piece; transcripts do not contain it until it is finished. */
     val isStreaming: Boolean
         get() = hasStreamingText || hasStreamingThinking || streamingToolCalls.isNotEmpty()
+
+    /** Whether images can be left in the message box of the terminal right now. */
+    val canStageAttachments: Boolean
+        get() = terminalState == "synced" && actions.stageAttachments && !isRunning
 
     /** Whether the conversation began before everything that is known of it here. */
     val hasMoreEarlier: Boolean
@@ -173,6 +179,14 @@ class GrawdRepository(
     /** The ids of forks whose answer got lost: asked for again, they must not become second ones. */
     private val forkClientIds = ConcurrentHashMap<String, String>()
     private val rewindClientIds = ConcurrentHashMap<String, String>()
+
+    private class Staging(val sessionId: String, val images: List<ImageAttachmentPayload>) {
+        val clientId = UUID.randomUUID().toString()
+    }
+
+    /** The images whose way to the terminal nobody knows the end of: tried again, they must not be attached twice. */
+    @Volatile
+    private var unconfirmedStaging: Staging? = null
 
     /** Sessions that this phone has rewound to their first message: it goes along when their terminal begins another one. */
     private val rewoundToStart = ConcurrentHashMap.newKeySet<String>()
@@ -397,6 +411,7 @@ class GrawdRepository(
         _alwaysProceed.value = false
         forkClientIds.clear()
         rewindClientIds.clear()
+        unconfirmedStaging = null
         rewoundToStart.clear()
         _customizations.value = CustomizationsSummary()
         _usage.value = UsageResponse()
@@ -781,6 +796,7 @@ class GrawdRepository(
                 forkedFrom = cached.forkedFrom,
                 actions = cached.actions,
                 terminalPanel = cached.terminalPanel,
+                terminalAttachments = cached.terminalAttachments,
                 isArchived = summary?.let { !it.isActive } ?: (!cached.meta.isActive && live?.running != true),
             )
         } else {
@@ -964,6 +980,7 @@ class GrawdRepository(
                 forkedFrom = detail.forkedFrom,
                 actions = detail.actions,
                 terminalPanel = detail.terminalPanel,
+                terminalAttachments = detail.terminalAttachments,
                 terminalMovedTo = prev.terminalMovedTo,
                 isArchived = !detail.meta.isActive && live?.running != true,
                 error = error,
@@ -1103,6 +1120,29 @@ class GrawdRepository(
         } finally {
             if (_activeChat.value?.sessionId == sessionId) reloadActiveSession(sessionId, _activeChat.value?.error)
         }
+    }
+
+    /**
+     * Moves images to the message that is being written in the terminal, without sending it. Returns whether they are there;
+     * if not, the chat says why.
+     */
+    suspend fun stageAttachments(sessionId: String, images: List<ImageAttachmentPayload>): Boolean {
+        val staging = unconfirmedStaging?.takeIf { it.sessionId == sessionId && it.images == images } ?: Staging(sessionId, images)
+        unconfirmedStaging = staging
+        var refusal: String? = null
+        try {
+            val receipt = api.stageAttachments(sessionId, images, staging.clientId)
+            unconfirmedStaging = null
+            updateChat(sessionId) { it.copy(terminalAttachments = receipt.terminalAttachments, error = null) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (e is ApiException && e.statusCode < HTTP_SERVER_ERROR) unconfirmedStaging = null
+            refusal = explain(e)
+            updateChat(sessionId) { it.copy(error = refusal) }
+        }
+        if (_activeChat.value?.sessionId == sessionId) reloadActiveSession(sessionId, refusal)
+        return refusal == null
     }
 
     suspend fun loadTerminalScreen(sessionId: String): TerminalScreen = api.getTerminalScreen(sessionId)

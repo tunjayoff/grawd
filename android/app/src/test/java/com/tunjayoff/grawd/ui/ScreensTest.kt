@@ -16,19 +16,24 @@ import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
+import androidx.compose.ui.test.assertHasClickAction
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsNotFocused
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.assertTextEquals
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasAnyDescendant
 import androidx.compose.ui.test.hasAnySibling
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.hasStateDescription
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.isSelectable
@@ -56,6 +61,7 @@ import com.tunjayoff.grawd.data.AppLanguage
 import com.tunjayoff.grawd.data.ConnectionState
 import com.tunjayoff.grawd.data.FakeWorkstation
 import com.tunjayoff.grawd.data.GrawdRepository
+import com.tunjayoff.grawd.data.ImageAttachmentPayload
 import com.tunjayoff.grawd.data.ThemeMode
 import com.tunjayoff.grawd.data.eventuallyTrue
 import com.tunjayoff.grawd.ui.screens.ChatScreen
@@ -729,6 +735,103 @@ class ScreensTest {
         assertEquals(1, workstation.count("POST /api/sessions/$SESSION/terminal"))
     }
 
+    private fun attachedJson(count: Int, summary: String = "") = """"terminalAttachments":{"count":$count,"summary":"$summary"},"""
+
+    @Test
+    fun `what is attached on the PC is named above the message box`() {
+        session(SESSION, "Main", message(1), attachedJson(1, "95 KB, image/png"))
+        openChat()
+        awaitLoaded("1 attachment ready on PC")
+        compose.onNodeWithText("95 KB, image/png").assertIsDisplayed()
+        workstation.send(
+            """{"type":"session_delta","sessionId":"$SESSION","baseRev":1,"rev":2,"payload":{"rev":2,"upserts":[],"removedIds":[],""" +
+                """"messageOrder":["1"],${attachedJson(3)}"status":"idle"}}""",
+        )
+        awaitLoaded("3 attachments ready on PC")
+        compose.onNodeWithText(EnglishStrings.sendToPc).assertDoesNotExist() // Nothing here to add
+        workstation.send(
+            """{"type":"session_delta","sessionId":"$SESSION","baseRev":2,"rev":3,"payload":{"rev":3,"upserts":[],"removedIds":[],""" +
+                """"messageOrder":["1"],"terminalAttachments":null}}""",
+        )
+        awaitGone("3 attachments ready on PC")
+    }
+
+    /** The only way to an image without the photo picker: a prompt that comes back. */
+    private fun openChatWithImage(extra: String) {
+        fun sessionJson(more: String) = """{"rev":1,"meta":{"id":"$SESSION","title":"Main","cwd":"/w","isActive":true,"terminalState":"synced"},""" +
+            """"live":{},$more"messages":[${message(1)}]}"""
+        workstation.reply("GET /api/sessions/$SESSION", sessionJson(extra))
+        workstation.reply("POST /api/sessions/$SESSION/prompt", """{"error":"Try again."}""", status = 409)
+        openChat()
+        awaitLoaded("message 1")
+        repo.sendPrompt("look at this", listOf(ImageAttachmentPayload("AAAA", "image/jpeg", "a.jpg")))
+        eventuallyTrue("the prompt in the message box") {
+            compose.waitForIdle()
+            compose.onAllNodesWithContentDescription(EnglishStrings.removeImage).fetchSemanticsNodes().isNotEmpty()
+        }
+    }
+
+    private val stageRoute = "/api/sessions/$SESSION/stage-attachments"
+    private val canStage = """"actions":{"stageAttachments":true},"""
+
+    @Test
+    fun `an image moves to the PC, and what was typed stays`() {
+        openChatWithImage(canStage)
+        val isAttached = CountDownLatch(1)
+        workstation.handle("POST $stageRoute") {
+            isAttached.await(30, TimeUnit.SECONDS)
+            workstation.reply(
+                "GET /api/sessions/$SESSION",
+                """{"rev":2,"meta":{"id":"$SESSION","title":"Main","cwd":"/w","isActive":true,"terminalState":"synced"},"live":{},""" +
+                    """$canStage${attachedJson(1)}"messages":[${message(1)}]}""",
+            )
+            workstation.json(200, """{"ok":true,"terminalAttachments":{"count":1,"summary":""}}""")
+        }
+        val sentBefore = workstation.count("POST /api/sessions/$SESSION/prompt")
+        compose.mainClock.autoAdvance = false // The spinner never comes to rest
+        compose.onNodeWithText(EnglishStrings.sendToPc).performClick()
+        compose.mainClock.advanceTimeBy(100)
+        compose.onNodeWithContentDescription(EnglishStrings.sendingToPc, useUnmergedTree = true).assertExists()
+        compose.onNodeWithText(EnglishStrings.sendToPc).assertIsNotEnabled()
+        compose.onNodeWithContentDescription("Send").assertIsNotEnabled() // Or it would go along twice
+        compose.onNodeWithContentDescription(EnglishStrings.removeImage).assertIsNotEnabled()
+        isAttached.countDown()
+        eventuallyTrue("the image on the PC") {
+            compose.mainClock.advanceTimeByFrame()
+            compose.onAllNodesWithText("1 attachment ready on PC").fetchSemanticsNodes().isNotEmpty() &&
+                compose.onAllNodesWithContentDescription(EnglishStrings.removeImage).fetchSemanticsNodes().isEmpty()
+        }
+        compose.mainClock.autoAdvance = true
+        compose.onNodeWithText(EnglishStrings.sendToPc).assertDoesNotExist()
+        compose.onNode(hasSetTextAction()).assertTextEquals("look at this")
+
+        compose.mainClock.autoAdvance = false // The spinners of a running turn never come to rest
+        workstation.reply("POST /api/sessions/$SESSION/prompt", """{"ok":true}""")
+        compose.onNodeWithContentDescription("Send").performClick()
+        eventuallyTrue("the prompt") { workstation.count("POST /api/sessions/$SESSION/prompt") == sentBefore + 1 }
+        val prompt = lastBody("POST /api/sessions/$SESSION/prompt")
+        assertTrue(prompt, "look at this" in prompt && "images" !in prompt)
+    }
+
+    @Test
+    fun `an image that the PC does not take stays here, with the reason`() {
+        openChatWithImage(canStage)
+        workstation.reply("POST $stageRoute", """{"error":"Close this tab.","code":"terminal_tab_outdated"}""", status = 409)
+        compose.onNodeWithText(EnglishStrings.sendToPc).performClick()
+        awaitLoaded("Close this tab.")
+        compose.onNodeWithContentDescription(EnglishStrings.removeImage).assertExists()
+        compose.onNodeWithText(EnglishStrings.sendToPc).assertIsEnabled()
+        compose.onNodeWithContentDescription("Send").assertIsEnabled()
+        compose.onNode(hasSetTextAction()).assertTextEquals("look at this")
+    }
+
+    @Test
+    fun `an image is only offered to a PC that can take it`() {
+        openChatWithImage("")
+        compose.onNodeWithText(EnglishStrings.sendToPc).assertDoesNotExist()
+        compose.onNodeWithContentDescription(EnglishStrings.removeImage).assertExists()
+    }
+
     private val isRewindSheetDrawn = CountDownLatch(1)
 
     /** Not before the sheet is there: a state that changes while it is drawn for the first time can get lost in a test. */
@@ -767,6 +870,7 @@ class ScreensTest {
         repo.openSession(fork)
         eventuallyTrue("the other session") { repo.activeChat.value?.let { it.sessionId == fork && !it.isLoading } == true }
         awaitGone("just sent")
+        awaitLoaded("message 1") // In between, neither of the two lists is there
         assertOffers("message 1", rewind = false)
         longPress("message 1")
         compose.onNodeWithText(EnglishStrings.forkFromHere).assertIsDisplayed()
@@ -1032,6 +1136,39 @@ class ScreensTest {
         awaitLoaded(EnglishStrings.noActiveSubagents)
         assertEquals(listOf("""{"kind":"agent","id":"a-1"}"""), stopBodies())
         compose.onNodeWithContentDescription("Stop Runner").assertDoesNotExist()
+    }
+
+    @Test
+    fun `subagents of subagents are counted, listed below the one that has started them, opened and stopped`() {
+        fun agent(id: String, title: String, status: String, parent: String, depth: Int) =
+            """{"id":"$id","title":"$title","agentName":"self","status":"$status","parentId":"$parent","depth":$depth}"""
+        val agents = listOf(
+            agent("a-1", "Lead", "stopped", SESSION, 0), agent("a-2", "Worker", "running", "a-1", 1), agent("a-3", "Helper", "active", "a-2", 2),
+            agent("a-4", "Finisher", "idle", "a-1", 1),
+        )
+        session(SESSION, "Main", message(1), """"actions":{"stopTasks":"each"},"subagents":[${agents.joinToString(",")}],""")
+        session("a-3", "Helper", message(1))
+        val opened = mutableListOf<String>()
+        openChat(opened)
+        awaitLoaded("message 1")
+        compose.onNodeWithText(EnglishStrings.statusPillAgents(2)).assertExists()
+        openSheet("/agents")
+        awaitLoaded("Helper")
+        fun left(title: String) = compose.onNodeWithText(title, useUnmergedTree = true).getUnclippedBoundsInRoot().left
+        fun top(title: String) = compose.onNodeWithText(title, useUnmergedTree = true).getUnclippedBoundsInRoot().top
+        assertTrue("each one further in", left("Lead") < left("Worker") && left("Worker") < left("Helper"))
+        assertTrue("in this order", top("Lead") < top("Worker") && top("Worker") < top("Helper"))
+        compose.onNode(hasText("Helper") and hasStateDescription(EnglishStrings.startedBy("Worker"))).assertExists()
+        compose.onNodeWithText("Finisher").assertDoesNotExist()
+        compose.onNodeWithText(EnglishStrings.pastSubagentsCount(1)).assertExists()
+
+        compose.onNodeWithContentDescription("Stop Lead").assertDoesNotExist() // It is only there for those below it
+        compose.onNodeWithContentDescription("Stop Helper").assertHasClickAction().performClick()
+        awaitLoaded("Stop \"Helper\"?")
+        assertTrue("the row behind the button was not meant", opened.isEmpty())
+        compose.onNodeWithText(EnglishStrings.cancel).performClick()
+        compose.onNodeWithText("Helper").performClick()
+        eventuallyTrue("its transcript") { compose.waitForIdle(); opened == listOf("a-3") }
     }
 
     @Test

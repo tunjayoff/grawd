@@ -9,7 +9,7 @@ import { JsonlFollower, JsonlTail, isLineStart, readLineAt, readLinesBefore } fr
 import { conversationFiles, countSteps, forgetLineage, listUserSteps, readLineage } from './lineage.js';
 import { planFromToolCall } from './plan.js';
 import { fileUriToPath } from './platform.js';
-import { wasStopped } from './subagent-ends.js';
+import { wasStopped, wasStoppedWhileWaiting } from './subagent-ends.js';
 
 // SQLite waits synchronously, so this is also how long one locked query may stall the whole daemon
 const DB_BUSY_TIMEOUT_MS = 1000;
@@ -73,8 +73,9 @@ function normalizeStatus(row, liveState) {
   if (liveState?.attached) return notFullyIdle ? 'active' : 'idle';
   const isRunning = row.status === 'CASCADE_RUN_STATUS_RUNNING';
   if (!isRunning && !notFullyIdle) return 'idle';
-  // A subagent lives in the process of its parent
-  if (isAbandoned(row.parent_conversation_id || row.conversation_id, quietMs(row))) return 'idle';
+  // A subagent lives in the process of the session at the top
+  const owner = row.parent_conversation_id ? ownerOf(row.conversation_id) : row.conversation_id;
+  if (isAbandoned(owner, quietMs(row))) return 'idle';
   if (isRunning) return 'running';
   if (notFullyIdle) return 'active';
   return 'idle';
@@ -357,7 +358,7 @@ function readTaskEnd(content) {
   return { taskId, status: exitCode === 0 ? 'completed' : 'failed', exitCode };
 }
 
-const transcriptIndexes = new BoundedMap(32); // conversationId -> TranscriptIndex
+const transcriptIndexes = new BoundedMap(64); // conversationId -> TranscriptIndex
 
 // The replies to tools that are called together arrive in any order, so an index can be ahead by as many as those
 const MAX_STEPS_AHEAD = 40;
@@ -647,13 +648,22 @@ export function noticeRewind(conversationId, { isCertain = false } = {}) {
   return index.end;
 }
 
+const MAX_SUBAGENT_DEPTH = 6; // Levels below the session; also what ends a circle in a damaged database
+const MAX_SUBAGENTS = 60;
+
+// The most important ones first. Subagents of subagents count as well: agy lists all of them under /agents
 const SUBAGENTS_SQL = `
+  WITH RECURSIVE tree(id, level) AS (
+    SELECT conversation_id, 1 FROM conversation_summaries WHERE parent_conversation_id = ?
+    UNION
+    SELECT conversation_id, level + 1 FROM conversation_summaries JOIN tree ON parent_conversation_id = tree.id
+    WHERE level < ${MAX_SUBAGENT_DEPTH}
+  )
   SELECT conversation_id, title, preview, step_count, last_modified_time, parent_conversation_id,
          workspace_uris, status, agent_name, not_fully_idle, killed, last_user_input_time
   FROM conversation_summaries
-  WHERE parent_conversation_id = ?
-  ORDER BY killed ASC, last_modified_time DESC
-  LIMIT 40
+  WHERE conversation_id IN (SELECT id FROM tree)
+  ORDER BY killed ASC, (status = 'CASCADE_RUN_STATUS_RUNNING' OR not_fully_idle) DESC, last_modified_time DESC
 `;
 
 /** Whether this item of `listSubagents` or `listBackgroundTasks` still works. "active" is a subagent that waits for its own command. */
@@ -668,39 +678,72 @@ function isDoneWithSubagents(conversationId, liveMap) {
   return Boolean(row) && !isMarkedAtWork(row);
 }
 
-/** "stopped" for a subagent that was stopped before it was done; "idle" also stands for one that is. */
-function subagentStatus(row, status, { parentConversationId, liveMap }) {
+/**
+ * "stopped" for a subagent that was stopped before it was done; "idle" also stands for one that is. `isOwnerDone` is
+ * `isDoneWithSubagents` for the session at the top.
+ */
+function subagentStatus(row, status, { liveMap, isOwnerDone }) {
   const isKilled = Boolean(row.killed);
-  // An agy that was killed leaves its subagents marked as waiting, and the next one never corrects that
-  const isLeftOver = status === 'active' && !isKilled && isDoneWithSubagents(parentConversationId, liveMap);
-  if (status !== 'idle' && !isKilled && !isLeftOver) return status;
-  if (isMarkedAtWork(row) && !liveMap?.has(row.conversation_id)) return 'stopped';
   const id = row.conversation_id;
-  const isStopped = wasStopped({
-    id, parentId: parentConversationId, transcriptPath: getTranscriptPath(id), isKilled, modifiedAt: Date.parse(row.last_modified_time) || 0,
-  });
-  return isStopped ? 'stopped' : 'idle';
+  const end = {
+    id, parentId: row.parent_conversation_id, transcriptPath: getTranscriptPath(id), isKilled, modifiedAt: Date.parse(row.last_modified_time) || 0,
+  };
+  // An agy that was killed leaves its subagents marked as waiting, and the next one never corrects that
+  const isLeftOver = status === 'active' && !isKilled && isOwnerDone();
+  if (status !== 'idle' && !isKilled && !isLeftOver) return status === 'active' && wasStoppedWhileWaiting(end) ? 'stopped' : status;
+  if (isMarkedAtWork(row) && !liveMap?.has(id)) return 'stopped';
+  return wasStopped(end) ? 'stopped' : 'idle';
 }
 
+/** The rows of a session's subagents as far as they fit, never one without those that it belongs to. */
+function readSubagentRows(conversationId) {
+  const rows = conversationDb.all(SUBAGENTS_SQL, [conversationId], DB_BUSY_TIMEOUT_MS) || [];
+  if (rows.length <= MAX_SUBAGENTS) return rows;
+  const byId = new Map(rows.map((row) => [row.conversation_id, row]));
+  const chosen = new Set();
+  for (const row of rows) {
+    const branch = [];
+    for (let at = row; at && !chosen.has(at) && !branch.includes(at); at = byId.get(at.parent_conversation_id)) branch.push(at);
+    if (chosen.size + branch.length <= MAX_SUBAGENTS) branch.forEach((it) => chosen.add(it));
+  }
+  return rows.filter((row) => chosen.has(row));
+}
+
+/**
+ * All subagents of a session, also those that its subagents have started: each one is followed by its own, and `depth` is
+ * 0 for those of the session itself. Branches in which something works come first.
+ */
 export function listSubagents(parentConversationId, liveMap = null) {
-  const rows = conversationDb.all(SUBAGENTS_SQL, [parentConversationId], DB_BUSY_TIMEOUT_MS) || [];
-  const roleMap = rows.length > 0 ? getTranscriptIndex(parentConversationId).subagentRoles : new Map();
-  return rows.map((row) => {
+  let isDone;
+  const isOwnerDone = () => (isDone ??= isDoneWithSubagents(ownerOf(parentConversationId), liveMap));
+  const rolesOf = new Map(); // conversationId -> the roles that it has given its subagents
+  const childrenOf = new Map(); // conversationId -> its subagents
+  for (const row of readSubagentRows(parentConversationId)) {
+    const { conversation_id: id, parent_conversation_id: parentId } = row;
+    if (id === parentConversationId) continue;
     const formatted = formatSessionRow(row, liveMap, null);
     const agentName = row.agent_name || 'subagent';
-    const mappedRole = roleMap.get(row.conversation_id) || '';
-    const resolvedTitle = mappedRole
+    if (!rolesOf.has(parentId)) rolesOf.set(parentId, getTranscriptIndex(parentId).subagentRoles);
+    const title = rolesOf.get(parentId).get(id)
       || (row.title && row.title.trim())
-      || readFirstPromptSnippet(row.conversation_id)
+      || readFirstPromptSnippet(id)
       || agentName;
-    return {
+    const agent = {
       ...formatted,
-      status: subagentStatus(row, formatted.status, { parentConversationId, liveMap }),
-      title: resolvedTitle,
+      status: subagentStatus(row, formatted.status, { liveMap, isOwnerDone }),
+      title,
       agentName,
       killed: Boolean(row.killed),
+      parentId,
     };
-  });
+    childrenOf.set(parentId, [...(childrenOf.get(parentId) ?? []), agent]);
+  }
+
+  const isBusy = (agent) => isAtWork(agent) || (childrenOf.get(agent.id) ?? []).some(isBusy);
+  const branchesOf = (parentId, depth) => (childrenOf.get(parentId) ?? [])
+    .sort((a, b) => isBusy(b) - isBusy(a))
+    .flatMap((agent) => [{ ...agent, depth }, ...branchesOf(agent.id, depth + 1)]);
+  return branchesOf(parentConversationId, 0);
 }
 
 const DESCENDANTS_SQL = `
@@ -717,7 +760,15 @@ export function listDescendants(conversationId) {
   return (conversationDb.all(DESCENDANTS_SQL, [conversationId], DB_BUSY_TIMEOUT_MS) || []).map((row) => row.id);
 }
 
-const OWNER_SQL = 'SELECT parent_conversation_id FROM conversation_summaries WHERE conversation_id = ?';
+const OWNER_SQL = `
+  WITH RECURSIVE line(id, parent, level) AS (
+    SELECT conversation_id, parent_conversation_id, 0 FROM conversation_summaries WHERE conversation_id = ?
+    UNION
+    SELECT conversation_id, parent_conversation_id, level + 1 FROM conversation_summaries JOIN line ON conversation_id = line.parent
+    WHERE level < ${2 * MAX_SUBAGENT_DEPTH}
+  )
+  SELECT id, parent FROM line ORDER BY level DESC LIMIT 1
+`;
 const CANCELLED_STEP = 6;
 const cancelledSteps = new BoundedMap(32); // conversationId -> { signature, steps: Set of step indexes }
 
@@ -747,10 +798,11 @@ function readCancelledSteps(conversationId, tasks) {
   }
 }
 
-/** The session whose agy runs this one: a subagent lives in the process of its parent. */
-const ownerOf = (conversationId) => (
-  conversationDb.all(OWNER_SQL, [conversationId], DB_BUSY_TIMEOUT_MS)?.[0]?.parent_conversation_id || conversationId
-);
+/** The session whose agy runs this one: subagents, and those that they have started, live in the process of the one at the top. */
+function ownerOf(conversationId) {
+  const top = conversationDb.all(OWNER_SQL, [conversationId], DB_BUSY_TIMEOUT_MS)?.[0];
+  return top?.parent || top?.id || conversationId;
+}
 
 /** Whether nobody runs these tasks any more. */
 function isAbandonedWith(tasks, conversationId, liveMap) {

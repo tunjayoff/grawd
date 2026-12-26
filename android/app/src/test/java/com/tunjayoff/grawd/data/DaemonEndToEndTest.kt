@@ -244,6 +244,23 @@ class DaemonEndToEndTest {
     }
 
     @Test
+    fun `images wait in the terminal for the next message, once each`() {
+        eventuallyTrue("capabilities") { "stage_attachments" in repo.capabilities.value }
+        val sessionId = started.terminalId
+        open(sessionId)
+        assertTrue(chat.canStageAttachments)
+        assertEquals(null, chat.terminalAttachments)
+        val image = ImageAttachmentPayload("AAAA", "image/png", "a.png")
+        assertTrue(runBlocking { repo.stageAttachments(sessionId, listOf(image)) })
+        assertEquals(TerminalAttachments(1, "95 KB, image/png"), chat.terminalAttachments)
+        val twice = runBlocking { List(2) { repo.api.stageAttachments(sessionId, listOf(image), "same-id") } }
+        assertEquals("a repeated request adds nothing", listOf(2, 2), twice.map { it.terminalAttachments?.count })
+        eventuallyTrue("the other one, without asking for it") { chat.terminalAttachments?.count == 2 }
+        repo.sendPrompt("look at these")
+        eventuallyTrue("they went along") { chat.terminalAttachments == null }
+    }
+
+    @Test
     fun `a conversation is rewound in the terminal, and the phone hears of the session that follows`() {
         eventuallyTrue("capabilities") { "rewind" in repo.capabilities.value }
         val sessionId = started.rewindId

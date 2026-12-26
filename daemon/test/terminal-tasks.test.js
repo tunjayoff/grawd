@@ -59,7 +59,7 @@ async function open({ tasks = [], agents = [], protocol = 4, atPc, shown = tasks
   id = addConversation({ cwd: home });
   const taskIds = tasks.length > 0 ? startTasks(id, tasks) : [];
   for (const agent of agents) {
-    agent.id = addConversation({ parentId: id, agentName: 'self', title: agent.title ?? agent.role, running: agent.status !== 'done' });
+    agent.id = addConversation({ parentId: agent.of?.id ?? id, agentName: 'self', title: agent.title ?? agent.role, running: agent.status !== 'done' });
     agent.status ??= 'running';
     if (agent.waitsFor) {
       setWaiting(agent.id, true);
@@ -72,8 +72,8 @@ async function open({ tasks = [], agents = [], protocol = 4, atPc, shown = tasks
     onStop: (kind, item) => {
       if (tui.isSilent) return;
       if (kind === 'agent') {
-        setWaiting(item.id, false);
-        setTimeout(() => leaveNote(id, NOTES.cancelled(item.id)), 50);
+        setWaiting(item.id, agents.some((agent) => agent.of === item && agent.status === 'running')); // agy lets those go on
+        setTimeout(() => leaveNote(item.of?.id ?? id, NOTES.cancelled(item.id)), 50);
       } else {
         const isIt = (task) => task.command === item.command && (task.startedAt ?? item.startedAt) === item.startedAt;
         setStepStatus(id, 2 * tasks.findIndex(isIt) + 2, CANCELLED);
@@ -340,6 +340,29 @@ describe('a subagent in a terminal', () => {
     isClosed();
   });
 
+  test('of another subagent is stopped like any other, which then goes on without it', async () => {
+    const lead = { role: 'Lead' };
+    const worker = { role: 'Worker', of: lead };
+    const helper = { role: 'Helper', of: worker };
+    await open({ agents: [lead, worker, helper] });
+    const statuses = async () => Object.fromEntries((await session()).subagents.map((agent) => [agent.title, agent.status]));
+    assert.deepEqual(await stop('agent', helper.id), VIA_TERMINAL);
+    assert.deepEqual(stopped(), [helper.id]);
+    assert.deepEqual(await statuses(), { Lead: 'running', Worker: 'running', Helper: 'stopped' });
+    isClosed();
+  });
+
+  test('is stopped although one that it has started goes on', async () => {
+    const lead = { role: 'Lead' };
+    const worker = { role: 'Worker', of: lead };
+    await open({ agents: [lead, worker] });
+    assert.deepEqual(await stop('agent', lead.id), VIA_TERMINAL);
+    assert.deepEqual((await session()).subagents.map((agent) => [agent.title, agent.status]), [['Lead', 'stopped'], ['Worker', 'running']]);
+    assert.equal(await stop('agent', lead.id), 'task_not_running');
+    assert.deepEqual(await stop('agent', worker.id), VIA_TERMINAL);
+    isClosed();
+  });
+
   test('that has ended, or is folded away, is left alone', async () => {
     const agents = [{ role: 'Runner' }, { role: 'Tester' }];
     await open({ agents });
@@ -563,5 +586,110 @@ describe('how the work of a subagent ended', () => {
     assert.equal(statusOfAgent(child), 'stopped');
     setRunning(id, true);
     assert.equal(statusOfAgent(child), 'active', 'in a turn, nobody can tell');
+  });
+});
+
+describe('subagents that subagents have started', () => {
+  const invoke = (stepIndex, child, role) => [
+    { step_index: stepIndex, type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'invoke_subagent', args: { TypeName: '"self"', Role: JSON.stringify(role) } }] },
+    { step_index: stepIndex + 1, type: 'GENERIC', source: 'MODEL', content: `Created subagent ${child}` },
+  ];
+  const add = (parentId, options = {}) => addConversation({ parentId, agentName: 'self', title: '', ...options });
+  const tree = (of = id) => store.listSubagents(of).map((agent) => [agent.title, agent.depth, agent.status]);
+
+  beforeEach(() => { id = addConversation({ cwd: home }); });
+
+  test('follow the one that they belong to, with the names that it has given them', async () => {
+    const lead = add(id, { running: true });
+    const worker = add(lead, { running: true });
+    const helper = add(worker);
+    const other = add(lead);
+    appendSteps(id, invoke(1, lead, 'Deep Investigator'));
+    appendSteps(lead, [...invoke(1, worker, 'Worker Level Zero'), ...invoke(3, other, 'Side Worker')]);
+    appendSteps(worker, invoke(1, helper, 'Worker Level One'));
+
+    assert.deepEqual(tree(), [
+      ['Deep Investigator', 0, 'running'], ['Worker Level Zero', 1, 'running'], ['Worker Level One', 2, 'idle'], ['Side Worker', 1, 'idle'],
+    ]);
+    assert.deepEqual(store.listSubagents(id).map((agent) => agent.parentId), [id, lead, worker, lead]);
+    assert.equal(store.listSubagents(id).filter(store.isAtWork).length, 2);
+    assert.deepEqual(tree(lead), [['Worker Level Zero', 0, 'running'], ['Worker Level One', 1, 'idle'], ['Side Worker', 0, 'idle']], 'also seen from there');
+    assert.deepEqual((await session()).subagents.map((agent) => [agent.id, agent.depth]), [[lead, 0], [worker, 1], [helper, 2], [other, 1]]);
+  });
+
+  test('bring the branch that they work in to the top', () => {
+    const [older, newer] = [add(id, { title: 'Older' }), add(id, { title: 'Newer' })];
+    assert.deepEqual(tree().map(([title]) => title), ['Newer', 'Older']);
+    const worker = add(older, { title: 'Worker', running: true });
+    add(newer, { title: 'Done' });
+    assert.deepEqual(tree().map(([title]) => title), ['Older', 'Worker', 'Newer', 'Done']);
+    setKilled(worker);
+    assert.deepEqual(tree().map(([title]) => title), ['Newer', 'Done', 'Older', 'Worker']);
+  });
+
+  test('were stopped if the one that has started them was told so', () => {
+    const lead = add(id);
+    const worker = add(lead, { title: 'Worker' });
+    const statusOfWorker = () => store.listSubagents(id).find((agent) => agent.id === worker).status;
+    leaveNote(id, NOTES.cancelled(worker));
+    assert.equal(statusOfWorker(), 'idle', 'agy never tells anybody else');
+    leaveNote(lead, NOTES.cancelled(worker));
+    assert.equal(statusOfWorker(), 'stopped');
+  });
+
+  test('do not make a stopped one look as if it were at work', () => {
+    const lead = add(id, { title: 'Lead' });
+    add(lead, { title: 'Worker', running: true });
+    for (const waiting of [id, lead]) setWaiting(waiting, true);
+    assert.deepEqual(tree()[0], ['Lead', 0, 'active']);
+    leaveNote(id, NOTES.cancelled(lead));
+    assert.deepEqual(tree(), [['Lead', 0, 'stopped'], ['Worker', 1, 'running']]);
+    leaveNote(id, NOTES.cancelled(lead), { at: new Date(Date.now() - 10 * 60_000) });
+    assert.deepEqual(tree()[0], ['Lead', 0, 'stopped'], 'the latest note counts');
+  });
+
+  test('that were stopped once and sent on since are at work', () => {
+    const lead = add(id, { title: 'Lead' });
+    for (const waiting of [id, lead]) setWaiting(waiting, true);
+    leaveNote(id, NOTES.cancelled(lead), { at: new Date(Date.now() - 60 * 60_000) });
+    assert.deepEqual(tree(), [['Lead', 0, 'active']]);
+  });
+
+  test('are left over when their agy is gone, however deep they are', () => {
+    const lead = add(id, { title: 'Lead' });
+    const worker = add(lead, { title: 'Worker' });
+    for (const waiting of [id, lead, worker]) setWaiting(waiting, true);
+    assert.deepEqual(tree(), [['Lead', 0, 'active'], ['Worker', 1, 'active']]);
+    setWaiting(id, false); // The next agy that opens the session only corrects this one
+    assert.deepEqual(tree(), [['Lead', 0, 'stopped'], ['Worker', 1, 'stopped']]);
+  });
+
+  test('that say nothing for long are at work as long as the session at the top is open', async () => {
+    const lead = add(id);
+    const worker = add(lead, { title: 'Worker', running: true });
+    const asked = [];
+    store.setAbandonedCheck((sessionId) => { asked.push(sessionId); return false; });
+    try {
+      assert.equal(tree()[1][2], 'running');
+    } finally {
+      store.setAbandonedCheck(() => false);
+    }
+    assert.deepEqual([...new Set(asked)], [id], `neither ${lead} nor ${worker} has a terminal of its own`);
+  });
+
+  test('are bounded in depth and number, and none is shown without its parent', () => {
+    let parent = id;
+    for (let i = 0; i < 9; i++) parent = add(parent, { title: `level ${i}` });
+    assert.deepEqual(tree().map(([, depth]) => depth), [0, 1, 2, 3, 4, 5]);
+
+    id = addConversation({ cwd: home });
+    const oldest = add(id, { title: 'Oldest' });
+    const worker = add(oldest, { title: 'Worker', running: true });
+    for (let i = 0; i < 80; i++) add(id, { title: `done ${i}` });
+    const listed = store.listSubagents(id);
+    assert.equal(listed.length, 60);
+    assert.deepEqual(listed.slice(0, 3).map((agent) => agent.title), ['Oldest', 'Worker', 'done 79']);
+    assert.equal(listed[1].parentId, oldest);
+    assert.equal(listed[1].id, worker);
   });
 });

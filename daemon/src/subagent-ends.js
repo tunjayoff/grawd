@@ -14,9 +14,9 @@ const ABOUT_ALL = /^\[Notice\] All your subagents and background tasks have been
 const TASK_START = /^(?:Created At:.*\n)?Tool is running as a background task with task id:\s*([0-9a-f-]+\/task-\d+)/i;
 const TAIL_BYTES = 64 * 1024;
 const MTIME_STEP_MS = 50; // Of two files that are added at nearly the same time, the second may leave the time of the folder as it is
-const LATE_MS = 5000; // What was at work when everything was stopped can still write a last step
+const LATE_MS = 5000; // What was at work when it was stopped can still write a last step
 
-const mailboxes = new BoundedMap(32); // conversationId -> { signature, notes: Map of file name -> note }
+const mailboxes = new BoundedMap(64); // conversationId -> { signature, notes: Map of file name -> note }
 const openWork = new BoundedMap(256); // transcript path -> { signature, isOpen }
 
 /** What a message says about subagents, as { at, id, isCancelled }; `id` is '' if it is about all of them. */
@@ -82,6 +82,8 @@ function hasOpenWork(transcriptPath) {
   return isOpen;
 }
 
+const latest = (notes) => notes.reduce((a, b) => (a && a.at > b.at ? a : b), null);
+
 /**
  * Whether a subagent that no longer works was stopped before it was done. The main agent also kills subagents that have
  * delivered long ago, just to tidy up, and stopping everything at once does not say who was still at work: there, only
@@ -90,10 +92,22 @@ function hasOpenWork(transcriptPath) {
 export function wasStopped({ id, parentId, transcriptPath, isKilled, modifiedAt }) {
   try {
     const notes = readNotes(parentId).filter((note) => note && (note.id === id || note.id === ''));
-    const own = notes.filter((note) => note.id === id).reduce((a, b) => (a && a.at > b.at ? a : b), null);
-    if (own?.isCancelled) return true; // Whatever it has done since would have ended with another note
+    if (latest(notes.filter((note) => note.id === id))?.isCancelled) return true; // Whatever it has done since would have ended with another note
     const isCutOff = isKilled || notes.some((note) => note.id === '' && note.at >= modifiedAt - LATE_MS);
     return isCutOff && hasOpenWork(transcriptPath);
+  } catch {
+    return false; // Unreadable files tell nothing
+  }
+}
+
+/**
+ * Whether a person has stopped a subagent that agy still marks as waiting: it does so as long as one that this subagent
+ * has started goes on, which stopping it does not change. If it was sent on since, it has done something after the note.
+ */
+export function wasStoppedWhileWaiting({ id, parentId, modifiedAt }) {
+  try {
+    const own = latest(readNotes(parentId).filter((note) => note?.id === id));
+    return Boolean(own?.isCancelled) && own.at >= modifiedAt - LATE_MS;
   } catch {
     return false; // Unreadable files tell nothing
   }

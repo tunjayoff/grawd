@@ -299,6 +299,19 @@ export class TerminalBridge {
     return { ok: false, state: 'synced', reason: 'approval_open', screen: Array.isArray(res.screen) ? res.screen.map(String) : null };
   }
 
+  /**
+   * Attaches files to the message in the input box without sending it. Resolves to { ok: false, reason } when nothing was
+   * typed, or "unreachable" when nobody knows.
+   */
+  async stageAttachments(sockPath, files) {
+    const res = await querySocket(sockPath, { action: 'stage_attachments', attachments: files }, 2000).catch(() => null);
+    this.#forgetScreens();
+    if (!res) return { ok: false, reason: 'unreachable' };
+    if (!res.ok) return { ok: false, reason: res.error === 'approval_open' ? 'approval_open' : 'rejected' };
+    // A bridge that was started before it knew this action says "ok" to it like to any other
+    return res.staged === true ? { ok: true } : { ok: false, reason: 'outdated_bridge' };
+  }
+
   async cancelTurn(conversationId) {
     const term = await this.findTerminalForSession(conversationId);
     if (!term || term.state !== 'synced' || !term.sockPath) {

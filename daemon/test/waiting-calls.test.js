@@ -198,6 +198,16 @@ describe('real server readLastCalls', () => {
     assert.deepEqual(perm.options.map((o) => o.kind), ['reject_once']);
   });
 
+  test('the call of a subagent that another one has started is known', async () => {
+    const parentId = addConversation({ running: true });
+    const lead = addSubagent(parentId, { title: 'Lead', running: true });
+    const worker = addSubagent(lead, { title: 'Worker', running: true });
+    appendSteps(worker, [userStep(0), plannerStep(1, [runCall('touch deep.txt')])]);
+    const perm = await expectPermission(parentId, subagentScreen(['touch deep.txt']));
+    assert.equal(perm.isVerified, true);
+    assert.ok(JSON.stringify(perm).includes('Worker'), 'and who asks');
+  });
+
   test('the call of a subagent that also waits for its own command is known', async () => {
     const parentId = addConversation({ running: true });
     const subId = addSubagent(parentId, { title: 'Worker' });

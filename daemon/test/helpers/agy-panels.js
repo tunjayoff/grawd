@@ -16,7 +16,7 @@ export class AgyPanels {
    */
   constructor({ tasks = [], agents = [], onStop = () => {}, cols = 100, window = 10, isRunning = false, draft = '', ticksEvery = 1000 } = {}) {
     Object.assign(this, { tasks, agents, onStop, cols, window, isRunning, ticksEvery, input: draft });
-    Object.assign(this, { panel: null, selected: 0, page: null, dialog: null, stray: [], isFolded: false });
+    Object.assign(this, { panel: null, selected: 0, page: null, dialog: null, stray: [], isFolded: false, attached: 0 });
     this.rule = '─'.repeat(cols);
   }
 
@@ -72,7 +72,8 @@ export class AgyPanels {
         `    word${this.seconds}`, '', '  ↑/↓ scroll · pgup/pgdown page · ctrl+end bottom · ctrl+home top · ctrl+o expand · shift+k kill · esc back', status,
       ];
     }
-    const box = ['● chat', '', this.rule, `> ${this.input}`.trimEnd(), this.rule];
+    const strip = this.attached > 0 ? [`  ▸ 📎 ${this.attached} media attached${this.attached === 1 ? ' (file, 95 KB, image/png)' : ''}  (ctrl+o to expand)`] : [];
+    const box = ['● chat', '', ...strip, this.rule, `> ${this.input}`.trimEnd(), this.rule];
     return [...box, ...(this.panel ? ['', ...this.#drawPanel(), ''] : []), status];
   }
 

@@ -9,6 +9,7 @@ import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.SocketPolicy
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -284,6 +285,29 @@ class GrawdRepositoryTest {
         eventuallyTrue("prompts") { sentPrompts().size == 2 }
         val texts = sentPrompts().map { Regex(""""text":"([^"]*)"""").find(it.body.readUtf8())!!.groupValues[1] }
         assertEquals(listOf("", "look"), texts)
+    }
+
+    @Test
+    fun `images whose way to the terminal got lost are tried again as the same ones, later ones are new`() {
+        openTerminalSession()
+        val route = "/api/sessions/$SESSION/stage-attachments"
+        val images = listOf(ImageAttachmentPayload("AAAA", "image/jpeg", "a.jpg"))
+        fun stage() = runBlocking { repo.stageAttachments(SESSION, images) }
+        workstation.handle("POST $route") { MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST) }
+        assertFalse(stage())
+        eventuallyTrue("what went wrong") { chat.error != null }
+        workstation.reply("POST $route", """{"ok":true,"terminalAttachments":{"count":1,"summary":"1 KB, image/jpeg"}}""")
+        assertTrue(stage())
+        assertTrue(stage())
+        workstation.reply("POST $route", """{"error":"Close this tab.","code":"terminal_tab_outdated"}""", status = 409)
+        assertFalse(stage())
+        eventuallyTrue("the refusal, also after the chat was loaded again") { chat.error == "Close this tab." }
+
+        val bodies = workstation.requests.filter { it.path == route }.map { it.body.readUtf8() }
+        assertTrue(bodies.all { """"images":[{"data":"AAAA","mimeType":"image/jpeg","name":"a.jpg"}]""" in it })
+        val ids = bodies.map { Regex(""""clientId":"([A-Za-z0-9-]{1,64})""").find(it)!!.groupValues[1] }
+        assertEquals("the lost request was repeated", ids[0], ids[1])
+        assertEquals(4 to 3, ids.size to ids.toSet().size)
     }
 
     @Test

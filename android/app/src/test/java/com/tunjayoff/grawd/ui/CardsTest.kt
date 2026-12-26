@@ -53,6 +53,7 @@ import com.tunjayoff.grawd.data.BackgroundTaskInfo
 import com.tunjayoff.grawd.data.ChatMatch
 import com.tunjayoff.grawd.data.ChatMatchesResponse
 import com.tunjayoff.grawd.data.GrawdRepository
+import com.tunjayoff.grawd.data.ImageAttachmentPayload
 import com.tunjayoff.grawd.data.PairingConfig
 import com.tunjayoff.grawd.data.PendingQuestion
 import com.tunjayoff.grawd.data.PermissionOption
@@ -72,6 +73,7 @@ import com.tunjayoff.grawd.data.ThemeMode
 import com.tunjayoff.grawd.data.ToolCallItem
 import com.tunjayoff.grawd.data.WorkspaceFile
 import com.tunjayoff.grawd.ui.components.ActivityInspectorSheet
+import com.tunjayoff.grawd.ui.components.AgentRow
 import com.tunjayoff.grawd.ui.components.BYPASS_MODE
 import com.tunjayoff.grawd.ui.components.ChatComposer
 import com.tunjayoff.grawd.ui.components.ChatDraft
@@ -91,6 +93,8 @@ import com.tunjayoff.grawd.ui.components.StopRequest
 import com.tunjayoff.grawd.ui.components.StreamingMarkdownView
 import com.tunjayoff.grawd.ui.components.TerminalPanelBanner
 import com.tunjayoff.grawd.ui.components.TerminalScreenSheet
+import com.tunjayoff.grawd.ui.components.agentRows
+import com.tunjayoff.grawd.ui.components.busyBranches
 import com.tunjayoff.grawd.ui.components.modeIcon
 import com.tunjayoff.grawd.ui.components.permissionDetails
 import com.tunjayoff.grawd.ui.components.speechIntent
@@ -99,7 +103,10 @@ import com.tunjayoff.grawd.ui.theme.GrawdTheme
 import com.tunjayoff.grawd.ui.theme.TurkishStrings
 import java.io.File
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
 import org.junit.Assert.assertEquals
@@ -773,6 +780,55 @@ class CardsTest {
         compose.onNodeWithText("Runner").assertExists()
         pressBack()
         assertEquals(1, dismissed)
+    }
+
+    @Test
+    fun `subagents are a tree of those that are listed together`() {
+        fun agent(id: String, parent: String, depth: Int, status: String = "running") = SubagentSummary(id = id, title = id, status = status, parentId = parent, depth = depth)
+        val all = listOf(
+            agent("lead", "s", 0, "idle"), agent("worker", "lead", 1), agent("helper", "worker", 2), agent("side", "lead", 1), agent("done", "lead", 1, "idle"),
+            agent("other", "s", 0, "stopped"), agent("last", "other", 1, "stopped"),
+        )
+        val busy = busyBranches(all)
+        assertEquals(setOf("lead", "worker", "helper", "side"), busy)
+        val (active, past) = all.partition { it.id in busy }
+        assertEquals(
+            listOf(
+                AgentRow(all[0], 0, emptyList(), ""), AgentRow(all[1], 1, listOf(true), "lead"), AgentRow(all[2], 2, listOf(true, false), "worker"),
+                AgentRow(all[3], 1, listOf(false), "lead"),
+            ),
+            agentRows(active),
+        )
+        assertEquals("one whose parent is listed elsewhere is at the top", listOf(0, 0, 1), agentRows(past).map { it.level })
+        val old = List(3) { SubagentSummary(id = "$it", status = "running") }
+        assertEquals("an older workstation", listOf(0, 0, 0), agentRows(old).map { it.level })
+    }
+
+    @Test
+    fun `images are handed over once, and those added meanwhile stay`() = runBlocking {
+        val (first, second) = List(2) { ImageAttachmentPayload("AAAA", "image/png", "a.png") } // Equal, but not the same
+        val draft = ChatDraft("typed").apply { images = listOf(first) }
+        val answer = CompletableDeferred<Boolean>()
+        val asked = mutableListOf<Int>()
+        val staging = launch(start = CoroutineStart.UNDISPATCHED) { draft.stageImages { asked += it.size; answer.await() } }
+        assertTrue(draft.isStaging)
+        draft.images += second
+        draft.stageImages { asked += it.size; true }
+        answer.complete(true)
+        staging.join()
+        assertEquals(listOf(1), asked)
+        assertTrue(!draft.isStaging && draft.images.single() === second)
+        assertEquals("typed", draft.text.text.toString())
+        draft.stageImages { false }
+        assertTrue(!draft.isStaging && draft.images.single() === second)
+    }
+
+    @Test
+    fun `texts about attachments fit their number`() {
+        assertEquals(listOf("1 attachment ready on PC", "3 attachments ready on PC"), listOf(1, 3).map(EnglishStrings::attachedOnPc))
+        assertEquals(listOf("PC'de 1 ek hazır", "PC'de 3 ek hazır"), listOf(1, 3).map(TurkishStrings::attachedOnPc))
+        assertEquals("Send to PC" to "PC'ye ekle", EnglishStrings.sendToPc to TurkishStrings.sendToPc)
+        assertEquals("Başlatan: Lead", TurkishStrings.startedBy("Lead"))
     }
 
     @Test

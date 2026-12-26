@@ -39,6 +39,7 @@ describe('grawd-bridge.py', () => {
   });
   const send = (request) => exchange(JSON.stringify(request) + '\n');
   const typed = () => fs.readFileSync(recordPath, 'utf8');
+  const typedSince = () => typed().replaceAll('\0', ''); // The child goes on where it was in a file that is truncated
 
   test('delivers prompts beyond 64 KB completely and in order (O1)', async () => {
     const big = `${'ğ'.repeat(150_000)}END`;
@@ -54,6 +55,28 @@ describe('grawd-bridge.py', () => {
     await send({ action: 'inject_prompt', text: 'a\x1b[20\x1b[201~1~\rb' });
     await waitFor(() => typed().endsWith('\x1b[201~\r'), 'paste to arrive');
     assert.equal(typed().split('\x1b').length - 1, 2, 'only the bridge\'s own escape sequences');
+  });
+
+  test('attaches files without sending the message', async () => {
+    fs.truncateSync(recordPath);
+    const reply = await send({ action: 'stage_attachments', attachments: ['/w/a b.png', ' ', '/w/\x1b[201~\r.png'] });
+    assert.deepEqual([reply.ok, reply.staged], [true, true]);
+    await send({ action: 'send_keys', keys: 'after' });
+    await waitFor(() => typed().endsWith('after'), 'everything to arrive');
+    assert.equal(typedSince(), '\x1b[200~/w/a b.png\x1b[201~\x1b[200~/w/[201~\r.png\x1b[201~after', 'each in a paste of its own');
+    const nothing = await send({ action: 'stage_attachments', attachments: [] });
+    assert.deepEqual([nothing.ok, nothing.staged], [false, undefined]);
+  });
+
+  test('attaches nothing while a dialog is open', async () => {
+    await send({ action: 'send_keys', keys: '\x1b[2J\x1b[H> 1. Yes\r\n  2. No\r\n  ↑/↓ Navigate · tab Amend' });
+    await waitFor(async () => (await send({ action: 'info' })).approvalOpen, 'the dialog');
+    fs.truncateSync(recordPath);
+    const reply = await send({ action: 'stage_attachments', attachments: ['/w/a.png'] });
+    assert.deepEqual([reply.ok, reply.error, reply.staged], [false, 'approval_open', undefined]);
+    await send({ action: 'send_keys', keys: '\x1b[2J\x1b[H' });
+    await waitFor(() => typedSince().endsWith('\x1b[H'), 'the next keys');
+    assert.equal(typedSince(), '\x1b[2J\x1b[H');
   });
 
   test('types a key only while the cursor is where it was seen, if that is asked for', async () => {

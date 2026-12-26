@@ -309,6 +309,37 @@ export function readInputBox(lines) {
   return null;
 }
 
+/** Pictures in a message that was sent are "image(s)" instead, so only what still waits for its message looks like this. */
+const ATTACHED = /^\s*[▸▾] \S+ (\d+) (?:media|Media\(s\)) attached\b(?:\s*\((.*))?/;
+const ATTACHED_ITEM = /^\s*\d+\. (.+)$/;
+const COLLAPSE_HINT = /^\s*\(\S+ to coll/;
+
+/** "file, 95 KB, image/png" without the first word, which agy writes for everything, and without a part that is cut off. */
+function describeMedia(text, isComplete) {
+  const parts = text.split(/, | · /).map((part) => part.trim());
+  return (isComplete ? parts : parts.slice(0, -1)).filter((part) => part && part !== 'file').join(', ');
+}
+
+/**
+ * What is attached to the message in the input box, as { count, summary }, or null: agy says so in the rows right above the
+ * box. It describes a single one, and several once Ctrl+O has expanded the list; otherwise `summary` is empty.
+ */
+export function readTerminalAttachments(lines) {
+  const box = readInputBox(lines);
+  if (!box) return null;
+  const above = lines.slice(0, box.lastRow - box.lines.length + 1);
+  const width = box.lines[0].length;
+  if (COLLAPSE_HINT.test(above.at(-1) ?? '')) above.pop();
+  const items = [];
+  while (ATTACHED_ITEM.test(above.at(-1) ?? '')) items.unshift(above.pop());
+  const [, count, details = ''] = above.at(-1)?.match(ATTACHED) ?? [];
+  if (!Number(count)) return null;
+  const end = details.indexOf(')');
+  const single = /^\S+ to /.test(details) ? '' : describeMedia(end < 0 ? details : details.slice(0, end), end >= 0);
+  const listed = items.map((item) => describeMedia(item.match(ATTACHED_ITEM)[1], item.length < width));
+  return { count: Number(count), summary: single || listed.filter(Boolean).join('; ') };
+}
+
 /** What agy 1.5.32 writes into the empty box after Shift+Tab. It cuts the end off where the terminal is too narrow. */
 const MODE_HINTS = [
   'Auto mode: edits & safe commands auto-approved (shift+tab to cycle)',
@@ -336,10 +367,13 @@ export function hasDraft(lines) {
   if (kind !== 'composer' && !(kind === 'panel' && COMPLETION_KEYS.test(footer))) return false;
   const box = readInputBox(lines);
   if (!box) return false;
-  if (box.lines[1].startsWith('!')) return true; // Even without text: the message would run as a command
+  if (isShellInput(lines)) return true; // Even without text: the message would run as a command
   const lastRow = lines.findLast((line) => line.trim()) ?? '';
   return box.text !== '' && !isModeHint(box.text) && !EMPTY_BOX_KEYS.test(lastRow);
 }
+
+/** Whether what is typed into the input box is part of a shell command. */
+export const isShellInput = (lines) => Boolean(readInputBox(lines)?.lines[1].startsWith('!'));
 
 /** `readTerminalState` together with `block`: the rows of what is open, from its title to its keys. */
 function readOpen(lines) {

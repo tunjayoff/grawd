@@ -51,13 +51,17 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowUpward
+import androidx.compose.material.icons.rounded.AttachFile
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.DesktopWindows
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
@@ -82,6 +86,9 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -94,6 +101,7 @@ import androidx.lifecycle.ViewModel
 import com.tunjayoff.grawd.data.AppLanguage
 import com.tunjayoff.grawd.data.ImageAttachmentPayload
 import com.tunjayoff.grawd.data.SlashCommandInfo
+import com.tunjayoff.grawd.data.TerminalAttachments
 import com.tunjayoff.grawd.data.UnsentDraft
 import com.tunjayoff.grawd.data.WorkspaceFile
 import com.tunjayoff.grawd.ui.theme.LocalGrawdPalette
@@ -134,6 +142,22 @@ class ChatDraft(initialText: String = "", private var returned: UnsentDraft? = n
         text.setTextAndPlaceCursorAtEnd(texts.filter { it.isNotBlank() }.joinToString("\n"))
         images = unsent.flatMap { it.images } + images
         returned = unsent.singleOrNull()
+    }
+
+    /** Whether images are on their way to the terminal. Until it is known what became of them, nothing is sent. */
+    var isStaging by mutableStateOf(false)
+        private set
+
+    /** Hands the images over to [stage]. Those that it has taken are gone here; the text stays, and so do images added since. */
+    suspend fun stageImages(stage: suspend (List<ImageAttachmentPayload>) -> Boolean) {
+        val staged = images
+        if (isStaging || staged.isEmpty()) return
+        isStaging = true
+        try {
+            if (stage(staged)) images = images.filterNot { image -> staged.any { it === image } }
+        } finally {
+            isStaging = false
+        }
     }
 
     /** Set until the composer has taken the keyboard for what [reuse] has put into it. */
@@ -496,6 +520,83 @@ private fun TakeFocusOnRequest(draft: ChatDraft, focusRequester: FocusRequester)
 
 private const val FOCUS_TIMEOUT_MS = 500L
 
+/** What waits in the message box of the terminal, which goes along with whatever is sent next. */
+@Composable
+internal fun TerminalAttachmentsPill(attachments: TerminalAttachments) {
+    val palette = LocalGrawdPalette.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(palette.canvas)
+            .padding(start = 14.dp, end = 14.dp, top = 6.dp),
+    ) {
+        Row(
+            modifier = Modifier
+                .clip(RoundedCornerShape(14.dp))
+                .background(palette.surface)
+                .border(1.dp, palette.border, RoundedCornerShape(14.dp))
+                .padding(horizontal = 11.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Icon(Icons.Rounded.AttachFile, contentDescription = null, tint = palette.textSecondary, modifier = Modifier.size(14.dp))
+            Text(
+                text = LocalStrings.current.attachedOnPc(attachments.count),
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.Medium,
+                color = palette.textSecondary,
+                maxLines = 1,
+            )
+            if (attachments.summary.isNotBlank()) {
+                Text(
+                    text = attachments.summary,
+                    fontSize = 12.sp,
+                    color = palette.textMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+            }
+        }
+    }
+}
+
+/** Moves the images next to it into the message box of the terminal. */
+@Composable
+private fun StageOnPcButton(isStaging: Boolean, onClick: () -> Unit) {
+    val palette = LocalGrawdPalette.current
+    val s = LocalStrings.current
+    Row(
+        modifier = Modifier
+            .minimumInteractiveComponentSize()
+            .height(36.dp)
+            .clip(RoundedCornerShape(18.dp))
+            .background(palette.pill)
+            .border(1.dp, palette.border, RoundedCornerShape(18.dp))
+            .clickable(enabled = !isStaging, role = Role.Button, onClick = onClick)
+            .padding(start = 11.dp, end = 13.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        if (isStaging) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(15.dp).semantics { contentDescription = s.sendingToPc },
+                color = palette.textSecondary,
+                strokeWidth = 1.5.dp,
+            )
+        } else {
+            Icon(Icons.Rounded.DesktopWindows, contentDescription = null, tint = palette.textSecondary, modifier = Modifier.size(15.dp))
+        }
+        Text(
+            text = s.sendToPc,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Medium,
+            color = if (isStaging) palette.textMuted else palette.textPrimary,
+            maxLines = 1,
+        )
+    }
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun ChatComposer(
@@ -517,6 +618,8 @@ internal fun ChatComposer(
     /** Something else has the keyboard of the terminal. What is written meanwhile waits here. */
     isSendingBlocked: Boolean = false,
     searchFiles: (suspend (query: String) -> List<WorkspaceFile>?)? = null,
+    /** Null when the images cannot wait in the message box of a terminal. */
+    onStageImages: (() -> Unit)? = null,
 ) {
     val palette = LocalGrawdPalette.current
     val s = LocalStrings.current
@@ -524,7 +627,7 @@ internal fun ChatComposer(
     val hasContent by remember(draft) { derivedStateOf { draft.text.text.isNotBlank() || draft.images.isNotEmpty() } }
     // What only opens a sheet on the phone never gets as far as the terminal
     val opensSheet by remember(draft) { derivedStateOf { draft.images.isEmpty() && sheetCommand(draft.text.text.toString()) != null } }
-    val canSend = hasContent && (!isSendingBlocked || (opensSheet && onOpenSheet != null))
+    val canSend = hasContent && !draft.isStaging && (!isSendingBlocked || (opensSheet && onOpenSheet != null))
     val query by remember(draft) { derivedStateOf { slashQuery(draft.text.text) } }
     val slashMatches = remember(query, commands, s) {
         // The names are list keys, and a live update may contain the same command twice
@@ -584,53 +687,62 @@ internal fun ChatComposer(
         ) {
             if (draft.images.isNotEmpty()) {
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    draft.images.forEachIndexed { idx, img ->
-                        val thumbBitmap = rememberThumbnail(img)
-                        Box(modifier = Modifier.size(60.dp)) {
-                            if (thumbBitmap != null) {
-                                Image(
-                                    bitmap = thumbBitmap,
-                                    contentDescription = s.attachedImage(idx + 1),
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .border(1.dp, palette.border, RoundedCornerShape(12.dp)),
-                                )
-                            } else {
+                    Row(
+                        modifier = Modifier
+                            .weight(1f, fill = false)
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        draft.images.forEachIndexed { idx, img ->
+                            val thumbBitmap = rememberThumbnail(img)
+                            Box(modifier = Modifier.size(60.dp)) {
+                                if (thumbBitmap != null) {
+                                    Image(
+                                        bitmap = thumbBitmap,
+                                        contentDescription = s.attachedImage(idx + 1),
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .border(1.dp, palette.border, RoundedCornerShape(12.dp)),
+                                    )
+                                } else {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(palette.pill),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Icon(Icons.Rounded.Image, contentDescription = null, tint = palette.accent, modifier = Modifier.size(20.dp))
+                                    }
+                                }
                                 Box(
                                     modifier = Modifier
-                                        .fillMaxSize()
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .background(palette.pill),
+                                        .align(Alignment.TopEnd)
+                                        .padding(3.dp)
+                                        .size(20.dp)
+                                        .clip(CircleShape)
+                                        .background(palette.chrome.copy(alpha = 0.85f))
+                                        .clickable(enabled = !draft.isStaging) { draft.images = draft.images.filterIndexed { i, _ -> i != idx } },
                                     contentAlignment = Alignment.Center,
                                 ) {
-                                    Icon(Icons.Rounded.Image, contentDescription = null, tint = palette.accent, modifier = Modifier.size(20.dp))
+                                    Icon(
+                                        Icons.Rounded.Close,
+                                        contentDescription = s.removeImage,
+                                        tint = palette.textPrimary,
+                                        modifier = Modifier.size(12.dp),
+                                    )
                                 }
                             }
-                            Box(
-                                modifier = Modifier
-                                    .align(Alignment.TopEnd)
-                                    .padding(3.dp)
-                                    .size(20.dp)
-                                    .clip(CircleShape)
-                                    .background(palette.chrome.copy(alpha = 0.85f))
-                                    .clickable { draft.images = draft.images.filterIndexed { i, _ -> i != idx } },
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Icon(
-                                    Icons.Rounded.Close,
-                                    contentDescription = s.removeImage,
-                                    tint = palette.textPrimary,
-                                    modifier = Modifier.size(12.dp),
-                                )
-                            }
                         }
+                    }
+                    if (onStageImages != null || draft.isStaging) {
+                        StageOnPcButton(isStaging = draft.isStaging, onClick = { onStageImages?.invoke() })
                     }
                 }
             }

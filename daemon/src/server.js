@@ -75,7 +75,10 @@ import { TerminalApprovals } from './terminal-approvals.js';
 import { configureTerminal, isBusy, renameInTerminal } from './terminal-config.js';
 import { answerTerminalQuestion } from './terminal-question.js';
 import { isRewindScope, notOffered, rewindInTerminal, targetGone } from './terminal-rewind.js';
-import { hasDraft, isOrchestrator, readStatusRow, readSubagentApproval, readTerminalState, readTerminalView } from './terminal-screen.js';
+import {
+  hasDraft, isOrchestrator, isShellInput, readInputBox, readStatusRow, readSubagentApproval, readTerminalAttachments, readTerminalState,
+  readTerminalView,
+} from './terminal-screen.js';
 import { notRunning, stopAgentInTerminal, stopTaskInTerminal, unconfirmed } from './terminal-tasks.js';
 import { LocalTitles, cleanTitle } from './titles.js';
 import { searchTranscript } from './transcript-search.js';
@@ -96,6 +99,7 @@ const DRAFT_SETTLES_MS = 1000; // What was just sent stays in the input box unti
 const STOP_PATIENCE_MS = 5000;
 const STOP_POLL_MS = 100;
 const NOTE_PATIENCE_MS = 1000;
+const STAGE_PATIENCE_MS = 6000; // Until agy has read the pictures and says that they are attached
 /** The bridge protocol that types a key only while the cursor of a list is where it was seen. */
 const EXACT_KEYS_PROTOCOL = 4;
 /** Every key that a phone can press in a terminal. It names one of them; which screens take it, readTerminalView decides. */
@@ -174,12 +178,17 @@ const INJECTION_ERRORS = {
     'There is unsent text in the input box of the terminal. Send or clear it there first.',
     { code: 'terminal_draft' },
   ],
+  attached: [
+    409,
+    'Something is attached in the input box of the terminal, which going back would discard. Send or remove it there first.',
+    { code: 'terminal_attachments' },
+  ],
 };
 /** Whether typed text would reach neither the input box nor an approval or a question. */
 const isPanel = (kind) => kind === 'panel' || kind === 'unknown';
 
 /** What an app cannot tell from the version of the daemon. Apps that know a feature hide it when it is missing here. */
-const CAPABILITIES = ['rename', 'fork', 'search', 'terminal_panel', 'stop_tasks', 'rewind'];
+const CAPABILITIES = ['rename', 'fork', 'search', 'terminal_panel', 'stop_tasks', 'rewind', 'stage_attachments'];
 
 const CLIENT_ID_RE = /^[A-Za-z0-9-]{1,64}$/;
 
@@ -385,10 +394,28 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
     publishSessionState(sessionId).catch(() => {}); // The next change of the session brings it along
   }
 
-  /** What only the screen of a terminal tells: approvals, mode and model, and open panels. */
+  const terminalAttachments = new Map(); // sessionId -> { count, summary } of what waits in the input box of its terminal
+
+  /** Remembers what the terminal has attached; returns whether that is news. `lines` is null when there is no terminal. */
+  function noteAttachments(sessionId, lines) {
+    if (lines && !readInputBox(lines)) return false; // Behind a dialog, or in the middle of a redraw: it is still there
+    const attached = lines && readTerminalAttachments(lines);
+    if (JSON.stringify(attached) === JSON.stringify(terminalAttachments.get(sessionId) ?? null)) return false;
+    if (attached) terminalAttachments.set(sessionId, attached);
+    else terminalAttachments.delete(sessionId);
+    return true;
+  }
+
+  function syncTerminalAttachments(sessionId, term) {
+    if (typing.has(sessionId)) return; // Pictures of the phone arrive one after the other
+    if (noteAttachments(sessionId, term?.screen ?? null)) publishSessionState(sessionId).catch(() => {});
+  }
+
+  /** What only the screen of a terminal tells: approvals, mode and model, open panels, and what is attached. */
   function syncTerminalScreen(sessionId, term) {
     terminalApprovals.sync(sessionId, term);
     syncTerminalPanel(sessionId, term);
+    syncTerminalAttachments(sessionId, term);
     publishTerminalConfig(sessionId, term);
   }
 
@@ -430,12 +457,13 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
 
   /** What can be done with a session right now. */
   function readActions(meta, termInfo, live) {
-    if (meta?.isSubagent) return { fork: false, rename: 'none', stopTasks: 'none', rewind: 'none' };
+    if (meta?.isSubagent) return { fork: false, rename: 'none', stopTasks: 'none', rewind: 'none', stageAttachments: false };
     return {
       fork: isForkVersion(getAgyVersion()),
       rename: termInfo?.state === 'synced' ? 'agy' : 'grawd',
       stopTasks: readStopSupport(termInfo, live),
       rewind: canRewind(termInfo, live) ? 'terminal' : 'none',
+      stageAttachments: Boolean(meta) && termInfo?.state === 'synced' && !live?.running && meta.status !== 'running',
     };
   }
 
@@ -471,6 +499,7 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
       terminalState: termInfo?.state || 'none',
       terminalMode: termInfo?.mode || '',
       terminalPanel: terminalPanels.get(sessionId) ?? null,
+      terminalAttachments: terminalAttachments.get(sessionId) ?? null,
       liveStatus: liveActivity,
       liveActivity, // the name used by transcript_updated and the HTTP response
       queuedMessages,
@@ -649,6 +678,58 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
       return filePath;
     }));
   }
+
+  /**
+   * Attaches pictures to the message that is being written in the terminal, next to what is there already, and sends
+   * nothing. It counts as done once agy shows them: until then, the phone keeps its own.
+   */
+  async function stageAttachments(sessionId, body) {
+    const images = (Array.isArray(body.images) ? body.images : []).filter((img) => img?.data);
+    if (images.length === 0) throw new HttpError(400, 'There is nothing to attach');
+    const term = await requireTerminal(sessionId);
+    if (getConversationMeta(sessionId)?.isSubagent) {
+      throw new HttpError(409, 'Nothing can be attached to a subagent.', { code: 'stage_not_supported' });
+    }
+    const requireIdle = () => { if (acp.getSessionState(sessionId)?.running || isTurnInTerminal(sessionId)) throw stillRunning(); };
+    requireIdle();
+    const attached = await inTerminal(sessionId, term, async (requireInput) => {
+      requireIdle();
+      await requireInput();
+      const { lines } = await readTerminalScreen(term);
+      if (!readInputBox(lines)) throw isBusy();
+      if (isShellInput(lines)) throw new HttpError(...INJECTION_ERRORS.draft); // The path would become part of the command
+      const before = readTerminalAttachments(lines)?.count ?? 0;
+      const files = await saveUploadedImages(sessionId, images);
+      const staged = await terminalBridge.stageAttachments(term.sockPath, files);
+      if (!staged.ok && staged.reason !== 'unreachable') {
+        await Promise.all(files.map((file) => fs.promises.rm(file, { force: true }))); // Nothing was typed
+        if (staged.reason === 'outdated_bridge') throw outdatedTab();
+        if (staged.reason === 'approval_open') throw new HttpError(...INJECTION_ERRORS.approval_open);
+        throw new HttpError(502, 'The terminal did not respond; check it on the PC.', { code: 'terminal_no_response' });
+      }
+      return waitForAttachments(sessionId, term, before + files.length);
+    });
+    await publishSessionState(sessionId).catch(() => {}); // It is done, and the next change of the session brings this along
+    return { ok: true, terminalAttachments: attached };
+  }
+
+  /** What the terminal has attached once there are at least `count`. */
+  async function waitForAttachments(sessionId, term, count) {
+    for (const end = Date.now() + STAGE_PATIENCE_MS; Date.now() < end;) {
+      const screen = await terminalBridge.readScreen(term.sockPath);
+      const attached = screen && readTerminalAttachments(screen.lines);
+      if (attached?.count >= count) {
+        noteAttachments(sessionId, screen.lines);
+        return attached;
+      }
+      await sleep(REDRAW_POLL_MS);
+    }
+    throw new HttpError(502, 'The terminal did not confirm that the images are attached. Check it on the PC before adding them again.', {
+      code: 'stage_unconfirmed',
+    });
+  }
+
+  const stageAttachmentsOnce = oncePerClientId(stageAttachments);
 
   async function sendPromptToTerminal(sessionId, term, typed, attached) {
     // An idle ACP agent from an earlier phone turn would be a second process on this conversation
@@ -935,6 +1016,8 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
       const { lines } = await readTerminalScreen(term);
       // A subagent asks above the input box, which the list for rewinding leaves as it is
       if (readSubagentApproval(lines)) throw new HttpError(...INJECTION_ERRORS.approval_open);
+      // The first Escape in an empty input box takes away what is attached there
+      if (readTerminalAttachments(lines)) throw new HttpError(...INJECTION_ERRORS.attached);
       await requireNoDraft({ ...term, screen: lines });
       await requireInput();
       const target = findRewindTarget(sessionId, String(messageId ?? ''));
@@ -1006,7 +1089,7 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
     await deleteConversation(sessionId, subagentIds);
     forgetConversation(sessionId);
     revisions.forget(sessionId);
-    for (const map of [terminalPanels, unknownSince, terminalQueuedBySession, terminalQueueSuppressTuiUntil, lastBroadcastQueueSig, lastPendingQuestionId, questionAskedAt]) {
+    for (const map of [terminalPanels, terminalAttachments, unknownSince, terminalQueuedBySession, terminalQueueSuppressTuiUntil, lastBroadcastQueueSig, lastPendingQuestionId, questionAskedAt]) {
       map.delete(sessionId);
     }
     if (unarchivedSet.delete(sessionId)) saveUnarchivedSet();
@@ -1308,6 +1391,7 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
           forkedFrom: state.forkedFrom,
           actions: state.actions,
           terminalPanel: state.terminalPanel,
+          terminalAttachments: state.terminalAttachments,
         }, { revalidate: true });
       }
 
@@ -1353,6 +1437,10 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
 
       if (action === 'prompt' && method === 'POST') {
         return sendJson(res, 202, await sendPromptOnce(sessionId, await readJsonBody(req)));
+      }
+
+      if (action === 'stage-attachments' && method === 'POST') {
+        return sendJson(res, 200, await stageAttachmentsOnce(sessionId, await readJsonBody(req)));
       }
 
       if (action === 'unarchive' && method === 'POST') {
@@ -1674,6 +1762,9 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
       terminalApprovals.keepOnly(open);
       for (const sessionId of new Set([...terminalPanels.keys(), ...unknownSince.keys()])) {
         if (!open.has(sessionId)) syncTerminalPanel(sessionId, null);
+      }
+      for (const sessionId of terminalAttachments.keys()) {
+        if (!open.has(sessionId)) syncTerminalAttachments(sessionId, null);
       }
       for (const { watchedSessionId } of clients) {
         if (watchedSessionId) watcher.watch(watchedSessionId);

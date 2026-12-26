@@ -100,6 +100,15 @@ test('Windows terminal bridge', { skip: process.platform !== 'win32' && 'needs C
     assert.ok(main.input().includes(PASTE_START + image + PASTE_END));
   });
 
+  await t.test('attachments can be left in the input box without sending it', async () => {
+    const images = ['one.png', 'two.png'].map((name) => path.join(home, name));
+    const { sockPath } = await bridge.findTerminalForSession(id);
+    assert.deepEqual(await bridge.stageAttachments(sockPath, images), { ok: true });
+    const pasted = images.map((image) => PASTE_START + image + PASTE_END).join('');
+    await waitFor(() => main.input().includes(pasted), 'both images');
+    assert.equal(main.input().endsWith('\r'), false);
+  });
+
   await t.test('control keys used by the phone reach agy', async () => {
     for (const keys of ['\x1b[A', '\x1b[B', '\x15\x7f', '\x1bm', ' ', '\r']) {
       const before = main.input().length;

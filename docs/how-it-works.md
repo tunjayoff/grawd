@@ -116,6 +116,16 @@ When a panel such as `/tasks` or `/resume` is open in the terminal, or an editor
 
 This works in every tab that was opened with bridge protocol 3 or newer; what keys can be pressed, and when, is listed under *Security*.
 
+## Images that wait in the terminal
+
+What is attached to the message in the terminal, such as a screenshot of the PC, shows on the phone above the message box within about two seconds. It goes along with the next message, whichever side sends it. Text in the input box is not shown.
+
+**Send to PC** works the other way round: it attaches the photos of the phone in the terminal and sends nothing. The daemon saves them, the bridge pastes one path after the other without `Enter`, and only once `agy` says that they are attached does the phone let go of its own. What is typed on the phone stays there. A request that the phone repeats because the answer got lost attaches nothing a second time.
+
+- It is offered while no turn is running. Nothing is attached while an approval, a question or a panel is open, or in the shell mode of the input box (`!`), where the path would become part of the command. Text that is there already does no harm.
+- `Esc` in an empty input box discards what is attached, and a rewind begins with that key. So a rewind is refused as long as something is attached.
+- Tabs opened before this update have to be opened again for *Send to PC*. What is attached on the PC shows for them as well.
+
 ## Stopping background tasks and subagents
 
 - **In a terminal**, commands in the background and subagents can be stopped one at a time: a command from its details, a subagent from its row. `agy` offers this only in its own panels, so the bridge opens `/tasks` or `/agents` for a moment, moves the cursor to the right row and presses the key for stopping. Measured with 1.5.32 on Linux, both panels open at once while a turn is running, and the turn goes on. `agy` does not ask again, so the phone does.
@@ -125,6 +135,7 @@ What is stopped has to be certain:
 
 - A command has to be the only running one in the list with the same text and a start time that fits. `agy` cuts long commands off, so two that begin alike and started at about the same time cannot be told apart. Then nothing is stopped.
 - A subagent is stopped on its own page, the only place where `agy` shows its id. Its name just decides where to look first.
+- Subagents that another subagent has started are listed below it and stopped in the same way; `/agents` has all of them. Stopping one does not stop those that it has started: `agy` lets them go on, and the phone shows them as running.
 - The key is only typed while the screen is exactly what was read a moment ago, including the row that the cursor is on. If you move the cursor or close the panel on the PC meanwhile, nothing is stopped.
 
 The phone shows something as stopped once `agy` has confirmed it: on the screen, or in its own records. Grawd never ends a process itself. Nothing is typed while an approval, a question or a panel is open, or while there is unsent text in the input box. Timers can only be stopped on the PC, because `agy` does not record what became of them.

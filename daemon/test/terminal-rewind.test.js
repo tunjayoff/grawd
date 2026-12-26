@@ -330,6 +330,16 @@ describe('nothing is typed', () => {
     nothing();
   });
 
+  test('while something is attached, which Escape would discard', async () => {
+    await open(['one', 'two']);
+    const { screen } = tui;
+    const box = screen.findIndex((line) => line.startsWith('>') && /^─{10,}$/.test(screen[screen.indexOf(line) + 1]));
+    const strip = '  ▸ 📎 1 media attached (file, 95 KB, image/png)  (ctrl+o to expand)';
+    Object.defineProperty(terminal, 'screen', { value: screen.toSpliced(box - 1, 0, strip) });
+    for (const scope of [CHAT, FILES]) assert.equal(await rewind(1, scope), 'terminal_attachments');
+    nothing();
+  });
+
   test('while a turn is running', async () => {
     await open(['one', 'two'], { isRunning: true });
     setRunning(id, true);

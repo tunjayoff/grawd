@@ -29,7 +29,14 @@ appendSteps(terminalId, [
 ]);
 writeStepsDb(terminalId, 3);
 const tui = new AgyPanels({ tasks: [{ command: 'npm run dev', startedAt, status: 'running' }], onStop: () => setStepStatus(terminalId, 2, 6) });
-const terminal = await openFakeTerminal(terminalId, { screen: tui.screen, protocol: 4, onKeys: (t) => tui.press(t.keys.at(-1)) });
+const terminal = await openFakeTerminal(terminalId, {
+  screen: tui.screen, protocol: 4, onKeys: (t) => tui.press(t.keys.at(-1)), onPrompt: () => { tui.attached = 0; },
+  reply: ({ action, attachments }) => {
+    if (action !== 'stage_attachments') return undefined;
+    tui.attached += attachments.length;
+    return { ok: true, staged: true };
+  },
+});
 Object.defineProperty(terminal, 'screen', { get: () => tui.screen });
 
 // A session with three messages that can be rewound. After a rewind to the first one, the next message begins `nextId`

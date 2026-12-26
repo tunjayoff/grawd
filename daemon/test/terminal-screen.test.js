@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 import {
-  findCall, hasDraft, isChatEmpty, readApproval, readBoxText, readInputBox, readModelReply, readRewindKey, readRewindList, readStatusRow,
-  readSubagentApproval, readTerminalState,
+  findCall, hasDraft, isChatEmpty, isShellInput, readApproval, readBoxText, readInputBox, readModelReply, readRewindKey, readRewindList, readStatusRow,
+  readSubagentApproval, readTerminalAttachments, readTerminalState,
 } from '../src/terminal-screen.js';
 import { PANELS } from './fixtures/panels.js';
 
@@ -325,5 +325,71 @@ describe('the lists for rewinding', () => {
     assert.equal(isChatEmpty([...banner, ...CHAT_ONLY]), false, 'without an input box nobody knows');
     const box = readInputBox([RULE, '> ↑ 58 more lines', '  row 58', '  row 59', RULE]);
     assert.equal(readBoxText(box), '  row 58\n  row 59');
+  });
+});
+
+// Recorded from agy 1.5.32 in terminals of 120, 60 and 30 columns
+describe('what is attached to the next message', () => {
+  const IDLE = '? for shortcuts                                             Gemini 3.1 Pro · low';
+  const screen = (strip, { text = '', cols = 80, status = IDLE } = {}) => {
+    const rule = '─'.repeat(cols);
+    return ['  quick answer', '', ...strip, rule, `> ${text}`.trimEnd(), rule, status];
+  };
+  const read = (strip, options) => readTerminalAttachments(screen(strip, options));
+  const ONE = '  ▸ 📎 1 media attached (file, 95 KB, image/png)  (ctrl+o to expand)';
+  const TWO = '  ▸ 📎 2 media attached  (ctrl+o to expand)';
+  const EXPANDED = ['  ▾ 📎 2 Media(s) attached', '    1. file · 95 KB · image/png', '    2. file · 10 KB · image/png', '  (ctrl+o to collapse)'];
+
+  test('one, several, and all of them', () => {
+    assert.deepEqual(read([ONE]), { count: 1, summary: '95 KB, image/png' });
+    assert.deepEqual(read([TWO]), { count: 2, summary: '' });
+    assert.deepEqual(read(EXPANDED), { count: 2, summary: '95 KB, image/png; 10 KB, image/png' });
+    assert.deepEqual(read(['  ▾ 📎 1 Media(s) attached', '    1. file · 1 KB · image/png', '  (ctrl+o to collapse)']), { count: 1, summary: '1 KB, image/png' });
+  });
+
+  test('nothing', () => {
+    assert.equal(read([]), null);
+    assert.equal(readTerminalAttachments([]), null);
+    assert.equal(readTerminalAttachments([ONE, 'Run this command?', '> 1. Yes', '  2. No']), null, 'without an input box');
+  });
+
+  test('cut off at the edge of a narrow terminal', () => {
+    assert.deepEqual(read(['  ▸ 📎 1 media attached (file, 95 KB, image/png)  (ctrl+o to'], { cols: 60 }), { count: 1, summary: '95 KB, image/png' });
+    assert.deepEqual(read(['  ▸ 📎 1 media attached (file, 95 KB, image/'], { cols: 44 }), { count: 1, summary: '95 KB' });
+    assert.deepEqual(read(['  ▸ 📎 1 media attached (file,'], { cols: 30 }), { count: 1, summary: '' });
+    assert.deepEqual(read(['  ▸ 📎 2 media attached  (ctrl'], { cols: 30 }), { count: 2, summary: '' });
+    const rows = ['  ▾ 📎 2 Media(s) attached', '    1. file · 95 KB · image/pn', '    2. file · 10 KB · image/pn', '  (ctrl+o to collapse)'];
+    assert.deepEqual(read(rows, { cols: 30 }), { count: 2, summary: '95 KB; 10 KB' });
+  });
+
+  test('is not what was sent, nor what somebody writes about', () => {
+    assert.equal(read(['> draft words', '  ▸ 📎 1 image(s) (95 KB)  (ctrl+o to expand)']), null);
+    assert.equal(read(['  ▾ 📎 1 image(s) (10 KB)  (ctrl+o to collapse)', '    1. file · 10 KB · image/png', '  (ctrl+o to collapse)']), null);
+    assert.equal(read([ONE, '', '  That row means that an image is waiting.', '']), null);
+  });
+
+  test('is found below everything that agy draws there', () => {
+    for (const above of ['⣽  Generating...', '▸ queued text (alt+m to send immediately)', ' ┃ ctrl+k approve · alt+j manage', '  ⎿  Conversation renamed to: x']) {
+      assert.equal(read([above, ONE], { status: STATUS })?.count, 1, above);
+    }
+    const [rule, box] = screen([]).slice(-4);
+    const tasks = ['Tasks', '  No background tasks.', '', 'Keyboard: ↑/↓ Navigate  enter View output'];
+    assert.equal(readTerminalAttachments([ONE, rule, box, rule, ...tasks, '', IDLE])?.count, 1, 'above a panel');
+  });
+
+  test('is no unsent text, in whatever form it is shown', () => {
+    for (const strip of [[ONE], [TWO], EXPANDED]) {
+      assert.equal(hasDraft(screen(strip)), false);
+      assert.equal(hasDraft(screen(strip, { status: STATUS })), false, 'during a turn');
+      assert.equal(hasDraft(screen(strip, { text: 'typed', status: 'Gemini 3.1 Pro · low' })), true);
+      assert.equal(hasDraft(screen(strip, { text: 'Accept-edits mode: file edits auto-approved (shift+tab to cycle)' })), false);
+      assert.equal(readTerminalState(screen(strip)).kind, 'composer');
+    }
+  });
+
+  test('a command for the shell is told apart', () => {
+    assert.equal(isShellInput([RULE, '!', RULE, ' activated bash mode · esc to cancel']), true);
+    assert.equal(isShellInput([RULE, '> !', RULE, IDLE]), false);
+    assert.equal(isShellInput([]), false);
   });
 });

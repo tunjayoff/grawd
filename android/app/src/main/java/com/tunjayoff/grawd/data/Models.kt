@@ -272,6 +272,10 @@ data class SubagentSummary(
     val stepCount: Int = 0,
     val updatedAt: String = "",
     val killed: Boolean = false,
+    /** Whoever has started it: the session, or another one of its subagents. Older workstations only list those of the session. */
+    val parentId: String = "",
+    /** 0 for a subagent of the session itself, 1 for one that such a subagent has started, and so on. */
+    val depth: Int = 0,
 ) {
     /** Also "active", which is a subagent that waits for a command of its own. */
     val isAtWork: Boolean get() = !killed && status in WORKING_STATUSES
@@ -338,6 +342,8 @@ data class SessionActions(
     val stopTasks: String = "none",
     /** Where the conversation can be rewound: in its "terminal", or "none". */
     val rewind: String = "none",
+    /** Whether images can be attached to the message in the terminal without sending it. */
+    val stageAttachments: Boolean = false,
 ) {
     val canRename: Boolean get() = rename == "agy" || rename == "grawd"
     val canStopEach: Boolean get() = stopTasks == "each"
@@ -383,6 +389,16 @@ data class TerminalPanel(
     val isKnown: Boolean get() = kind == "panel"
     val canClose: Boolean get() = TERMINAL_ESCAPE in keys
 }
+
+/** What is attached to the message that is being written in the terminal. [summary] says what, as far as agy shows it. */
+@Serializable
+data class TerminalAttachments(
+    val count: Int = 0,
+    val summary: String = "",
+)
+
+@Serializable
+data class StageReceipt(val terminalAttachments: TerminalAttachments? = null)
 
 /** The screen of a terminal at one moment, which [screenId] stands for when a key is pressed there. */
 @Serializable
@@ -460,6 +476,7 @@ data class SessionDetailResponse(
     val forkedFrom: ForkedFrom? = null,
     val actions: SessionActions = SessionActions(),
     val terminalPanel: TerminalPanel? = null,
+    val terminalAttachments: TerminalAttachments? = null,
 )
 
 @Serializable

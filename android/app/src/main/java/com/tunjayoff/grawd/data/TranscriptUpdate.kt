@@ -3,9 +3,10 @@ package com.tunjayoff.grawd.data
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonPrimitive
 
-/** Stand for "not mentioned", which is different from `null`: that means there is no question or panel any more. */
+/** Stand for "not mentioned", which is different from `null`: that means there is nothing of the kind any more. */
 private val QUESTION_NOT_MENTIONED = PendingQuestion(requestId = "\u0000")
 private val PANEL_NOT_MENTIONED = TerminalPanel(kind = "\u0000")
+private val ATTACHMENTS_NOT_MENTIONED = TerminalAttachments(count = -1)
 
 /** What the workstation reports about a transcript: all of its messages, or in a delta only the changed ones. */
 @Serializable
@@ -20,6 +21,7 @@ data class TranscriptUpdate(
     val actions: SessionActions? = null,
     val terminalState: String? = null,
     val terminalPanel: TerminalPanel? = PANEL_NOT_MENTIONED,
+    val terminalAttachments: TerminalAttachments? = ATTACHMENTS_NOT_MENTIONED,
     val isRunning: Boolean? = null,
     val plan: List<PlanEntry>? = null,
     val liveActivity: String? = null,
@@ -35,6 +37,9 @@ data class TranscriptUpdate(
 
     fun panelOr(current: TerminalPanel?): TerminalPanel? =
         if (terminalPanel == PANEL_NOT_MENTIONED) current else terminalPanel
+
+    fun attachmentsOr(current: TerminalAttachments?): TerminalAttachments? =
+        if (terminalAttachments == ATTACHMENTS_NOT_MENTIONED) current else terminalAttachments
 }
 
 /** The changes from [baseRev] to [rev]. They only make sense on top of exactly that revision. */
@@ -73,6 +78,7 @@ internal fun ActiveChatState.withTranscript(update: TranscriptUpdate, rev: Long?
     actions = update.actions ?: actions,
     terminalState = update.terminalState?.ifBlank { null } ?: terminalState,
     terminalPanel = update.panelOr(terminalPanel),
+    terminalAttachments = update.attachmentsOr(terminalAttachments),
     isRunning = update.isRunning ?: isRunning,
     plan = update.plan ?: plan,
     liveActivity = update.liveActivity ?: liveActivity,
@@ -126,6 +132,7 @@ internal fun ActiveChatState.withTranscriptOf(newer: ActiveChatState) = copy(
     actions = newer.actions,
     terminalState = newer.terminalState,
     terminalPanel = newer.terminalPanel,
+    terminalAttachments = newer.terminalAttachments,
     isRunning = newer.isRunning,
     plan = newer.plan,
     liveActivity = newer.liveActivity,
@@ -144,6 +151,7 @@ internal fun SessionDetailResponse.withTranscriptOf(chat: ActiveChatState) = cop
     forkedFrom = chat.forkedFrom,
     actions = chat.actions,
     terminalPanel = chat.terminalPanel,
+    terminalAttachments = chat.terminalAttachments,
     meta = meta.copy(title = chat.title, terminalState = chat.terminalState),
     live = live?.copy(
         running = chat.isRunning,

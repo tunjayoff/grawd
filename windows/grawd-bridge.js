@@ -167,9 +167,15 @@ async function runBridged(agyBin, args, pty, native) {
     }, FORCE_KILL_AFTER_MS);
   }
 
+  /** Every image path needs its own paste for the TUI to attach it natively. */
+  function attach(filePaths) {
+    for (const filePath of filePaths) send(bracketedPaste(filePath), 160);
+  }
+
+  const readAttachments = (req) => (Array.isArray(req.attachments) ? req.attachments : []).map((p) => String(p).trim()).filter(Boolean);
+
   function injectPrompt(text, attachments) {
-    // Every image path needs its own paste for the TUI to attach it natively
-    for (const filePath of attachments) send(bracketedPaste(filePath), 160);
+    attach(attachments);
     if (text) send(bracketedPaste(closeMention(text)), 100);
     send('\r');
   }
@@ -195,12 +201,18 @@ async function runBridged(agyBin, args, pty, native) {
     if (action === 'inject_prompt') {
       if (response.approvalOpen) return { ...response, ok: false, error: 'approval_open' };
       const text = String(req.text || '').trim();
-      const attachments = (Array.isArray(req.attachments) ? req.attachments : [])
-        .map((p) => String(p).trim())
-        .filter(Boolean);
+      const attachments = readAttachments(req);
       if (!text && attachments.length === 0) return { ...response, ok: false, error: 'Empty prompt' };
       injectPrompt(text, attachments);
       return { ...response, injected: true };
+    }
+    if (action === 'stage_attachments') {
+      // Without Enter: what is attached waits in the input box until somebody sends a message
+      if (response.approvalOpen) return { ...response, ok: false, error: 'approval_open' };
+      const attachments = readAttachments(req);
+      if (attachments.length === 0) return { ...response, ok: false, error: 'No attachments' };
+      attach(attachments);
+      return { ...response, staged: true };
     }
     if (action === 'cancel') {
       send('\x1b');

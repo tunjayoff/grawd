@@ -62,6 +62,7 @@ test('a delta watcher gets one snapshot, then only what changed', async () => {
   for (const key of [
     'title', 'status', 'isRunning', 'terminalState', 'terminalMode', 'liveStatus', 'queuedMessages', 'plan', 'backgroundTasks',
     'subagents', 'artifacts', 'pendingApproval', 'pendingQuestion', 'usage', 'currentModelId', 'currentModeId', 'hasError',
+    'terminalAttachments',
   ]) assert.ok(key in payload, key);
   assert.deepEqual([payload.sessionId, payload.rev, payload.title, payload.status], [id, delta.rev, 'Başlık', 'running']);
 

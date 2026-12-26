@@ -310,19 +310,31 @@ class ApiClient {
             if (!modelId.isNullOrBlank()) put("modelId", modelId)
             if (!modeId.isNullOrBlank()) put("modeId", modeId)
             if (!thoughtLevel.isNullOrBlank()) put("thoughtLevel", thoughtLevel)
-            if (images.isNotEmpty()) {
-                put("images", buildJsonArray {
-                    for (img in images) {
-                        add(buildJsonObject {
-                            put("data", img.data)
-                            put("mimeType", img.mimeType)
-                            if (img.name.isNotEmpty()) put("name", img.name)
-                        })
-                    }
-                })
-            }
+            if (images.isNotEmpty()) put("images", encodeImages(images))
         }
         return post("/api/sessions/$sessionId/prompt", body)
+    }
+
+    /**
+     * Attaches images to the message that is being written in the terminal, and sends nothing. Returns once agy shows them.
+     * However often it is sent with the same [clientId], they are attached once.
+     */
+    suspend fun stageAttachments(sessionId: String, images: List<ImageAttachmentPayload>, clientId: String): StageReceipt {
+        val body = buildJsonObject {
+            put("images", encodeImages(images))
+            put("clientId", clientId)
+        }
+        return post("/api/sessions/$sessionId/stage-attachments", body)
+    }
+
+    private fun encodeImages(images: List<ImageAttachmentPayload>) = buildJsonArray {
+        for (img in images) {
+            add(buildJsonObject {
+                put("data", img.data)
+                put("mimeType", img.mimeType)
+                if (img.name.isNotEmpty()) put("name", img.name)
+            })
+        }
     }
 
     suspend fun cancelTurn(sessionId: String) {
