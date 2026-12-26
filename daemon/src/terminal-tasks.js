@@ -1,24 +1,17 @@
 import fs from 'node:fs';
 import { HttpError } from './errors.js';
 import { isBusy, terminalInput } from './terminal-config.js';
-import { asksYesOrNo, readInputBox, readPanel, readTerminalState, squash } from './terminal-screen.js';
+import { DOWN, ENTER, ESCAPE, UP, isShownAs, terminalPanel } from './terminal-panel.js';
+import { RANGE, asksYesOrNo, readInputBox, readPanel, readTerminalState } from './terminal-screen.js';
 
 /**
  * Stops one background task or one subagent of an agy that runs in a terminal, the way a person does there. agy opens
- * /tasks and /agents at once, also while a turn is running, and stops what is selected without asking again. So every
- * key is only typed while the screen, including the cursor, is exactly what was read a moment ago.
+ * /tasks and /agents at once, also while a turn is running, and stops what is selected without asking again.
  */
 
-const UP = '\x1b[A';
-const DOWN = '\x1b[B';
-const ENTER = '\r';
-const ESCAPE = '\x1b';
 const STOP_TASK = 'k';
 const STOP_AGENT = 'K'; // On the page of a subagent, the only place that names its id
-const POLL_MS = 40;
-const PATIENCE_MS = 5000;
 const MOVED_MS = 1500;
-const TRIES = 6; // The clocks in the list of agents tick, and then the screen is not what it was
 const MAX_STEPS = 150;
 const MAX_PAGES = 40;
 const ESCAPES = 4;
@@ -27,7 +20,6 @@ const TASKS = 'Tasks';
 const AGENTS = 'Create New Agents';
 const LIST_END = /^\s*(?:Tip: |Keyboard: )/;
 const AGENT_FILES = /^\s*(?:Workspace|Global): /;
-const RANGE = /^\s*\[(\d+)-(\d+) of (\d+) items\]\s*$/;
 const TASK_ROW = /^[> ] \S \[(\d\d):(\d\d):(\d\d)\] (.+?) {2,}(\S+(?: \S+)*)$/;
 const AGENT_ROW = /^[> ] +\|_ \S+ Agent\((.+?)\)(?: · | {2,})/;
 const FOLDED_AGENTS = /^[> ] ▸ .*\(\d+ running\b/;
@@ -47,14 +39,6 @@ const ambiguous = () => new HttpError(409, 'The terminal shows nothing that is c
   code: 'stop_ambiguous',
 });
 
-/** Whether the terminal shows this text, which it cuts off at the end if it is long. */
-function isShownAs(shown, text) {
-  const [a, b] = [squash(shown), squash(text)];
-  if (!a || a === b) return a !== '';
-  const beginning = a.replace(/(?:\.\.\.|…)$/, '');
-  return beginning !== '' && beginning !== a && b.startsWith(beginning);
-}
-
 /** A list in a panel: the entries in view with their numbers, headings among them, and how many there are in all. */
 function readList(lines, title) {
   const block = readPanel(lines, title);
@@ -68,32 +52,10 @@ function readList(lines, title) {
   return { block, items, total, selected: items.find((item) => item.isSelected) };
 }
 
-function terminalPanel({ sockPath, bridge, sleep }) {
-  const readLines = async () => (await bridge.readScreen(sockPath))?.lines ?? [];
-
-  /** What `read` makes of the screen once it is something, or null after a while. */
-  async function waitFor(read, patienceMs = PATIENCE_MS) {
-    for (const end = Date.now() + patienceMs; ;) {
-      const found = read(await readLines());
-      if (found) return found;
-      if (Date.now() > end) return null;
-      await sleep(POLL_MS);
-    }
-  }
-
-  /** Types the keys if `find` accepts what is on the screen; it returns the lines that have to be there as they are. */
-  async function press(keys, find) {
-    for (let i = 0; i < TRIES; i++) {
-      const expect = find(await readLines());
-      if (!expect) throw isBusy();
-      const sent = await bridge.sendRawKeysToSocket(sockPath, keys, { expect, exact: true }).catch(() => ({ ok: false }));
-      if (sent.ok) return;
-      if (sent.reason !== 'screen_changed') {
-        throw new HttpError(502, 'The terminal did not respond; check it on the PC.', { code: 'terminal_no_response' });
-      }
-    }
-    throw isBusy();
-  }
+/** `terminalPanel` for the lists that `readList` reads. */
+function listPanel(terminal) {
+  const panel = terminalPanel(terminal);
+  const { waitFor, press } = panel;
 
   /**
    * Moves the cursor one row up (-1) or down (1); false when it cannot go there. Never by more at once: a key that is
@@ -137,7 +99,7 @@ function terminalPanel({ sockPath, bridge, sleep }) {
     throw isBusy();
   }
 
-  return { waitFor, press, readAll, select, readLines };
+  return { ...panel, readAll, select };
 }
 
 /**
@@ -145,7 +107,7 @@ function terminalPanel({ sockPath, bridge, sleep }) {
  * lines of a screen that this has opened; Escape goes nowhere else.
  */
 async function inPanel({ command, title, sockPath, bridge, sleep, isOwn = () => null }, task) {
-  const panel = terminalPanel({ sockPath, bridge, sleep });
+  const panel = listPanel({ sockPath, bridge, sleep });
   const findOwn = (lines) => readPanel(lines, title) ?? isOwn(lines);
   try {
     await terminalInput({ sockPath, bridge, sleep }).typeCommand(command, ({ lines }) => readPanel(lines, title));

@@ -38,6 +38,14 @@ fun buildPathBreadcrumbs(current: String, home: String): List<Pair<String, Strin
     return out
 }
 
+/** The path as it is called within [folder], or in full when it is somewhere else. */
+fun String.relativeTo(folder: String): String {
+    val base = folder.trimTrailingSeparators()
+    val windows = isWindowsPath(this)
+    val isInside = base.isNotEmpty() && startsWith(base, ignoreCase = windows) && getOrNull(base.length)?.let { it in separatorsOf(this) } == true
+    return if (isInside) substring(base.length + 1) else this
+}
+
 private val HOME_FOLDER = Regex("""^(?:/home/[^/]+|/Users/[^/]+|/root|[A-Za-z]:\\Users\\[^\\]+)(?=[/\\]|$)""")
 
 /** The path with `~` for what looks like the home folder of the PC. */

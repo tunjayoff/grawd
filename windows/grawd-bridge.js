@@ -207,7 +207,9 @@ async function runBridged(agyBin, args, pty, native) {
       return { ...response, cancelled: true };
     }
     if (action === 'send_keys') {
-      if (!showsLines(response.screen, Array.isArray(req.expect) ? req.expect : [], req.exact === true)) {
+      // A key pressed here may be on its way to agy and not on the screen yet
+      const isTouched = (req.lastReadAt ?? lastReadAt) !== lastReadAt;
+      if (isTouched || !showsLines(response.screen, Array.isArray(req.expect) ? req.expect : [], req.exact === true)) {
         return { ...response, ok: false, error: 'screen_changed' };
       }
       const keys = String(req.keys || '');

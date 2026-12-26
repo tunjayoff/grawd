@@ -716,7 +716,9 @@ def main() -> int:
                             resp["cancelled"] = True
                         elif action == "send_keys":
                             raw_keys = str(req.get("keys", ""))
-                            if not shows_lines(resp["screen"], req.get("expect") or [], req.get("exact") is True):
+                            # A key pressed here may be on its way to agy and not on the screen yet
+                            is_touched = req.get("lastReadAt") not in (None, resp["lastReadAt"])
+                            if is_touched or not shows_lines(resp["screen"], req.get("expect") or [], req.get("exact") is True):
                                 resp["ok"] = False
                                 resp["error"] = "screen_changed"
                             elif raw_keys:

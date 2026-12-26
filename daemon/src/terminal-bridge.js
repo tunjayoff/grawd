@@ -323,10 +323,12 @@ export class TerminalBridge {
   /**
    * With `expect`, the bridge types the keys only while these lines are on its screen. With `exact`, the cursor of a list
    * has to be where they have it, too. Bridges older than protocol 4 ignore that without a word, so ask for it only there.
+   * With `lastReadAt`, as `readScreen` has returned it, nobody may have pressed a key at the PC since: it could be on its
+   * way, and not on the screen yet. The first bridges of protocol 4 do not know that yet.
    */
-  async sendRawKeysToSocket(sockPath, keys, { expect, exact } = {}) {
+  async sendRawKeysToSocket(sockPath, keys, { expect, exact, lastReadAt } = {}) {
     if (!sockPath) return { ok: false };
-    const res = await querySocket(sockPath, { action: 'send_keys', keys, expect, exact }, 2000);
+    const res = await querySocket(sockPath, { action: 'send_keys', keys, expect, exact, lastReadAt }, 2000);
     this.#forgetScreens();
     return { ok: Boolean(res?.ok), reason: res?.error };
   }
@@ -337,7 +339,8 @@ export class TerminalBridge {
     if (!info?.ok || !Array.isArray(info.screen)) return null;
     const lines = info.screen.map(String);
     const cols = Number(info.cols) || Math.max(0, ...lines.map((line) => line.length)); // Named since protocol 4
-    return { lines, cols, approvalOpen: Boolean(info.approvalOpen) };
+    // `lastReadAt` changes with every key that somebody at the PC presses
+    return { lines, cols, approvalOpen: Boolean(info.approvalOpen), lastReadAt: Number(info.lastReadAt || 0) };
   }
 
   async closeTerminal(conversationId) {

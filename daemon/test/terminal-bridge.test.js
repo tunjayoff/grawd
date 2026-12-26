@@ -66,6 +66,16 @@ describe('grawd-bridge.py', () => {
     await waitFor(() => typed().endsWith('x'), 'the one key that was expected');
   });
 
+  test('types no key once somebody at the PC has pressed one since the screen was read, if that is asked for', async () => {
+    fs.truncateSync(recordPath);
+    const { lastReadAt } = await send({ action: 'info' });
+    assert.ok(lastReadAt > 0);
+    assert.equal((await send({ action: 'send_keys', keys: 'n', lastReadAt: lastReadAt - 1 })).error, 'screen_changed');
+    assert.equal((await send({ action: 'send_keys', keys: 'y', lastReadAt })).ok, true);
+    await waitFor(() => typed().endsWith('y'), 'the one key that nobody was in the way of');
+    assert.equal(typed().includes('n'), false);
+  });
+
   test('reports malformed and incomplete requests instead of acting on them', async () => {
     assert.equal((await exchange('{"action": "inject_prompt", "text": "cut', { end: true })).ok, false);
     assert.equal((await exchange('[]\n')).ok, false);

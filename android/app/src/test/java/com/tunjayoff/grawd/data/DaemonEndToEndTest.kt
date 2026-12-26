@@ -25,7 +25,7 @@ import java.io.IOException
 @Config(application = Application::class)
 class DaemonEndToEndTest {
     @Serializable
-    private data class Started(val link: String, val home: String, val sessionId: String, val threeTurnsId: String, val terminalId: String)
+    private data class Started(val link: String, val home: String, val sessionId: String, val threeTurnsId: String, val terminalId: String, val rewindId: String, val nextId: String)
 
     private lateinit var daemon: Process
     private lateinit var started: Started
@@ -241,6 +241,34 @@ class DaemonEndToEndTest {
         eventuallyTrue("its end") { chat.terminalPanel == null }
         runBlocking { repo.closeTerminalPanel(sessionId, panel) } // Closed at the PC meanwhile: nothing is pressed then
         assertEquals("composer", runBlocking { repo.loadTerminalScreen(sessionId) }.kind)
+    }
+
+    @Test
+    fun `a conversation is rewound in the terminal, and the phone hears of the session that follows`() {
+        eventuallyTrue("capabilities") { "rewind" in repo.capabilities.value }
+        val sessionId = started.rewindId
+        open(sessionId)
+        assertTrue(chat.actions.canRewind)
+        fun messageOf(text: String) = chat.messages.first { it.text == text }.id
+        val file = File(started.home, "çıktı.txt").path
+        val preview = runBlocking { repo.loadRewindPreview(sessionId, messageOf("devam et")) }
+        assertEquals(RewindPreview(removedMessages = 3, files = listOf(file), startsNewSession = false, canRestoreFiles = true), preview)
+
+        val last = messageOf("son\nmesaj")
+        val result = runBlocking { repo.rewindSession(sessionId, last, RewindScope.CHAT_AND_FILES) }
+        assertEquals(RewindResponse("son\nmesaj", startsNewSession = false, isBoxClear = true), result)
+        eventuallyTrue("the shorter chat") { chat.messages.none { it.id == last } && chat.messages.size == 4 }
+        val again = runCatching { runBlocking { repo.rewindSession(sessionId, last, RewindScope.CHAT) } }.exceptionOrNull()
+        assertEquals("rewind_target_gone", (again as ApiException).code)
+        assertEquals("devam et", runBlocking { repo.rewindSession(sessionId, messageOf("devam et"), RewindScope.CHAT) }.text)
+
+        val first = runBlocking { repo.rewindSession(sessionId, messageOf("başla"), RewindScope.CHAT) }
+        assertTrue(first.startsNewSession)
+        Thread.sleep(2_500) // Until the daemon has seen what the terminal has open
+        repo.sendPrompt("yeniden")
+        assertEquals(started.nextId, eventually("the move of the terminal") { chat.terminalMovedTo })
+        assertEquals("which nobody else has asked for", listOf(true, false), List(2) { repo.takeOwnMove(sessionId) })
+        eventuallyTrue("no turn here") { !chat.isRunning }
     }
 
     @Test

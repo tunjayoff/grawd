@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
@@ -49,11 +50,10 @@ import com.tunjayoff.grawd.ui.theme.LocalStrings
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
-/** One calm line above the message box: something in the terminal has the keyboard, and would get what is sent. */
+/** One calm line above the message box about the terminal. */
 @Composable
-internal fun TerminalPanelBanner(panel: TerminalPanel, isClosing: Boolean, onClose: () -> Unit, onShow: () -> Unit) {
+private fun TerminalBanner(text: String, maxLines: Int, actions: @Composable RowScope.() -> Unit) {
     val palette = LocalGrawdPalette.current
-    val s = LocalStrings.current
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -65,15 +65,36 @@ internal fun TerminalPanelBanner(panel: TerminalPanel, isClosing: Boolean, onClo
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
-            text = if (panel.isKnown) s.terminalPanelOpen(panel.title) else s.terminalProgramOpen,
+            text = text,
             fontSize = 13.sp,
             lineHeight = 18.sp,
             color = palette.textSecondary,
-            // A title can be cut off, but not what there is to do
-            maxLines = if (panel.isKnown) 1 else 2,
+            maxLines = maxLines,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f).padding(vertical = 8.dp),
         )
+        actions()
+    }
+}
+
+/** The terminal of this session goes on with another one, which is left to the user to open. */
+@Composable
+internal fun TerminalMovedBanner(onOpen: () -> Unit) {
+    val s = LocalStrings.current
+    TerminalBanner(s.terminalMoved, maxLines = 2) {
+        TextButton(onClick = onOpen) {
+            Text(s.openMoved, fontSize = 13.sp, color = LocalGrawdPalette.current.textPrimary)
+        }
+    }
+}
+
+/** Something in the terminal has the keyboard, and would get what is sent. */
+@Composable
+internal fun TerminalPanelBanner(panel: TerminalPanel, isClosing: Boolean, onClose: () -> Unit, onShow: () -> Unit) {
+    val palette = LocalGrawdPalette.current
+    val s = LocalStrings.current
+    // A title can be cut off, but not what there is to do
+    TerminalBanner(if (panel.isKnown) s.terminalPanelOpen(panel.title) else s.terminalProgramOpen, maxLines = if (panel.isKnown) 1 else 2) {
         if (panel.canClose) {
             TextButton(onClick = onClose, enabled = !isClosing) {
                 Text(s.close, fontSize = 13.sp, color = if (isClosing) palette.textMuted else palette.textPrimary)

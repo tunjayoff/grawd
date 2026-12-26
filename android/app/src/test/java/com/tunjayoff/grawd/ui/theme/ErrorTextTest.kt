@@ -54,6 +54,34 @@ class ErrorTextTest {
     }
 
     @Test
+    fun `rewinding explains itself in both languages`() {
+        val codes = listOf(
+            "rewind_not_offered", "rewind_target_gone", "rewind_unconfirmed", "terminal_busy", "terminal_draft", "terminal_panel_open",
+            "terminal_tab_outdated", "session_running",
+        )
+        val texts = codes.map { TurkishStrings.errorText(ApiException(409, "English", it)) }
+        assertEquals(codes.size, (texts - "English").distinct().size)
+        assertEquals("agy burada bu mesaja geri sarmayı sunmuyor. Hiçbir şey değişmedi.", texts[0])
+        assertEquals("agy did not confirm", EnglishStrings.errorText(ApiException(409, "agy did not confirm", "rewind_unconfirmed")))
+        assertEquals("Buraya geri sar" to "Rewind here", TurkishStrings.rewindHere to EnglishStrings.rewindHere)
+        assertEquals(
+            listOf("No messages after this", "Removes 1 message after this", "Removes 4 messages after this"),
+            listOf(0, 1, 4).map(EnglishStrings::rewindRemoves),
+        )
+        assertEquals("Sonrasındaki 4 mesaj kaldırılır", TurkishStrings.rewindRemoves(4))
+        assertEquals("Files edited by the agent after this message. Changes made by commands may not be listed.", EnglishStrings.rewindFilesCaveat)
+        assertEquals("Terminal başka bir oturuma geçti" to "Terminal switched to another session", TurkishStrings.terminalMoved to EnglishStrings.terminalMoved)
+        val pairs = with(TurkishStrings) {
+            listOf(rewindTitle, rewindConfirm, rewindStartsNewSession, rewindChatOnly, rewindChatOnlyHint, rewindChatAndFiles, rewindFilesCaveat,
+                rewindLosesOwnEdits, rewindNoFiles, rewindFilesInherited, rewinding, rewindBoxNotClear, openMoved, moreFiles(2))
+        } zip with(EnglishStrings) {
+            listOf(rewindTitle, rewindConfirm, rewindStartsNewSession, rewindChatOnly, rewindChatOnlyHint, rewindChatAndFiles, rewindFilesCaveat,
+                rewindLosesOwnEdits, rewindNoFiles, rewindFilesInherited, rewinding, rewindBoxNotClear, openMoved, moreFiles(2))
+        }
+        for ((turkish, english) in pairs) assertNotEquals(english, turkish)
+    }
+
+    @Test
     fun `what lies outside the accessible folders can be a folder itself`() {
         val text = TurkishStrings.errorText(ApiException(403, "English", "outside_accessible_folders"))
         assertEquals("Burası ev dizininin ve oturumlarının klasörlerinin dışında.", text)

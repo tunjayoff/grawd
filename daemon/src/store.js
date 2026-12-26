@@ -6,7 +6,7 @@ import { AGY_BRAIN_DIR, AGY_DB_PATH } from './config.js';
 import { ConversationDb, readStepCount, readStepStatuses } from './conversation-db.js';
 import { isDatabaseBusy } from './errors.js';
 import { JsonlFollower, JsonlTail, isLineStart, readLineAt, readLinesBefore } from './jsonl-reader.js';
-import { conversationFiles, countSteps, forgetLineage, readLineage } from './lineage.js';
+import { conversationFiles, countSteps, forgetLineage, listUserSteps, readLineage } from './lineage.js';
 import { planFromToolCall } from './plan.js';
 import { fileUriToPath } from './platform.js';
 
@@ -618,14 +618,15 @@ const REWIND_SETTLE_MS = 2000;
 /**
  * A rewind shortens agy's database of the conversation at once, but shows in the transcript only with the next message.
  * Looks for that; only to be called while the conversation is idle. The two files are compared once neither has changed
- * for a while: a step that is not in the database yet must not disappear from the phone. Returns `TranscriptIndex.end`.
+ * for a while: a step that is not in the database yet must not disappear from the phone. `isCertain` skips that for a
+ * rewind that Grawd has just made itself. Returns `TranscriptIndex.end`.
  */
-function noticeRewind(conversationId) {
+export function noticeRewind(conversationId, { isCertain = false } = {}) {
   let index = transcriptIndexes.get(conversationId);
   const { dbPath, db, log } = conversationFiles(conversationId);
   const transcript = fs.statSync(getTranscriptPath(conversationId), { throwIfNoEntry: false });
   const files = [transcript, db, log];
-  const isSettled = files.every((file) => !file || Date.now() - file.mtimeMs >= REWIND_SETTLE_MS);
+  const isSettled = isCertain || files.every((file) => !file || Date.now() - file.mtimeMs >= REWIND_SETTLE_MS);
   if (!transcript || !db || !isSettled) return index?.end ?? '';
   const signature = files.map((file) => (file ? `${file.ino}:${file.size}:${file.mtimeMs}` : '')).join('|');
   if (index?.comparedWith === signature) return index.end;
@@ -850,10 +851,12 @@ function withoutMentionLinks(text) {
   return lines.slice(end).every(isNamed) ? lines.slice(0, end - 1).join('\n') : text;
 }
 
+/** A message as agy itself shows it. */
+const readUserRequest = (content) => (content.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/)?.[1] ?? content).trim();
+
 export function stripUserRequestTags(text, platform = process.platform) {
   if (!text) return '';
-  const match = text.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/);
-  let cleaned = match ? match[1].trim() : text.trim();
+  let cleaned = readUserRequest(text);
   // Remove inline mobile bridge upload paths from visible message text (rendered as visual attachments instead)
   const uploadPath = platform === 'win32' ? MOBILE_UPLOAD_PATH_WINDOWS : MOBILE_UPLOAD_PATH_POSIX;
   cleaned = cleaned
@@ -1089,7 +1092,7 @@ function digestStep(step, uid) {
   const createdAt = step.created_at || '';
   const content = typeof step.content === 'string' ? step.content : '';
   if (step.type === 'USER_INPUT' && step.source === 'USER_EXPLICIT') {
-    return { kind: 'user', createdAt, text: stripUserRequestTags(content), attachmentPaths: findAttachmentPaths(content) };
+    return { kind: 'user', createdAt, text: stripUserRequestTags(content), typed: readUserRequest(content), attachmentPaths: findAttachmentPaths(content) };
   }
   if (step.type === 'PLANNER_RESPONSE') {
     const toolCalls = Array.isArray(step.tool_calls) ? step.tool_calls : [];
@@ -1373,11 +1376,8 @@ export async function readMessagesUntil(conversationId, messageId, untilId) {
   return { messages: joinEntries(pages.flat(), false), hasEarlierMessages: next !== null, truncated: !isReached(next) };
 }
 
-/**
- * The message with this id as a point to fork from: `role`, `text`, `stepIndex` and, with `withTurnEnd`, the number of
- * steps up to the end of its turn. Null when a rewind has taken it back or the conversation does not have it.
- */
-export async function findForkPoint(conversationId, messageId, { withTurnEnd = false } = {}) {
+/** The step with this id, and where it is; null when a rewind has taken it back or the conversation does not have it. */
+function findStep(conversationId, messageId) {
   const lineage = readLineage(conversationId);
   const place = placeOf(lineage, messageId);
   if (!place) return null;
@@ -1385,21 +1385,90 @@ export async function findForkPoint(conversationId, messageId, { withTurnEnd = f
   const entry = parseTranscriptLine(readLineAt(getTranscriptPath(segment.conversationId), place.end), place.end, segment.tag);
   if (entry?.uid !== messageId || !belongsTo(segment, getTranscriptIndex(segment.conversationId), entry)) return null;
   hydrateTruncatedSteps(segment.conversationId, [entry], { wholeFile: true });
-  const { stepIndex, part } = entry;
+  return { lineage, place, entry };
+}
+
+/** Whether `end` is behind `place` in the conversation, whose newest part has the number 0. */
+const isBehind = (place, { number, end }) => number < place.number || (number === place.number && end > place.end);
+
+/** The steps of the conversation that are behind `place`, page by page and the newest first. */
+async function* readPagesBehind(lineage, place) {
+  for (let next = endOfSegment(lineage, 0); next && isBehind(place, next);) {
+    const { number } = next;
+    const page = readPageBefore(lineage, next);
+    yield { segment: lineage[number], entries: page.entries.filter(({ offset }) => isBehind(place, { number, end: offset })) };
+    next = page.next;
+    await nextTurn();
+  }
+}
+
+/**
+ * The message with this id as a point to fork from: `role`, `text`, `stepIndex` and, with `withTurnEnd`, the number of
+ * steps up to the end of its turn. Null when a rewind has taken it back or the conversation does not have it.
+ */
+export async function findForkPoint(conversationId, messageId, { withTurnEnd = false } = {}) {
+  const found = findStep(conversationId, messageId);
+  if (!found) return null;
+  const { stepIndex, part } = found.entry;
   if (part?.kind !== 'user' && part?.kind !== 'assistant') return null;
   let turnEnd = null;
   if (withTurnEnd) {
     turnEnd = countSteps(conversationId);
-    const isAfter = ({ number, end }) => number < place.number || (number === place.number && end > place.end);
-    for (let next = endOfSegment(lineage, 0); next && isAfter(next);) {
-      const page = readPageBefore(lineage, next);
-      const prompts = page.entries.filter((step) => step.part?.kind === 'user' && step.stepIndex > stepIndex);
+    for await (const { entries } of readPagesBehind(found.lineage, found.place)) {
+      const prompts = entries.filter((step) => step.part?.kind === 'user' && step.stepIndex > stepIndex);
       if (prompts.length > 0) turnEnd = prompts[0].stepIndex;
-      next = page.next;
-      await nextTurn();
     }
   }
   return { role: part.kind, text: part.text, stepIndex, turnEnd };
+}
+
+/**
+ * The message of the user with this id as one to rewind to, or null when it is not, or no longer, part of both the
+ * transcript and agy's own database. `typed` is the text as agy has it, `text` as the phone shows it. `userSteps` are the
+ * indexes of all messages of the user. agy cannot restore files from before a fork, so `canRestoreFiles` is false for what
+ * a fork has inherited.
+ */
+export function findRewindTarget(conversationId, messageId) {
+  const found = findStep(conversationId, messageId);
+  if (found?.entry.part?.kind !== 'user') return null;
+  const userSteps = listUserSteps(conversationId);
+  const { stepIndex, part } = found.entry;
+  if (!userSteps?.includes(stepIndex)) return null;
+  const { isInherited } = found.lineage[found.place.number];
+  return { stepIndex, text: part.text, typed: part.typed, userSteps, canRestoreFiles: !isInherited, startsNewSession: userSteps[0] === stepIndex };
+}
+
+const FILE_TOOLS = new Set(['write_file', 'edit_file']);
+
+/** The files that the agent itself has written since one of its steps, as far as the calls name them. */
+function listWrittenFiles(messages, entries, conversationId) {
+  const paths = messages.flatMap(({ toolCalls = [] }) => toolCalls)
+    .filter(({ name, status }) => FILE_TOOLS.has(name) && status !== 'failed')
+    .map(({ id, args }) => {
+      const entry = entries.find(({ uid, fullCallsKey }) => fullCallsKey && id.startsWith(`${uid}-tc-`));
+      const full = entry && loadEntryFullCalls(conversationId, entry)?.find((call) => call.id === id);
+      return full?.args.Path ?? args.Path;
+    });
+  return paths.filter((filePath) => typeof filePath === 'string' && filePath);
+}
+
+/**
+ * What a rewind to the message with this id takes back: how many messages after it, and which `files` the agent has written
+ * since, the latest first. What commands and subagents have changed is not among them, and agy does not restore it either.
+ */
+export async function previewRewind(conversationId, messageId) {
+  const target = findRewindTarget(conversationId, messageId);
+  if (!target) return null;
+  const { lineage, place } = findStep(conversationId, messageId);
+  let removedMessages = 0;
+  const files = new Set();
+  for await (const { segment, entries } of readPagesBehind(lineage, place)) {
+    const messages = joinEntries(entries, false);
+    removedMessages += messages.filter(({ role, text }) => role === 'user' || text).length;
+    for (const file of listWrittenFiles(messages, entries, segment.conversationId).reverse()) files.add(file);
+  }
+  const { startsNewSession, canRestoreFiles } = target;
+  return { removedMessages, files: [...files], startsNewSession, canRestoreFiles };
 }
 
 /**

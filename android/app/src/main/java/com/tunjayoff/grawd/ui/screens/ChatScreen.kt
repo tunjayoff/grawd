@@ -51,6 +51,7 @@ import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Difference
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Psychology
@@ -126,6 +127,7 @@ import com.tunjayoff.grawd.data.GitSummary
 import com.tunjayoff.grawd.data.GrawdRepository
 import com.tunjayoff.grawd.data.LOCAL_ID_PREFIX
 import com.tunjayoff.grawd.data.RenameResponse
+import com.tunjayoff.grawd.data.RewindScope
 import com.tunjayoff.grawd.data.SlashCommandInfo
 import com.tunjayoff.grawd.data.TerminalPanel
 import com.tunjayoff.grawd.data.ToolCallItem
@@ -148,7 +150,9 @@ import com.tunjayoff.grawd.ui.components.OverviewTab
 import com.tunjayoff.grawd.ui.components.PermissionDockPanel
 import com.tunjayoff.grawd.ui.components.QuestionDockPanel
 import com.tunjayoff.grawd.ui.components.RenameDialog
+import com.tunjayoff.grawd.ui.components.RewindSheet
 import com.tunjayoff.grawd.ui.components.SessionOverviewSheet
+import com.tunjayoff.grawd.ui.components.TerminalMovedBanner
 import com.tunjayoff.grawd.ui.components.TerminalPanelBanner
 import com.tunjayoff.grawd.ui.components.TerminalScreenSheet
 import com.tunjayoff.grawd.ui.components.SheetCommand
@@ -339,11 +343,12 @@ fun ChatScreen(
     var previewFilePath by remember { mutableStateOf<String?>(null) }
     var showTerminal by remember(state.sessionId) { mutableStateOf(false) }
     var isClosingPanel by remember(state.sessionId) { mutableStateOf(false) }
+    var rewindTarget by remember(state.sessionId) { mutableStateOf<DisplayItem.User?>(null) }
 
     // Never allow Android WindowFocus restoration to auto-reopen IME when closing any sheet/overlay
     val anyOverlayOpen = showModelSheet || showModeSheet || showUsageSheet || showGitSheet ||
         overviewSheetTab != null || showMoreMenu || renaming != null ||
-        inspectedActivity != null || previewFilePath != null || showTerminal
+        inspectedActivity != null || previewFilePath != null || showTerminal || rewindTarget != null
     LaunchedEffect(anyOverlayOpen) {
         dismissKeyboard()
     }
@@ -437,6 +442,22 @@ fun ChatScreen(
                     repo.showError(state.sessionId, e)
                 }
             }
+        }
+    }
+
+    val rewind: (DisplayItem.User) -> Unit = remember(state.sessionId) { { rewindTarget = it } }
+    suspend fun rewindTo(message: DisplayItem.User, scope: RewindScope) {
+        val result = repo.rewindSession(state.sessionId, message.messageId, scope)
+        draft.reuse(result.text)
+        if (!result.isBoxClear) context.showNote(s.rewindBoxNotClear)
+        rewindTarget = null // Last, because this runs for as long as the sheet is open
+    }
+    state.terminalMovedTo?.let { next ->
+        LaunchedEffect(state.sessionId, next) {
+            if (!repo.takeOwnMove(state.sessionId)) return@LaunchedEffect
+            // What has been written since the prompt that began the other session is meant for that one, too
+            draft.moveTo(drafts.of(next))
+            repo.openSession(next)
         }
     }
 
@@ -767,6 +788,7 @@ fun ChatScreen(
                                             // The workstation does not know the message yet, so it could not find it
                                             onFork = if (state.actions.fork && !item.messageId.startsWith(LOCAL_ID_PREFIX)) fork else null,
                                             isForking = item.messageId in forkingMessageIds,
+                                            onRewind = if (state.canRewindTo(item)) rewind else null,
                                         )
                                     }
                                     is DisplayItem.SystemNote -> SystemDividerNote(item.text)
@@ -865,6 +887,10 @@ fun ChatScreen(
                             Icon(Icons.Rounded.ArrowDownward, contentDescription = s.scrollToBottom, tint = palette.textPrimary, modifier = Modifier.size(18.dp))
                         }
                     }
+                }
+
+                state.terminalMovedTo?.let { next ->
+                    if (!search.isOpen) TerminalMovedBanner(onOpen = { onOpenRelated(next) })
                 }
 
                 // Bottom dock: approval, archived banner, interactive question panel, OR live solid composer
@@ -1084,6 +1110,16 @@ fun ChatScreen(
         )
     }
 
+    rewindTarget?.let { message ->
+        RewindSheet(
+            text = message.text,
+            cwd = state.cwd,
+            load = { repo.loadRewindPreview(state.sessionId, message.messageId) },
+            rewind = { rewindTo(message, it) },
+            onDismiss = { rewindTarget = null },
+        )
+    }
+
     renaming?.let { (title, error) ->
         RenameDialog(title = title, error = error, rename = rename, onDismiss = { renaming = null })
     }
@@ -1128,6 +1164,10 @@ private val HEADER_KEYS = setOf(EARLIER_KEY, FORK_KEY)
 
 /** The name that the dialog begins with, and why it was refused if that has been tried. */
 private data class Renaming(val title: String, val error: String? = null)
+
+/** Not while the agent works, and not to a message that the workstation does not know yet. */
+private fun ActiveChatState.canRewindTo(message: DisplayItem.User) =
+    actions.canRewind && !isRunning && !message.messageId.startsWith(LOCAL_ID_PREFIX)
 
 /** Stands above a fork, the history of which began in another session. */
 @Composable
@@ -1418,6 +1458,7 @@ private fun UserBubble(
     onReuse: ((String) -> Unit)?,
     onFork: ((DisplayItem.User) -> Unit)?,
     isForking: Boolean,
+    onRewind: ((DisplayItem.User) -> Unit)?,
 ) {
     val palette = LocalGrawdPalette.current
     val s = LocalStrings.current
@@ -1425,6 +1466,7 @@ private fun UserBubble(
     // The menu leaves together with its message, for example when that is rewound on the PC
     var isMenuOpen by remember(messageId, text) { mutableStateOf(false) }
     val forkHere: (() -> Unit)? = if (onFork == null) null else ({ onFork(message) })
+    val rewindHere: (() -> Unit)? = if (onRewind == null) null else ({ onRewind(message) })
     // Images alone have nothing to copy, to reuse or to write anew in a fork
     val openMenu: (() -> Unit)? = if (text.isBlank()) null else ({ isMenuOpen = true })
     Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
@@ -1433,7 +1475,7 @@ private fun UserBubble(
                 .widthIn(max = 310.dp)
                 .clip(RoundedCornerShape(20.dp, 20.dp, 6.dp, 20.dp))
                 .background(palette.userBubble)
-                .then(if (openMenu == null) Modifier else Modifier.messageActions(text, onTap, onReuse, forkHere, openMenu))
+                .then(if (openMenu == null) Modifier else Modifier.messageActions(text, onTap, onReuse, forkHere, rewindHere, openMenu))
                 .padding(horizontal = 16.dp, vertical = 11.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -1496,6 +1538,7 @@ private fun UserBubble(
                 hasAttachments = imageCount > 0 || attachments.isNotEmpty(),
                 onReuse = onReuse,
                 onFork = forkHere,
+                onRewind = rewindHere,
                 onDismiss = { isMenuOpen = false },
             )
         }
@@ -1509,6 +1552,7 @@ private fun Modifier.messageActions(
     onTap: () -> Unit,
     onReuse: ((String) -> Unit)?,
     onFork: (() -> Unit)?,
+    onRewind: (() -> Unit)?,
     onOpenMenu: () -> Unit,
 ): Modifier {
     val s = LocalStrings.current
@@ -1523,6 +1567,7 @@ private fun Modifier.messageActions(
         })
         if (onReuse != null) add(CustomAccessibilityAction(s.reuseMessage) { onReuse(text); true })
         if (onFork != null) add(CustomAccessibilityAction(s.forkFromHere) { onFork(); true })
+        if (onRewind != null) add(CustomAccessibilityAction(s.rewindHere) { onRewind(); true })
     }
     return this
         .semantics { customActions = actions }
@@ -1542,6 +1587,7 @@ private fun MessageMenu(
     hasAttachments: Boolean,
     onReuse: ((String) -> Unit)?,
     onFork: (() -> Unit)?,
+    onRewind: (() -> Unit)?,
     onDismiss: () -> Unit,
 ) {
     val palette = LocalGrawdPalette.current
@@ -1598,6 +1644,16 @@ private fun MessageMenu(
                 onClick = {
                     onDismiss()
                     onFork()
+                },
+            )
+        }
+        if (onRewind != null) {
+            DropdownMenuItem(
+                text = { Text(s.rewindHere, color = palette.textPrimary) },
+                leadingIcon = { Icon(Icons.Rounded.History, contentDescription = null, tint = palette.textSecondary) },
+                onClick = {
+                    onDismiss()
+                    onRewind()
                 },
             )
         }

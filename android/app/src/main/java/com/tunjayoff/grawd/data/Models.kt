@@ -326,11 +326,41 @@ data class SessionActions(
     val rename: String = "",
     /** What can be stopped of the background tasks and subagents: "each" by itself, only "all" together with the turn, or "none". */
     val stopTasks: String = "none",
+    /** Where the conversation can be rewound: in its "terminal", or "none". */
+    val rewind: String = "none",
 ) {
     val canRename: Boolean get() = rename == "agy" || rename == "grawd"
     val canStopEach: Boolean get() = stopTasks == "each"
     val canStopAll: Boolean get() = stopTasks == "all"
+    val canRewind: Boolean get() = rewind == "terminal"
 }
+
+/** What a rewind takes back, as the workstation calls it. */
+enum class RewindScope(val id: String) {
+    CHAT("conversation"),
+    CHAT_AND_FILES("conversation_and_files"),
+}
+
+/**
+ * What a rewind to a message would take back. [files] are those the agent has written since, with their full path. After one
+ * to the first message, agy leaves the session as it is and begins another one: [startsNewSession].
+ */
+@Serializable
+data class RewindPreview(
+    val removedMessages: Int = 0,
+    val files: List<String> = emptyList(),
+    val startsNewSession: Boolean = false,
+    /** Not for what a fork has inherited: agy cannot restore files from before it. */
+    val canRestoreFiles: Boolean = true,
+)
+
+/** [text] is that of the message, to be written anew. Unless [isBoxClear], it is also still in the input box of the terminal. */
+@Serializable
+data class RewindResponse(
+    val text: String = "",
+    val startsNewSession: Boolean = false,
+    val isBoxClear: Boolean = true,
+)
 
 /** What has the keyboard of the terminal instead of its message box: a "panel" of agy, or an "unknown" program such as an editor. */
 @Serializable

@@ -153,17 +153,19 @@ export function liveAgents() {
  * Speaks the grawd-bridge.py socket protocol for one open terminal and records what it was told to type.
  * `reply(request)` replaces the answer to anything but `info`; returning null hangs up without one.
  * With `screen` it is a bridge of protocol 3 or later: it shows these lines, and types keys only while `expect` is among
- * them. `beforeKeys(terminal, keys)` is what somebody at the PC does at the very last moment.
+ * them. `beforeKeys(terminal, keys)` is what somebody at the PC does at the very last moment. `knowsLastRead: false` makes
+ * it one of the first bridges of protocol 4, which do not compare `lastReadAt`.
  */
 export async function openFakeTerminal(conversationId, {
   queuedMessages = [], approvalOpen = false, screen, protocol = screen ? 3 : 2, args = [], beforeKeys, onKeys, reply,
+  knowsLastRead = protocol >= 4, onPrompt, pid = process.pid,
 } = {}) {
   const dir = path.join(CONFIG_DIR, 'terminals');
   fs.mkdirSync(dir, { recursive: true });
   // The daemon ignores sockets whose name is not a live process id
-  const sockPath = path.join(dir, `${process.pid}.sock`);
+  const sockPath = path.join(dir, `${pid}.sock`);
   fs.rmSync(sockPath, { force: true });
-  const terminal = { keys: [], prompts: [], queuedMessages, approvalOpen, screen, reply };
+  const terminal = { conversationId, sockPath, keys: [], prompts: [], queuedMessages, approvalOpen, screen, reply };
   const server = net.createServer((conn) => {
     let buf = '';
     conn.setEncoding('utf8');
@@ -174,18 +176,22 @@ export async function openFakeTerminal(conversationId, {
       const req = JSON.parse(buf);
       if (req.action === 'send_keys') beforeKeys?.(terminal, req.keys);
       const isExact = protocol >= 4 && req.exact === true; // Older ones do not know the word
-      const isExpected = !terminal.screen || showsLines(terminal.screen, req.expect ?? [], isExact);
+      const isTouched = knowsLastRead && (req.lastReadAt ?? terminal.lastReadAt ?? 0) !== (terminal.lastReadAt ?? 0);
+      const isExpected = !terminal.screen || (!isTouched && showsLines(terminal.screen, req.expect ?? [], isExact));
       if (req.action === 'send_keys' && isExpected) {
         terminal.keys.push(req.keys);
         onKeys?.(terminal);
       }
-      if (req.action === 'inject_prompt') terminal.prompts.push(req.text);
+      if (req.action === 'inject_prompt') {
+        terminal.prompts.push(req.text);
+        onPrompt?.(terminal);
+      }
       if (req.action === 'cancel') terminal.keys.push('CANCEL');
       const answer = req.action === 'info' ? undefined : terminal.reply?.(req);
       if (answer === null) return conn.destroy();
       conn.end(JSON.stringify(answer ?? {
-        ok: isExpected, error: isExpected ? undefined : 'screen_changed', protocol, pid: process.pid,
-        cwd: home, conversationId, args, queuedMessages: terminal.queuedMessages, approvalOpen: terminal.approvalOpen, screen: terminal.screen,
+        ok: isExpected, error: isExpected ? undefined : 'screen_changed', protocol, pid,
+        cwd: home, conversationId: terminal.conversationId, args, queuedMessages: terminal.queuedMessages, approvalOpen: terminal.approvalOpen, screen: terminal.screen,
         lastReadAt: terminal.lastReadAt,
       }) + '\n');
     });

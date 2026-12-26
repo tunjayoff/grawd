@@ -146,6 +146,12 @@ class ChatDraft(initialText: String = "", private var returned: UnsentDraft? = n
         wantsFocus = true
     }
 
+    fun moveTo(other: ChatDraft) {
+        if (text.text.isNotBlank()) other.reuse(text.text.toString())
+        other.images += images
+        clear()
+    }
+
     fun append(spoken: String) {
         val current = text.text.toString()
         text.setTextAndPlaceCursorAtEnd(if (current.isBlank()) spoken else "$current $spoken")

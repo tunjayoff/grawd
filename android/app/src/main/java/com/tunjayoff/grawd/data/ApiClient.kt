@@ -260,6 +260,19 @@ class ApiClient {
         return post("/api/sessions/$sessionId/fork", body)
     }
 
+    suspend fun getRewindPreview(sessionId: String, messageId: String): RewindPreview =
+        get("/api/sessions/$sessionId/rewind-preview?messageId=${encode(messageId)}")
+
+    /** Returns once agy has done so. However often it is sent with the same [clientId], it is done once. */
+    suspend fun rewindSession(sessionId: String, messageId: String, scope: RewindScope, clientId: String): RewindResponse {
+        val body = buildJsonObject {
+            put("messageId", messageId)
+            put("scope", scope.id)
+            put("clientId", clientId)
+        }
+        return post("/api/sessions/$sessionId/rewind", body)
+    }
+
     /** Files and folders in the working folder of the session that fit what is being typed. */
     suspend fun searchFiles(sessionId: String, query: String): WorkspaceFilesResponse =
         get("/api/sessions/$sessionId/files?q=${encode(query)}&limit=30")

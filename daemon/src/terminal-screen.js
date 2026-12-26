@@ -385,6 +385,63 @@ export function readPanel(lines, title) {
   return open.kind === 'panel' && open.title === title ? open.block : null;
 }
 
+/** Below a list that is longer than its panel. */
+export const RANGE = /^\s*\[(\d+)-(\d+) of (\d+) items\]\s*$/;
+const REWIND_TITLE = /^Rewind Conversation\b/;
+const REWIND_ROW = /^[> ] \S/;
+
+/**
+ * agy's list for rewinding, or null when it is not open or only half drawn. `title` tells whether the files are rewound as
+ * well. Each of its `items` has a `text`, a message of the user, and a `note` below that, such as "(just now)"; the last
+ * one is the conversation as it is now. A long list only shows the items around the cursor; `index` counts all from 1.
+ */
+export function readRewindList(lines) {
+  const { kind, title, block } = readOpen(lines);
+  if (kind !== 'panel' || !REWIND_TITLE.test(title)) return null;
+  const rows = block.slice(1, -1).filter((line) => line.trim());
+  const range = rows.at(-1)?.match(RANGE)?.slice(1).map(Number);
+  if (range) rows.pop();
+  const items = [];
+  for (const row of rows) {
+    if (REWIND_ROW.test(row)) items.push({ text: row.slice(2), note: '', isSelected: row.startsWith('>') });
+    else if (items.length > 0) items.at(-1).note = `${items.at(-1).note} ${row.trim()}`.trim();
+  }
+  const [first, last, total] = range ?? [1, items.length, items.length];
+  items.forEach((item, i) => { item.index = first + i; });
+  const selected = items.filter((item) => item.isSelected);
+  if (items.length !== last - first + 1 || selected.length !== 1) return null;
+  return { title, block, items, total, selected: selected[0] };
+}
+
+const MORE_ABOVE = /^[↑↓] \d+ more lines?$/;
+
+/** The text in the input box, as far as it is shown: of a long one, agy only draws the part around the cursor. */
+export const readBoxText = (box) => box.text.split('\n').filter((line) => !MORE_ABOVE.test(line.trim())).join('\n');
+
+/** Whether the chat above the input box is empty: agy begins every message of the user with ">", below a line. */
+export function isChatEmpty(lines) {
+  const box = readInputBox(lines);
+  return box !== null && !lines.slice(0, box.lastRow - box.lines.length + 1).some((line) => line.startsWith('>') || RULE.test(line));
+}
+
+const REWIND_HINT = /^\s*press \S+ again to rewind\b/;
+const RUNNING_KEYS = /\besc to cancel\b/;
+const VIM_MODE = /^\s*-- [A-Z -]+ --/;
+
+/**
+ * Where Escape leads to the list for rewinding: the input box, if it is empty and no turn is running. In Vim mode, the key
+ * belongs to the editor. `hint` is set once agy has announced what the next Escape does.
+ */
+export function readRewindKey(lines) {
+  const { kind } = readOpen(lines);
+  const box = readInputBox(lines);
+  const lastRow = lines.findLast((line) => line.trim()) ?? '';
+  if (kind !== 'composer' || !box || hasDraft(lines) || RUNNING_KEYS.test(lastRow) || VIM_MODE.test(lastRow)) return null;
+  const below = lines[box.lastRow + 1] ?? '';
+  const hint = REWIND_HINT.test(below);
+  return { hint, block: hint ? [...box.lines, below] : box.lines };
+}
+
 export const asksYesOrNo = (lines) => lines.some((line) => YES_OR_NO.test(line));
 
 /** If a panel is taller than the terminal, its first row can be anything. */

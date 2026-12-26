@@ -338,6 +338,9 @@ data class AppStrings(
             "fork_not_supported" -> "Kurulu agy bir mesajdan dal açamıyor. PC'de agy'yi güncelle."
             "fork_target_gone" -> "Bu mesaj artık oturumda yok."
             "fork_mismatch" -> "agy bu mesajdan dal açmadı. Oluşan yeni oturum silindi."
+            "rewind_not_offered" -> "agy burada bu mesaja geri sarmayı sunmuyor. Hiçbir şey değişmedi."
+            "rewind_target_gone" -> "Bu mesaj artık konuşmada yok."
+            "rewind_unconfirmed" -> "agy geri sarmayı doğrulamadı. PC'deki terminalden kontrol et."
             "queued_message_not_sent" -> "Sıradaki mesaj gönderilemedi, kuyrukta tutuluyor."
             else -> when (statusCode) {
                 HTTP_FORBIDDEN -> "Bu dosya veya klasöre erişime izin yok."
@@ -370,6 +373,15 @@ data class AppStrings(
 
     fun stopSubject(subject: String): String = if (isTurkish) "Durdur: $subject" else "Stop $subject"
 
+    fun rewindRemoves(count: Int): String = when {
+        count <= 0 -> if (isTurkish) "Sonrasında kaldırılacak mesaj yok" else "No messages after this"
+        isTurkish -> "Sonrasındaki $count mesaj kaldırılır"
+        count == 1 -> "Removes 1 message after this"
+        else -> "Removes $count messages after this"
+    }
+
+    fun moreFiles(count: Int): String = if (isTurkish) "ve $count dosya daha" else "and $count more"
+
     // Not parameters like the texts above: the JVM allows a constructor only 255, and there is little room left
     val rename: String get() = if (isTurkish) "Yeniden adlandır" else "Rename"
     val renameSession: String get() = if (isTurkish) "Oturumu yeniden adlandır" else "Rename session"
@@ -380,6 +392,47 @@ data class AppStrings(
     val forkFromHere: String get() = if (isTurkish) "Buradan yeni dal" else "Fork from here"
     val forking: String get() = if (isTurkish) "Yeni dal açılıyor..." else "Forking..."
     val forkSharesFolder: String get() = if (isTurkish) "Her iki oturum da aynı klasörde çalışır" else "Both sessions share the same folder"
+    val rewindHere: String get() = if (isTurkish) "Buraya geri sar" else "Rewind here"
+    val rewindTitle: String get() = if (isTurkish) "Sohbeti geri sar" else "Rewind conversation"
+    val rewindConfirm: String get() = if (isTurkish) "Geri sar" else "Rewind"
+    val rewindStartsNewSession: String
+        get() = if (isTurkish) {
+            "Bu ilk mesaj: sonraki mesajın yeni bir oturum başlatır. Bu oturum listede kalır."
+        } else {
+            "This is the first message: the next one you send starts a fresh session. This one stays in your list."
+        }
+    val rewindChatOnly: String get() = if (isTurkish) "Yalnız sohbet" else "Chat only"
+    val rewindChatOnlyHint: String get() = if (isTurkish) "Dosyaların olduğu gibi kalır" else "Your files stay as they are"
+    val rewindChatAndFiles: String get() = if (isTurkish) "Sohbet ve dosyalar" else "Chat and files"
+    val rewindFilesCaveat: String
+        get() = if (isTurkish) {
+            "Ajanın bu mesajdan sonra düzenlediği dosyalar. Komutların yaptığı değişiklikler listede olmayabilir."
+        } else {
+            "Files edited by the agent after this message. Changes made by commands may not be listed."
+        }
+    val rewindLosesOwnEdits: String
+        get() = if (isTurkish) {
+            "Bu dosyalarda sonradan kendi yaptığın değişiklikler de kaybolur. Geri alınamaz."
+        } else {
+            "Your own later edits to these files are lost as well. This cannot be undone."
+        }
+    val rewindNoFiles: String
+        get() = if (isTurkish) {
+            "Ajan bu mesajdan sonra dosya düzenlemedi. Komutların yaptığı değişiklikler geri alınmaz."
+        } else {
+            "The agent has edited no files after this message. Changes made by commands are not undone."
+        }
+    val rewindFilesInherited: String
+        get() = if (isTurkish) "agy, daldan önceki dosyaları geri getiremiyor" else "agy cannot restore files from before the fork"
+    val rewinding: String get() = if (isTurkish) "Geri sarılıyor..." else "Rewinding..."
+    val rewindBoxNotClear: String
+        get() = if (isTurkish) {
+            "Mesaj, terminalin yazı kutusunda da duruyor. Göndermeden önce onu PC'de sil."
+        } else {
+            "The message is still in the terminal's input box as well. Clear it on the PC before you send."
+        }
+    val terminalMoved: String get() = if (isTurkish) "Terminal başka bir oturuma geçti" else "Terminal switched to another session"
+    val openMoved: String get() = if (isTurkish) "Aç" else "Open"
     val searchInChat: String get() = if (isTurkish) "Sohbette ara" else "Search in chat"
     val olderMatch: String get() = if (isTurkish) "Önceki eşleşme" else "Older match"
     val newerMatch: String get() = if (isTurkish) "Sonraki eşleşme" else "Newer match"

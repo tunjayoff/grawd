@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 import {
-  findCall, hasDraft, readApproval, readInputBox, readModelReply, readStatusRow, readSubagentApproval, readTerminalState,
+  findCall, hasDraft, isChatEmpty, readApproval, readBoxText, readInputBox, readModelReply, readRewindKey, readRewindList, readStatusRow,
+  readSubagentApproval, readTerminalState,
 } from '../src/terminal-screen.js';
 import { PANELS } from './fixtures/panels.js';
 
@@ -257,5 +258,64 @@ describe('what the keyboard belongs to', () => {
   test('anything else is unknown', () => {
     assert.deepEqual(readTerminalState(['{', '}', '~', '~', '"keybindings.json" 2L, 4B', '']), { kind: 'unknown', title: '', footer: '"keybindings.json" 2L, 4B' });
     assert.deepEqual(readTerminalState([]), { kind: 'unknown', title: '', footer: '' });
+  });
+});
+
+// Recorded from agy 1.5.32 in a terminal of 80 columns
+describe('the lists for rewinding', () => {
+  const BOX = [RULE, '>', RULE];
+  const KEYS = ['', 'Keyboard: ↑/↓ Navigate  enter Select  esc Cancel', '', '                                                            Gemini 3.1 Pro · low'];
+  const CHAT_ONLY = ['Rewind Conversation (chat only)', 'Workspace and artifact files are left untouched.', ''];
+  const list = (title, rows) => readRewindList([...BOX, ...title, ...rows, ...KEYS]);
+  const items = (found) => found.items.map(({ index, text }) => `${index} ${text}`);
+
+  test('a short one', () => {
+    const found = list(CHAT_ONLY, ['  say one', '    (just now)', '', '  say two second line third line', '    (just now)', '', '> (current)']);
+    assert.equal(found.title, 'Rewind Conversation (chat only)');
+    assert.deepEqual(items(found), ['1 say one', '2 say two second line third line', '3 (current)']);
+    assert.deepEqual([found.total, found.selected.index, found.selected.note], [3, 3, '']);
+    assert.equal(found.block[0], found.title);
+    assert.equal(found.block.at(-1), KEYS[1]);
+  });
+
+  test('the one that restores files, with a part of many messages', () => {
+    const found = list(['Rewind Conversation', ''], [
+      "  an old one", "    cleared to save space, can't rewind here", '', '> [1-2 of 3 items]', '    (2m ago) · 1 file changed +3 -0', '', '  continue', '    (just now)', '',
+      '  [5-7 of 14 items]',
+    ]);
+    assert.equal(found.title, 'Rewind Conversation');
+    assert.deepEqual(items(found), ['5 an old one', '6 [1-2 of 3 items]', '7 continue']);
+    assert.deepEqual([found.total, found.selected.index, found.selected.note], [14, 6, '(2m ago) · 1 file changed +3 -0']);
+    assert.match(found.items[0].note, /^cleared/);
+  });
+
+  test('half drawn ones, others, and quoted ones are none', () => {
+    const rows = ['  say one', '    (just now)', '', '> (current)'];
+    assert.equal(list(CHAT_ONLY, rows.with(3, '  (current)')), null, 'without a cursor');
+    assert.equal(list(CHAT_ONLY, rows.with(0, '> say one')), null, 'with two');
+    assert.equal(list(CHAT_ONLY, [...rows, '  [1-3 of 9 items]']), null, 'with a row missing');
+    assert.equal(list(['Tasks', ''], rows), null);
+    assert.equal(readRewindList([...CHAT_ONLY, ...rows, ...KEYS, ...BOX, '? for shortcuts   Model A']), null, 'above the input box');
+    assert.equal(readRewindList([]), null);
+  });
+
+  test('Escape leads there from an empty input box without a turn', () => {
+    const idle = '? for shortcuts                                             Gemini 3.1 Pro · low';
+    const hint = '  press esc again to rewind';
+    assert.deepEqual(readRewindKey(['  ok 1', '', ...BOX, idle]), { hint: false, block: BOX });
+    assert.deepEqual(readRewindKey(['  ok 1', '', ...BOX, hint, idle]), { hint: true, block: [...BOX, hint] });
+    assert.equal(readRewindKey(['  ok 1', '', RULE, '> a draft', RULE, 'Gemini 3.1 Pro · low']), null);
+    assert.equal(readRewindKey(['⣯  Generating...', ...BOX, STATUS]), null, 'there it stops the turn');
+    assert.equal(readRewindKey([...BOX, `-- INSERT -- ${idle}`]), null);
+    assert.equal(readRewindKey([...BOX, ...CHAT_ONLY, '> (current)', ...KEYS]), null);
+  });
+
+  test('an empty chat, and a message in the box that is longer than it', () => {
+    const banner = ['      ▄▀▀▄        Antigravity CLI 1.5.32', '   ▄▀▀    ▀▀▄     ~/ws', ''];
+    assert.equal(isChatEmpty([...banner, RULE, '> say one', RULE, '']), true);
+    assert.equal(isChatEmpty([...banner, '─'.repeat(60), '> say one', '', '  ok 1', '', RULE, '> say one', RULE, '']), false);
+    assert.equal(isChatEmpty([...banner, ...CHAT_ONLY]), false, 'without an input box nobody knows');
+    const box = readInputBox([RULE, '> ↑ 58 more lines', '  row 58', '  row 59', RULE]);
+    assert.equal(readBoxText(box), '  row 58\n  row 59');
   });
 });

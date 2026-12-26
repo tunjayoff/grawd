@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { BoundedMap } from './bounded-map.js';
 import { AGY_CONVERSATIONS_DIR } from './config.js';
-import { readOrigin, readStepCount } from './conversation-db.js';
+import { readOrigin, readStepCount, readUserSteps } from './conversation-db.js';
 import { isDatabaseBusy } from './errors.js';
 
 const MAX_ANCESTORS = 8;
@@ -14,16 +14,21 @@ export function conversationFiles(conversationId) {
   return { dbPath, db, log };
 }
 
-/** The steps that agy's own database has of a conversation right now, or null when it cannot tell. */
-export function countSteps(conversationId) {
+function askDatabase(conversationId, read) {
   const { dbPath, db, log } = conversationFiles(conversationId);
   if (!db) return null;
   try {
-    return readStepCount(dbPath, { isInUse: Boolean(log) });
+    return read(dbPath, { isInUse: Boolean(log) });
   } catch {
     return null; // Being written, or not a database yet
   }
 }
+
+/** The steps that agy's own database has of a conversation right now, or null when it cannot tell. */
+export const countSteps = (conversationId) => askDatabase(conversationId, readStepCount);
+
+/** The indexes of the steps that the user has written, according to agy's own database; null when it cannot tell. */
+export const listUserSteps = (conversationId) => askDatabase(conversationId, readUserSteps);
 
 const origins = new BoundedMap(64); // conversationId -> { signature, origin }
 

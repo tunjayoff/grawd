@@ -130,6 +130,18 @@ export function readStepCount(filePath, { isInUse }) {
   }
 }
 
+const USER_INPUT_STEP = 14;
+
+/** The indexes of the messages of the user, in order. These are the ones that agy offers to rewind to. */
+export function readUserSteps(filePath, { isInUse }) {
+  const db = openForReading(filePath, isInUse);
+  try {
+    return db.prepare('SELECT idx FROM steps WHERE step_type = ? ORDER BY idx').all(USER_INPUT_STEP).map(({ idx }) => idx);
+  } finally {
+    db.close();
+  }
+}
+
 /** agy's status of single steps: index -> number. */
 export function readStepStatuses(filePath, indexes, { isInUse }) {
   const db = openForReading(filePath, isInUse);

@@ -38,6 +38,16 @@ class RemotePathTest {
     }
 
     @Test
+    fun `paths within the folder of a session`() {
+        assertEquals("src/a.kt", "/w/app/src/a.kt".relativeTo("/w/app"))
+        assertEquals("src/a.kt", "/w/app/src/a.kt".relativeTo("/w/app/"))
+        assertEquals("src\\a.kt", "c:\\W\\src\\a.kt".relativeTo("C:\\w"))
+        for ((path, folder) in listOf("/w/application/a" to "/w/app", "/w/app" to "/w/app", "/x/a" to "", "/x/a" to "/")) {
+            assertEquals(path, path.relativeTo(folder))
+        }
+    }
+
+    @Test
     fun `file links in chat text`() {
         fun links(text: String) = FILE_PATH_REGEX.findAll(text).map { it.value }.toList()
         assertEquals(listOf("/home/me/a.md", "src/b.kt#L10-L20"), links("see /home/me/a.md and src/b.kt#L10-L20."))

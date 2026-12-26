@@ -78,6 +78,8 @@ data class ActiveChatState(
     val actions: SessionActions = SessionActions(),
     /** Set while typed text would not reach the message box of the terminal. */
     val terminalPanel: TerminalPanel? = null,
+    /** The session that the terminal of this one has gone on with since the chat was opened. */
+    val terminalMovedTo: String? = null,
     val isArchived: Boolean = false,
     val error: String? = null,
 ) {
@@ -169,6 +171,10 @@ class GrawdRepository(
 
     /** The ids of forks whose answer got lost: asked for again, they must not become second ones. */
     private val forkClientIds = ConcurrentHashMap<String, String>()
+    private val rewindClientIds = ConcurrentHashMap<String, String>()
+
+    /** Sessions that this phone has rewound to their first message: it goes along when their terminal begins another one. */
+    private val rewoundToStart = ConcurrentHashMap.newKeySet<String>()
 
     private val _pendingPermissions = MutableStateFlow<List<PermissionRequest>>(emptyList())
     val pendingPermissions: StateFlow<List<PermissionRequest>> = _pendingPermissions.asStateFlow()
@@ -389,6 +395,8 @@ class GrawdRepository(
         _capabilities.value = emptySet()
         _alwaysProceed.value = false
         forkClientIds.clear()
+        rewindClientIds.clear()
+        rewoundToStart.clear()
         _customizations.value = CustomizationsSummary()
         _usage.value = UsageResponse()
         _pendingPermissions.value = emptyList()
@@ -955,6 +963,7 @@ class GrawdRepository(
                 forkedFrom = detail.forkedFrom,
                 actions = detail.actions,
                 terminalPanel = detail.terminalPanel,
+                terminalMovedTo = prev.terminalMovedTo,
                 isArchived = !detail.meta.isActive && live?.running != true,
                 error = error,
             )
@@ -1042,6 +1051,48 @@ class GrawdRepository(
         } finally {
             _forkingMessageIds.update { it - messageId }
         }
+    }
+
+    suspend fun loadRewindPreview(sessionId: String, messageId: String): RewindPreview = api.getRewindPreview(sessionId, messageId)
+
+    /**
+     * Rewinds the conversation in its terminal to the point before a message. The chat is loaded again in any case: it also
+     * has to show what has become of a rewind whose answer got lost, and what else was the reason for a refusal.
+     */
+    suspend fun rewindSession(sessionId: String, messageId: String, scope: RewindScope): RewindResponse {
+        val key = "$sessionId $messageId ${scope.id}"
+        val clientId = rewindClientIds.getOrPut(key) { UUID.randomUUID().toString() }
+        try {
+            val result = api.rewindSession(sessionId, messageId, scope, clientId)
+            rewindClientIds.remove(key)
+            if (result.startsNewSession) rewoundToStart += sessionId
+            return result
+        } catch (e: ApiException) {
+            if (e.statusCode < HTTP_SERVER_ERROR) rewindClientIds.remove(key)
+            throw e
+        } finally {
+            if (_activeChat.value?.sessionId == sessionId) reloadActiveSession(sessionId, _activeChat.value?.error)
+        }
+    }
+
+    /** Whether the user has asked for the move of the terminal that [from] was left with, which is true once. */
+    fun takeOwnMove(from: String): Boolean = rewoundToStart.remove(from)
+
+    private fun onTerminalMoved(from: String, to: String) {
+        updateChat(from) { it.copy(terminalMovedTo = to) }
+        _activeChat.update { chat ->
+            when {
+                chat?.sessionId == to -> chat.copy(terminalMovedTo = null) // It is back
+                chat?.terminalMovedTo == from -> chat.copy(terminalMovedTo = to)
+                else -> chat
+            }
+        }
+        // A prompt that was the reason for it runs in the other session, so nothing would end the turn that is shown here
+        if (_activeChat.value?.sessionId == from) {
+            endStream(from)
+            reloadActiveSession(from)
+        }
+        refreshSessions()
     }
 
     /** Shows a stopped task as such only once the workstation says so, which it also does after a refusal. */
@@ -1463,6 +1514,11 @@ class GrawdRepository(
                 markSessionRead(sessionId)
                 updateChat(sessionId) { it.copy(isRunning = true, error = null) }
                 refreshSessions()
+            }
+
+            "terminal_moved" -> {
+                val (from, to) = listOf("fromSessionId", "toSessionId").map { obj[it]?.jsonPrimitive?.contentOrNull ?: return }
+                onTerminalMoved(from, to)
             }
 
             "session_read" -> markSessionRead(sessionId)

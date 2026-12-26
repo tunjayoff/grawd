@@ -15,6 +15,8 @@ const isWindows = process.platform === 'win32';
 const { TerminalBridge } = await import('../src/terminal-bridge.js');
 const { TerminalApprovals } = await import('../src/terminal-approvals.js');
 const { configureTerminal } = await import('../src/terminal-config.js');
+const { rewindInTerminal } = await import('../src/terminal-rewind.js');
+const { readInputBox } = await import('../src/terminal-screen.js');
 const file = (rel) => path.resolve(import.meta.dirname, rel);
 
 const MODELS = [{ modelId: 'model-a', name: 'Model A (High)' }, { modelId: 'model-b', name: 'Model B (Low)' }];
@@ -40,10 +42,10 @@ async function waitFor(check, what, timeoutMs = 20_000) {
 }
 
 /** agy-tui.js in the terminal bridge of this platform. */
-async function openTerminal(requests = []) {
+async function openTerminal(requests = [], messages) {
   const recordFile = path.join(home, `${openTerminal.paths.length}.jsonl`);
   fs.writeFileSync(recordFile, '');
-  const agy = [process.execPath, file('fixtures/agy-tui.js'), recordFile, JSON.stringify(requests)];
+  const agy = [process.execPath, file('fixtures/agy-tui.js'), recordFile, JSON.stringify(requests), ...(messages ? [JSON.stringify(messages)] : [])];
   let kill;
   let hasEnded = false;
   const onEnd = () => {
@@ -99,6 +101,27 @@ test('a mode that agy does not offer leaves the one that was', async () => {
   delete process.env.WITHOUT_MODE;
   await assert.rejects(configureTerminal({ sockPath, bridge, models: MODELS, sleep, modeId: 'auto' }), { code: 'mode_not_offered' });
   assert.match((await term()).screen.findLast((line) => line), /plan · Model A · high$/);
+  await stop();
+});
+
+test('a conversation is rewound through either list, and the input box is empty again', async () => {
+  const long = Array.from({ length: 30 }, (_, i) => `satır ${i}`).join('\n');
+  const texts = ['begin', ...Array(11).fill('devam et'), long, 'last'];
+  const { sockPath, records, term, stop } = await openTerminal([], texts.map((text, i) => ({ text, step: 2 * i })));
+  const readUserSteps = () => {
+    const end = Math.min(...records().map(({ rewoundTo }) => rewoundTo));
+    return texts.map((_, i) => 2 * i).filter((step) => !(step >= end));
+  };
+  const rewind = (stepIndex, scope) => rewindInTerminal({
+    scope, target: { stepIndex, typed: texts[stepIndex / 2], text: texts[stepIndex / 2], userSteps: readUserSteps() },
+    readUserSteps, requireIdle: () => {}, sockPath, bridge, sleep,
+  });
+  const done = { startsNewSession: false, isBoxClear: true };
+  assert.deepEqual(await rewind(24, 'conversation_and_files'), done);
+  assert.deepEqual(await rewind(8, 'conversation'), done);
+  assert.deepEqual(records(), [{ rewoundTo: 24, withFiles: true }, { rewoundTo: 8, withFiles: false }]);
+  assert.equal(readInputBox((await term()).screen).text, '');
+  assert.deepEqual(await rewind(0, 'conversation'), { startsNewSession: true, isBoxClear: true });
   await stop();
 });
 

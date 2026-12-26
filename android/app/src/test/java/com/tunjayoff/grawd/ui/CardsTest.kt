@@ -28,8 +28,12 @@ import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsNotSelected
+import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.assertWidthIsEqualTo
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isSelectable
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -55,6 +59,8 @@ import com.tunjayoff.grawd.data.PermissionRequest
 import com.tunjayoff.grawd.data.RenameResponse
 import com.tunjayoff.grawd.data.QuestionAnswerInput
 import com.tunjayoff.grawd.data.QuestionItem
+import com.tunjayoff.grawd.data.RewindPreview
+import com.tunjayoff.grawd.data.RewindScope
 import com.tunjayoff.grawd.data.SlashCommandInfo
 import com.tunjayoff.grawd.data.StopTarget
 import com.tunjayoff.grawd.data.TerminalKeyReceipt
@@ -75,6 +81,7 @@ import com.tunjayoff.grawd.ui.components.ChatSearch
 import com.tunjayoff.grawd.ui.components.ChatSearchBar
 import com.tunjayoff.grawd.ui.components.MAX_TITLE_CHARS
 import com.tunjayoff.grawd.ui.components.RenameDialog
+import com.tunjayoff.grawd.ui.components.RewindSheet
 import com.tunjayoff.grawd.ui.components.SheetCommand
 import com.tunjayoff.grawd.ui.components.StopDialog
 import com.tunjayoff.grawd.ui.components.StopRequest
@@ -588,6 +595,69 @@ class CardsTest {
         stop.performClick()
         compose.waitUntil(30_000) { closed == 1 }
         assertEquals(2, asked.size)
+    }
+
+    private val chatOnly get() = compose.onNode(isSelectable() and hasText(EnglishStrings.rewindChatOnly))
+    private val chatAndFiles get() = compose.onNode(isSelectable() and hasText(EnglishStrings.rewindChatAndFiles))
+
+    @Test
+    fun `a rewind leaves files alone unless that is chosen, and names what would be lost`() {
+        val asked = mutableListOf<RewindScope>()
+        var answer = CompletableDeferred<Unit>()
+        var closed = 0
+        val files = (1..8).map { "/home/me/app/src/file$it.kt" } + "/home/me/elsewhere.txt"
+        show {
+            RewindSheet(
+                text = "line one\nline two\nline three",
+                cwd = "/home/me/app",
+                load = { RewindPreview(removedMessages = 4, files = files) },
+                rewind = { asked += it; answer.await() },
+                onDismiss = { closed++ },
+            )
+        }
+        compose.onNodeWithText(EnglishStrings.rewindRemoves(4)).assertIsDisplayed()
+        compose.onNodeWithText(EnglishStrings.rewindStartsNewSession).assertDoesNotExist()
+        chatOnly.assertIsSelected()
+        chatAndFiles.assertIsNotSelected()
+        for (text in listOf("src/file1.kt", "src/file6.kt", "and 3 more", EnglishStrings.rewindFilesCaveat, EnglishStrings.rewindLosesOwnEdits)) {
+            compose.onNodeWithText(text, substring = true).assertExists()
+        }
+        compose.onNodeWithText("src/file7.kt", substring = true).assertDoesNotExist()
+
+        compose.onNodeWithText(EnglishStrings.rewindConfirm).performScrollTo().performClick()
+        compose.waitForIdle()
+        assertEquals(listOf(RewindScope.CHAT), asked)
+        compose.onNodeWithText(EnglishStrings.rewinding).assertIsNotEnabled().performClick()
+        compose.onNodeWithText(EnglishStrings.cancel).assertIsNotEnabled()
+        chatAndFiles.assertIsNotEnabled()
+        answer.completeExceptionally(ApiException(409, "The terminal is in use right now.", "terminal_busy"))
+        compose.waitUntil(30_000) { compose.onAllNodesWithText("The terminal is in use right now.").fetchSemanticsNodes().isNotEmpty() }
+        assertEquals("nothing is asked twice", 1, asked.size)
+
+        answer = CompletableDeferred(Unit)
+        chatAndFiles.performScrollTo().performClick().assertIsSelected()
+        chatOnly.assertIsNotSelected()
+        compose.onNodeWithText(EnglishStrings.rewindConfirm).performScrollTo().performClick()
+        compose.waitUntil(30_000) { asked.size == 2 }
+        assertEquals(RewindScope.CHAT_AND_FILES, asked.last())
+        assertEquals("whoever rewinds closes it", 0, closed)
+    }
+
+    @Test
+    fun `a rewind says when it begins another session, and when files cannot be restored`() {
+        val answers = ArrayDeque(listOf({ throw ApiException(409, "This message is no longer part of the session.", "rewind_target_gone") }, {
+            RewindPreview(removedMessages = 1, files = listOf("/w/a.txt"), startsNewSession = true, canRestoreFiles = false)
+        }))
+        show { RewindSheet(text = "first", cwd = "/w", load = { answers.removeFirst()() }, rewind = {}, onDismiss = {}) }
+        compose.onNodeWithText("This message is no longer part of the session.").assertIsDisplayed()
+        compose.onNodeWithText(EnglishStrings.rewindConfirm).assertDoesNotExist()
+        compose.onNodeWithText(EnglishStrings.tapToRetry).performClick()
+        compose.waitUntil(30_000) { compose.onAllNodesWithText(EnglishStrings.rewindStartsNewSession).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("This message is no longer part of the session.").assertDoesNotExist()
+        compose.onNodeWithText(EnglishStrings.rewindFilesInherited, substring = true).assertExists()
+        compose.onNodeWithText("a.txt", substring = true).assertDoesNotExist()
+        chatAndFiles.assertIsNotEnabled().performClick()
+        chatOnly.assertIsSelected()
     }
 
     @Test

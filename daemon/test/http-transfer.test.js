@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { after, before, test } from 'node:test';
 import zlib from 'node:zlib';
-import { addConversation, appendSteps, createDatabase, resetAgy, startDaemon } from './helpers/harness.js';
+import { addConversation, appendSteps, createDatabase, resetAgy, startDaemon, waitFor } from './helpers/harness.js';
 
 const { acceptsGzip, matchesETag } = await import('../src/json-response.js');
 const { parseRange } = await import('../src/file-response.js');
@@ -59,6 +59,8 @@ test('Accept-Encoding weights are respected', () => {
 test('a session is only sent again when it changed', async () => {
   const id = conversation('first');
   const url = `/api/sessions/${id}`;
+  // The daemon asks agy for its version in the background, and what can be done with the session depends on it
+  await waitFor(async () => (await daemon.get(url)).body.actions.fork, 'the version of agy');
   const full = await daemon.get(url);
   assert.ok(Number.isInteger(full.body.rev));
   const { etag } = full.headers;

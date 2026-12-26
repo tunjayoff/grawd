@@ -21,6 +21,7 @@ import {
   extractLiveActivity,
   extractPendingQuestion,
   findForkPoint,
+  findRewindTarget,
   forgetConversation,
   getAgyTitle,
   getConversationMeta,
@@ -35,7 +36,9 @@ import {
   listSessionArtifacts,
   listSessionPage,
   listSubagents,
+  noticeRewind,
   plainMentions,
+  previewRewind,
   readAgyDefaultSettings,
   readEarlierMessages,
   readMessagesUntil,
@@ -63,10 +66,12 @@ import {
   warmSystemCaches,
 } from './system.js';
 import { AcpManager, isForkVersion } from './acp-manager.js';
+import { listUserSteps } from './lineage.js';
 import { TerminalBridge, detectModeFromCmdline } from './terminal-bridge.js';
 import { TerminalApprovals } from './terminal-approvals.js';
-import { configureTerminal, renameInTerminal } from './terminal-config.js';
+import { configureTerminal, isBusy, renameInTerminal } from './terminal-config.js';
 import { answerTerminalQuestion } from './terminal-question.js';
+import { isRewindScope, notOffered, rewindInTerminal, targetGone } from './terminal-rewind.js';
 import { hasDraft, isOrchestrator, readStatusRow, readSubagentApproval, readTerminalState, readTerminalView } from './terminal-screen.js';
 import { notRunning, stopAgentInTerminal, stopTaskInTerminal, unconfirmed } from './terminal-tasks.js';
 import { LocalTitles, cleanTitle } from './titles.js';
@@ -170,7 +175,7 @@ const INJECTION_ERRORS = {
 const isPanel = (kind) => kind === 'panel' || kind === 'unknown';
 
 /** What an app cannot tell from the version of the daemon. Apps that know a feature hide it when it is missing here. */
-const CAPABILITIES = ['rename', 'fork', 'search', 'terminal_panel', 'stop_tasks'];
+const CAPABILITIES = ['rename', 'fork', 'search', 'terminal_panel', 'stop_tasks', 'rewind'];
 
 const CLIENT_ID_RE = /^[A-Za-z0-9-]{1,64}$/;
 
@@ -421,11 +426,12 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
 
   /** What can be done with a session right now. */
   function readActions(meta, termInfo, live) {
-    if (meta?.isSubagent) return { fork: false, rename: 'none', stopTasks: 'none' };
+    if (meta?.isSubagent) return { fork: false, rename: 'none', stopTasks: 'none', rewind: 'none' };
     return {
       fork: isForkVersion(getAgyVersion()),
       rename: termInfo?.state === 'synced' ? 'agy' : 'grawd',
       stopTasks: readStopSupport(termInfo, live),
+      rewind: canRewind(termInfo, live) ? 'terminal' : 'none',
     };
   }
 
@@ -434,6 +440,9 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
     if (termInfo?.state === 'synced' && !live?.running) return termInfo.protocol >= EXACT_KEYS_PROTOCOL ? 'each' : 'none';
     return live?.attached ? 'all' : 'none';
   }
+
+  /** `agy acp` has no way to rewind; the phone offers to fork there. */
+  const canRewind = (termInfo, live) => termInfo?.state === 'synced' && !live?.running && termInfo.protocol >= EXACT_KEYS_PROTOCOL;
 
   /** What the chat screen shows of a session. HTTP and WebSocket clients both get it from here. */
   async function readSessionState(sessionId) {
@@ -902,6 +911,41 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
   });
 
   /**
+   * Goes back to the point before one of the user's messages in the terminal of the session, and returns the text of that
+   * message. With the scope "conversation_and_files", agy also restores the files that it has edited since.
+   */
+  async function rewindSession(sessionId, { messageId, scope }) {
+    if (typeof scope !== 'string' || !isRewindScope(scope)) throw new HttpError(400, 'Unknown scope');
+    const term = await terminalBridge.findTerminalForSession(sessionId, { fresh: true });
+    const live = acp.getSessionState(sessionId);
+    if (live?.running) throw stillRunning();
+    if (term?.state !== 'synced' || getConversationMeta(sessionId)?.isSubagent) throw notOffered();
+    if (!canRewind(term, live)) throw outdatedTab();
+    const { text, result } = await inTerminal(sessionId, term, async (requireInput) => {
+      const requireIdle = () => { if (isTurnInTerminal(sessionId)) throw stillRunning(); };
+      requireIdle();
+      if (term.queuedMessages.length > 0) throw isBusy(); // agy is about to begin a turn with them
+      const { lines } = await readTerminalScreen(term);
+      // A subagent asks above the input box, which the list for rewinding leaves as it is
+      if (readSubagentApproval(lines)) throw new HttpError(...INJECTION_ERRORS.approval_open);
+      await requireNoDraft({ ...term, screen: lines });
+      await requireInput();
+      const target = findRewindTarget(sessionId, String(messageId ?? ''));
+      if (!target) throw targetGone();
+      if (scope === 'conversation_and_files' && !target.canRestoreFiles) throw notOffered();
+      const rewound = await rewindInTerminal({
+        scope, target, requireIdle, readUserSteps: () => listUserSteps(sessionId), sockPath: term.sockPath, bridge: terminalBridge, sleep,
+      });
+      noticeRewind(sessionId, { isCertain: true });
+      return { text: target.text, result: rewound };
+    });
+    await publishSessionState(sessionId).catch(() => {}); // It is done, and the next change of the session brings this along
+    return { ok: true, text, ...result };
+  }
+
+  const rewindSessionOnce = oncePerClientId(rewindSession);
+
+  /**
    * In a terminal, agy renames the session itself. Elsewhere it has no way to be asked for that, so the title is only kept
    * here: `scope` tells which. agy's own files are never written to.
    */
@@ -1290,6 +1334,16 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
         return sendJson(res, 201, await forkSessionOnce(sessionId, await readJsonBody(req)));
       }
 
+      if (action === 'rewind-preview' && method === 'GET') {
+        const preview = await previewRewind(sessionId, url.searchParams.get('messageId') || '');
+        if (!preview) throw targetGone();
+        return sendJson(res, 200, preview);
+      }
+
+      if (action === 'rewind' && method === 'POST') {
+        return sendJson(res, 200, await rewindSessionOnce(sessionId, await readJsonBody(req)));
+      }
+
       if (action === 'prompt' && method === 'POST') {
         return sendJson(res, 202, await sendPromptOnce(sessionId, await readJsonBody(req)));
       }
@@ -1550,6 +1604,26 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
   }
 
   const lastTerminalReadAt = new BoundedMap(256); // sessionId -> epoch ms
+  const sessionByTerminal = new Map(); // sockPath -> the session that was last open there
+
+  /**
+   * A terminal goes on with another session after /resume, /fork or /clear, and with the first message after a rewind to
+   * the beginning. In between, it can have none for a while.
+   */
+  function announceMovedTerminals(terms) {
+    for (const { sockPath, conversationId } of terms) {
+      const before = sessionByTerminal.get(sockPath);
+      if (!conversationId || conversationId === before) continue;
+      sessionByTerminal.set(sockPath, conversationId);
+      if (!before) continue;
+      promptTypedAt.delete(before); // The turn that it began is one of the other session
+      broadcast({ type: 'terminal_moved', fromSessionId: before, toSessionId: conversationId });
+    }
+    const open = new Set(terms.map((term) => term.sockPath));
+    for (const sockPath of sessionByTerminal.keys()) {
+      if (!open.has(sockPath) && !fs.existsSync(sockPath)) sessionByTerminal.delete(sockPath);
+    }
+  }
   let lastSessionList = '';
 
   /** Sessions also start, wait and end at the PC, where nothing else would tell the phone's session list. */
@@ -1588,6 +1662,7 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
           }
         }
       }
+      announceMovedTerminals(terms);
       const open = new Set(terms.map((t) => t.conversationId));
       terminalApprovals.keepOnly(open);
       for (const sessionId of new Set([...terminalPanels.keys(), ...unknownSince.keys()])) {

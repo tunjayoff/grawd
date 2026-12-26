@@ -19,6 +19,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotDisplayed
 import androidx.compose.ui.test.assertIsNotFocused
+import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.hasAnyAncestor
@@ -29,6 +30,7 @@ import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isDialog
+import androidx.compose.ui.test.isSelectable
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onAllNodesWithContentDescription
@@ -660,6 +662,167 @@ class ScreensTest {
         compose.onNodeWithText(EnglishStrings.closePanel).performClick()
         awaitGone("Tasks is here")
         assertEquals(1, workstation.count("POST /api/sessions/$SESSION/terminal"))
+    }
+
+    private val rewindable = """"actions":{"fork":true,"rename":"agy","rewind":"terminal"},"""
+
+    /** What a long press on this message offers besides copying it. */
+    private fun assertOffers(text: String, rewind: Boolean, fork: Boolean = true) {
+        val labels = compose.onNode(hasText(text) and hasSetTextAction().not()).fetchSemanticsNode()
+            .config[SemanticsActions.CustomActions].map { it.label }
+        assertEquals("rewind of $text" to rewind, "rewind of $text" to (EnglishStrings.rewindHere in labels))
+        assertEquals("fork of $text" to fork, "fork of $text" to (EnglishStrings.forkFromHere in labels))
+    }
+
+    @Test
+    fun `a rewind is offered in a terminal, but not over acp, during a turn or for a message that is not recorded yet`() {
+        session(SESSION, "Main", message(1) + """,{"id":"local-9","role":"user","text":"just sent"}""", rewindable)
+        session(fork, "Phone", message(1), actions)
+        openChat()
+        waitForText("message 1")
+        assertOffers("message 1", rewind = true)
+        assertOffers("just sent", rewind = false, fork = false)
+        longPress("message 1")
+        compose.onNodeWithText(EnglishStrings.rewindHere).assertIsDisplayed()
+
+        repo.openSession(fork)
+        eventuallyTrue("the other session") { repo.activeChat.value?.let { it.sessionId == fork && !it.isLoading } == true }
+        awaitGone("just sent")
+        assertOffers("message 1", rewind = false)
+        longPress("message 1")
+        compose.onNodeWithText(EnglishStrings.forkFromHere).assertIsDisplayed()
+        compose.onNodeWithText(EnglishStrings.rewindHere).assertDoesNotExist()
+
+        repo.openSession(SESSION)
+        eventuallyTrue("the first session") { repo.activeChat.value?.let { it.sessionId == SESSION && !it.isLoading } == true }
+        waitForText("just sent")
+        compose.mainClock.autoAdvance = false // The spinners of a running turn never come to rest
+        workstation.send("""{"type":"turn_started","sessionId":"$SESSION"}""")
+        eventuallyTrue("turn") {
+            compose.mainClock.advanceTimeByFrame()
+            repo.activeChat.value?.isRunning == true
+        }
+        compose.mainClock.advanceTimeByFrame()
+        compose.mainClock.advanceTimeByFrame()
+        assertOffers("message 1", rewind = false)
+    }
+
+    @Test
+    fun `a rewind takes the chat only, and puts the message into the box`() {
+        session(SESSION, "Main", (1..3).joinToString(",", transform = ::message), rewindable)
+        workstation.reply(
+            "GET /api/sessions/$SESSION/rewind-preview",
+            """{"removedMessages":0,"files":["/w/src/a.txt"],"startsNewSession":false,"canRestoreFiles":true}""",
+        )
+        workstation.handle("POST /api/sessions/$SESSION/rewind") {
+            session(SESSION, "Main", message(1) + "," + message(2), rewindable)
+            workstation.json(200, """{"ok":true,"text":"message 3, as it was","startsNewSession":false,"isBoxClear":false}""")
+        }
+        openChat()
+        waitForText("message 3")
+        longPress("message 3")
+        compose.onNodeWithText(EnglishStrings.rewindHere).performClick()
+        awaitLoaded("src/a.txt")
+        val asked = workstation.requests.last { "rewind-preview" in it.path.orEmpty() }.path
+        assertEquals("/api/sessions/$SESSION/rewind-preview?messageId=3", asked)
+        assertEquals("nothing happens before it is confirmed", 0, workstation.count("POST /api/sessions/$SESSION/rewind"))
+        compose.onNode(isSelectable() and hasText(EnglishStrings.rewindChatOnly)).assertIsSelected()
+        compose.onNodeWithText(EnglishStrings.rewindConfirm).performClick()
+        awaitGone(EnglishStrings.rewindTitle)
+        awaitGone("message 3")
+        compose.onNode(hasSetTextAction()).assertTextEquals("message 3, as it was")
+        val body = lastBody("POST /api/sessions/$SESSION/rewind")
+        assertTrue(body, """"messageId":"3","scope":"conversation","clientId":"""" in body)
+        assertEquals(EnglishStrings.rewindBoxNotClear, ShadowToast.getTextOfLatestToast())
+        assertEquals("nothing is sent by itself", 0, workstation.count("POST /api/sessions/$SESSION/prompt"))
+    }
+
+    @Test
+    fun `a rewind that is refused says why and changes nothing`() {
+        session(SESSION, "Main", message(1), rewindable)
+        workstation.reply("GET /api/sessions/$SESSION/rewind-preview", """{"removedMessages":2,"files":[]}""")
+        val asked = mutableListOf<String>()
+        val answers = ArrayDeque(
+            listOf(
+                502 to """{"error":"gone wrong"}""",
+                409 to """{"error":"There is unsent text.","code":"terminal_draft"}""",
+                409 to """{"error":"Not offered here.","code":"rewind_not_offered"}""",
+            ),
+        )
+        workstation.handle("POST /api/sessions/$SESSION/rewind") {
+            asked += it.body.readUtf8()
+            val (status, body) = answers.removeFirst()
+            workstation.json(status, body)
+        }
+        openChat()
+        waitForText("message 1")
+        longPress("message 1")
+        compose.onNodeWithText(EnglishStrings.rewindHere).performClick()
+        awaitLoaded(EnglishStrings.rewindRemoves(2))
+        compose.onNodeWithText(EnglishStrings.rewindFilesCaveat, substring = true).assertDoesNotExist()
+        compose.onNodeWithText(EnglishStrings.rewindNoFiles, substring = true).assertExists()
+        compose.onNode(isSelectable() and hasText(EnglishStrings.rewindChatAndFiles)).performClick()
+        for (reason in listOf("gone wrong", "There is unsent text.", "Not offered here.")) {
+            compose.onNodeWithText(EnglishStrings.rewindConfirm).performClick()
+            awaitLoaded(reason)
+        }
+        assertTrue(asked[0], """"scope":"conversation_and_files""" in asked[0])
+        assertEquals("nobody knows whether the first one worked", asked[0], asked[1])
+        assertTrue("the second one did not", asked[1] != asked[2])
+        compose.onNodeWithText(EnglishStrings.cancel).performClick()
+        awaitGone(EnglishStrings.rewindTitle)
+        compose.onNodeWithText("message 1").assertExists()
+        compose.onNode(hasSetTextAction()).assertTextContains(EnglishStrings.composerHint)
+    }
+
+    private fun moveTerminal(to: String) = workstation.send("""{"type":"terminal_moved","fromSessionId":"$SESSION","toSessionId":"$to"}""")
+
+    @Test
+    fun `a terminal that goes on with another session is only followed when that is asked for`() {
+        session(SESSION, "Main", message(1), rewindable)
+        session(fork, "Next", message(2), rewindable)
+        val opened = mutableListOf<String>()
+        openChat(opened)
+        waitForText("message 1")
+        workstation.send("""{"type":"terminal_moved","fromSessionId":"$fork","toSessionId":"$SESSION"}""")
+        moveTerminal(fork)
+        awaitLoaded(EnglishStrings.terminalMoved)
+        repo.reloadActiveSession(SESSION)
+        eventuallyTrue("reload") { repo.activeChat.value?.isLoading == false }
+        compose.onNodeWithText(EnglishStrings.terminalMoved).assertIsDisplayed()
+        assertEquals(SESSION, repo.activeChat.value?.sessionId)
+        compose.onNodeWithText(EnglishStrings.openMoved).performClick()
+        awaitLoaded("message 2")
+        assertEquals(listOf(fork), opened)
+        compose.onNodeWithText(EnglishStrings.terminalMoved).assertDoesNotExist()
+    }
+
+    @Test
+    fun `after a rewind to the first message the phone goes along with its next one`() {
+        session(SESSION, "Main", message(1), rewindable)
+        session(fork, "Next", message(2), rewindable)
+        workstation.reply("GET /api/sessions/$SESSION/rewind-preview", """{"removedMessages":0,"startsNewSession":true}""")
+        workstation.reply("POST /api/sessions/$SESSION/rewind", """{"ok":true,"text":"message 1","startsNewSession":true,"isBoxClear":true}""")
+        val opened = mutableListOf<String>()
+        openChat(opened)
+        waitForText("message 1")
+        longPress("message 1")
+        compose.onNodeWithText(EnglishStrings.rewindHere).performClick()
+        awaitLoaded(EnglishStrings.rewindStartsNewSession)
+        compose.onNodeWithText(EnglishStrings.rewindConfirm).performClick()
+        awaitGone(EnglishStrings.rewindTitle)
+        compose.onNode(hasSetTextAction()).assertTextEquals("message 1")
+        moveTerminal(fork)
+        awaitLoaded("message 2")
+        assertEquals(fork, repo.activeChat.value?.sessionId)
+        assertEquals("the old session is not what one goes back to", emptyList<String>(), opened)
+        compose.onNode(hasSetTextAction()).assertTextEquals("message 1")
+
+        repo.openSession(SESSION)
+        eventuallyTrue("the old session") { repo.activeChat.value?.let { it.sessionId == SESSION && !it.isLoading } == true }
+        moveTerminal(fork)
+        awaitLoaded(EnglishStrings.terminalMoved)
+        assertEquals("only once", SESSION, repo.activeChat.value?.sessionId)
     }
 
     private fun work(stopTasks: String, status: String = "running") = """"actions":{"stopTasks":"$stopTasks"},"backgroundTasks":[""" +

@@ -56,7 +56,7 @@ Outside of a terminal, the daemon remembers the mode you have chosen for a sessi
 
 ## Sending while the terminal has unsent text
 
-What the phone types is added to what is in the input box, and `Enter` would send both as one message. So the daemon looks at the box first. If it has text in it, nothing is typed, and the message returns to the phone. That can be text you have typed on the PC, or the message that `agy` puts there after a `/rewind`. The same goes for the shell mode (`!`), and for taking a message out of the queue, for which `agy` would replace the text in the box. The hints that `agy` writes into the empty box after `Shift+Tab` do not count.
+What the phone types is added to what is in the input box, and `Enter` would send both as one message. So the daemon looks at the box first. If it has text in it, nothing is typed, and the message returns to the phone. That can be text you have typed on the PC, or the message that `agy` puts there after a `/rewind` on the PC. The same goes for the shell mode (`!`), and for taking a message out of the queue, for which `agy` would replace the text in the box. The hints that `agy` writes into the empty box after `Shift+Tab` do not count.
 
 The daemon reads this from the screen as `agy` 1.5.32 draws it, so it needs a tab that was opened with bridge protocol 3 or newer.
 
@@ -71,11 +71,41 @@ Typing `@` suggests files and folders from the working folder of the session. In
 
 `agy` opens that list while a message ends in a mention, and `Enter` would then pick a file instead of sending. The bridge closes it with a space first; terminal tabs opened before this update have to be opened again for that.
 
-## Commands and rewinding
+## Commands
 
 The phone answers `/model`, `/mode`, `/usage`, `/diff`, `/tasks`, `/agents` and `/artifact` with a sheet of its own. Commands that only open a panel in the terminal or change what it shows, such as `/resume`, `/config` or `/rewind`, are refused, and nothing is sent. Outside of a terminal they would reach the model as plain text.
 
-After a `/rewind` on the PC, the messages it took back disappear from the phone as well: with the next message at once, without one about two seconds later. *Stop* sends `Esc` only while a turn is running and never twice in quick succession, because that is the shortcut for rewinding.
+*Stop* sends `Esc` only while a turn is running and never twice in quick succession, because that is the shortcut for rewinding.
+
+## Rewinding
+
+*Rewind here* in the menu of a message goes back to the point before that message and puts its text into the message box, to be edited and sent again. `agy` can only do this in a terminal, so outside of one the phone offers *Fork from here* instead. There are two choices:
+
+- **Chat only** is preselected. Files stay as they are.
+- **Chat and files** also restores the files that the agent has edited since then.
+
+There is no way back from either. What the second choice does to files, measured with `agy` 1.5.32 on Linux:
+
+- Files that the agent has written or edited with its own tools go back to what they were; new ones are deleted. The phone lists them before you confirm. **What you have changed in these files yourself since then is lost as well.**
+- What shell commands or subagents have changed stays as it is. The list does not name it.
+- For a message that a fork has inherited, `agy` restores nothing and does not say so. The phone does not offer it there; *Chat only* works.
+
+`agy` opens a list for each: one with `Esc` twice, the other with `/rewind`. The bridge opens the right one, goes up to the message row by row and presses `Enter`, which acts at once. So the daemon makes sure of the following:
+
+- **Before it types anything:** no turn is running, no approval, question or panel is open, and the input box is empty. The message has to be both in the transcript and in `agy`'s database of the session.
+- **The right list:** its title has to be exactly the one for your choice. `Rewind Conversation` and `Rewind Conversation (chat only)` are never mistaken for each other.
+- **The right message:** the list has to have as many messages as the database. The place in it decides, so equal messages are told apart; the text shown there has to fit as well.
+- **Nobody else:** `Enter` is only typed while the whole list, including the cursor, is exactly what was read a moment ago, and only if nobody has pressed a key at the PC since the rewind began. Otherwise the list is closed with `Esc`, and nothing is rewound.
+- **The result:** a rewind counts only once `agy`'s database has lost that message and nothing before it. That the text is back in the input box proves nothing. If this does not happen within 15 seconds, the phone says that the rewind is not confirmed.
+- **Once:** a request that the phone repeats because the answer got lost does not rewind a second time.
+
+`agy` puts the message into the input box of the terminal. The daemon takes it out again, however many lines it has, because the next message would be added to it. It leaves the box alone if you have begun to edit it there. In the Vim mode of `agy` the box cannot be cleared this way, and the phone says so; in its insert mode *Chat only* is refused, because `Esc` belongs to the editor there.
+
+**The first message** is a special case: `agy` leaves the session as it is and begins another one with the next message. The phone that has asked for the rewind goes along with it. Whenever a terminal goes on with another session for any other reason, such as `/resume` or `/fork` on the PC, the phone only shows a line with a button to open that one.
+
+A rewind at the PC shows on the phone as well: with the next message at once, without one about two seconds later.
+
+It takes a terminal tab with bridge protocol 4. In tabs that were opened before this update, the bridge does not know yet whether a key was pressed at the PC. The daemon then asks right before `Enter`, which leaves a gap of a few milliseconds; open the tab again to close it. All of this has been measured on Linux, not on macOS or Windows. In the full screen mode of `agy`, `Esc` twice opens another view, so *Chat only* is refused there; *Chat and files* works.
 
 ## Panels and other programs in the terminal
 
@@ -147,7 +177,7 @@ For that to work while you use other apps, turn on *Settings â†’ Notifications â
   - Nothing on the screen looks like an approval or a question. Any line such as `1. Yes` or `2. No` counts as an approval, also one that is only quoted in the chat, so that an approval in a form that Grawd cannot read is never answered this way.
   - The panel is the one that the phone has seen, apart from clocks and counters. The bridge compares it once more right before typing.
 - The screen of a terminal can contain secrets. It is only sent to a phone that asks for it with the access token, and never pushed, logged or put into a notification. The line above the message box only has the title of the panel.
-- Background tasks and subagents are only stopped through `agy`, as described above. The keys for that are not available to the phone by themselves.
+- Background tasks and subagents are only stopped, and conversations only rewound, through `agy`, as described above. The keys for that are not available to the phone by themselves. No notification offers a rewind.
 
 ## What has been tested
 

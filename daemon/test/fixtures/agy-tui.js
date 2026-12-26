@@ -1,10 +1,12 @@
 /**
  * Draws what agy 1.5.32 draws and reacts to the same keys, inside a real terminal bridge on every platform.
- * Usage: node agy-tui.js <record file> <JSON list of requests: { command } or { agentId, command }>
+ * Usage: node agy-tui.js <record file> <JSON list of requests: { command } or { agentId, command }> [<JSON list of messages
+ * that can be rewound to: { text, step }>]
  */
 import fs from 'node:fs';
+import { AgyRewind } from '../helpers/agy-rewind.js';
 
-const [recordFile, requestList] = process.argv.slice(2);
+const [recordFile, requestList, messageList] = process.argv.slice(2);
 const requests = JSON.parse(requestList);
 const [cols, rows] = [process.stdout.columns || 120, process.stdout.rows || 40];
 const RULE = '─'.repeat(cols);
@@ -19,6 +21,9 @@ let page = null; // The subagent whose page is open
 const chat = ['● Ready'];
 
 const record = (entry) => fs.appendFileSync(recordFile, `${JSON.stringify(entry)}\n`);
+const chatWithMessages = messageList && new AgyRewind({
+  messages: JSON.parse(messageList), cols, onRewind: ({ step, withFiles }) => record({ rewoundTo: step, withFiles }),
+});
 const right = (text) => `? for shortcuts${' '.repeat(cols - 15 - text.length)}${text}`;
 
 function status() {
@@ -44,6 +49,7 @@ function dialog({ command }) {
 
 function screen() {
   const [request] = requests;
+  if (chatWithMessages) return chatWithMessages.screen;
   if (page) {
     return [
       '  main › self', '  ● running', `  ID: ${page.agentId}`, '  ⚠ Approval Required', `      ${page.command}`,
@@ -102,6 +108,14 @@ process.stdin.setRawMode?.(true);
 process.stdin.setEncoding('utf8');
 process.stdin.on('data', (data) => {
   if (data.includes('\x04')) process.exit(0);
+  if (chatWithMessages) {
+    // eslint-disable-next-line no-control-regex
+    const typed = data.replace(/\x1b\[20[01]~/g, '').match(/\x1b\[[A-Z]|[\x15\x7f]+|[^\x00-\x1f\x7f]+|[\s\S]/gu) ?? [];
+    // eslint-disable-next-line no-control-regex
+    for (const keys of typed) chatWithMessages.press(/^[^\x00-\x1f\x7f]/.test(keys) ? `\x1b[200~${keys}\x1b[201~` : keys);
+    draw();
+    return;
+  }
   // eslint-disable-next-line no-control-regex
   const keys = data.replace(/\x1b\[20[01]~/g, '').match(/\x1b\[[0-9;]*[A-Za-z]|\x1b[a-z]|\x1b|[\s\S]/gu) ?? [];
   if (keys.map(press).at(-1)) draw();
