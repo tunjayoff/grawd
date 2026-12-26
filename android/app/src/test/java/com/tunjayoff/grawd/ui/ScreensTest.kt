@@ -772,8 +772,10 @@ class ScreensTest {
         compose.onNodeWithText(EnglishStrings.forkFromHere).assertIsDisplayed()
         compose.onNodeWithText(EnglishStrings.rewindHere).assertDoesNotExist()
 
+        val watchesBefore = workstation.messages.count { "\"watch\"" in it && SESSION in it }
         repo.openSession(SESSION)
-        eventuallyTrue("the first session") { repo.activeChat.value?.let { it.sessionId == SESSION && !it.isLoading } == true }
+        // Reopening a cached session shows it at once while its reload runs; wait for the reload to finish before sending turn_started
+        eventuallyTrue("the first session reloaded") { workstation.messages.count { "\"watch\"" in it && SESSION in it } > watchesBefore }
         waitForText("just sent")
         compose.mainClock.autoAdvance = false // The spinners of a running turn never come to rest
         workstation.send("""{"type":"turn_started","sessionId":"$SESSION"}""")
