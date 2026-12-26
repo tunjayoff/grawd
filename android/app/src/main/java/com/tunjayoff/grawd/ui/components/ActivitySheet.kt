@@ -1,5 +1,6 @@
 package com.tunjayoff.grawd.ui.components
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -38,6 +39,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.ModalBottomSheetProperties
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -46,6 +48,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -67,6 +70,7 @@ import com.tunjayoff.grawd.ui.theme.AppStrings
 import com.tunjayoff.grawd.ui.theme.LocalGrawdPalette
 import com.tunjayoff.grawd.ui.theme.LocalStrings
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonPrimitive
 
 private sealed interface DrillView {
@@ -88,6 +92,7 @@ fun ActivityInspectorSheet(
     val palette = LocalGrawdPalette.current
     val s = LocalStrings.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val scope = rememberCoroutineScope()
     var drill by remember(toolCalls, thoughts) {
         mutableStateOf<DrillView>(if (toolCalls.isEmpty() && thoughts.isNotEmpty()) DrillView.ThinkingDetail else DrillView.Overview)
     }
@@ -98,7 +103,13 @@ fun ActivityInspectorSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
         containerColor = palette.canvas,
+        // The sheet would take Back for itself and close from the details as well
+        properties = ModalBottomSheetProperties(shouldDismissOnBackPress = false),
     ) {
+        BackHandler {
+            if (drill != DrillView.Overview && toolCalls.isNotEmpty()) drill = DrillView.Overview
+            else scope.launch { sheetState.hide() }.invokeOnCompletion { onDismiss() }
+        }
         when (val view = drill) {
             DrillView.Overview -> {
                 Column(modifier = Modifier.fillMaxWidth().padding(bottom = 26.dp)) {

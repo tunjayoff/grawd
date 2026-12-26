@@ -296,16 +296,49 @@ export function readRenameReply(lines) {
 /**
  * The input box: its rows including the lower edge, and the text in it. Null when it is not on the screen, for example
  * because a dialog has taken its place. The hint in an empty box counts as text. `lastRow` is that of the lower edge.
+ * It begins with "!" instead of ">" while agy takes what is typed for a shell command.
  */
 export function readInputBox(lines) {
   for (let top = lines.length - 1; top > 0; top--) {
-    if (!lines[top].startsWith('>') || !RULE.test(lines[top - 1])) continue;
+    if (!/^[>!]/.test(lines[top]) || !RULE.test(lines[top - 1])) continue;
     const height = lines.slice(top).findIndex((line) => RULE.test(line));
     if (height < 0) continue; // A list of completions, which begins right below the box
     const rows = lines.slice(top, top + height);
     return { text: rows.join('\n').slice(1).trim(), lines: lines.slice(top - 1, top + height + 1), lastRow: top + height };
   }
   return null;
+}
+
+/** What agy 1.5.32 writes into the empty box after Shift+Tab. It cuts the end off where the terminal is too narrow. */
+const MODE_HINTS = [
+  'Auto mode: edits & safe commands auto-approved (shift+tab to cycle)',
+  'Accept-edits mode: file edits auto-approved (shift+tab to cycle)',
+  'Plan mode: research & plan only (shift+tab to cycle)',
+  'Best-of-N mode: parallel arms, /model to pick models (shift+tab to cycle)',
+];
+const ANY_MODE_HINT = /^\S+ mode: .+ \(\S+ to cycle\)$/; // Worded differently, or with another key
+const CUT_OFF = /^(\S+ mode: .*)\.\.\.$/;
+/** In the last row, and only as long as nothing is typed. While a turn is running, that row says something else. */
+const EMPTY_BOX_KEYS = /^\s*(?:-- \w+ -- )?\? for shortcuts\b/;
+
+function isModeHint(text) {
+  const start = text.match(CUT_OFF)?.[1];
+  return ANY_MODE_HINT.test(text) || (start !== undefined && MODE_HINTS.some((hint) => hint.startsWith(start)));
+}
+
+/**
+ * Whether the input box has unsent text, which anything typed now would be added to. That can also be a message that agy
+ * has put there itself, such as the one that a rewind goes back to. The hints in an empty box are no text.
+ */
+export function hasDraft(lines) {
+  const { kind, footer } = readOpen(lines);
+  // The list of commands or files completes what is in the box; other panels have the keyboard to themselves
+  if (kind !== 'composer' && !(kind === 'panel' && COMPLETION_KEYS.test(footer))) return false;
+  const box = readInputBox(lines);
+  if (!box) return false;
+  if (box.lines[1].startsWith('!')) return true; // Even without text: the message would run as a command
+  const lastRow = lines.findLast((line) => line.trim()) ?? '';
+  return box.text !== '' && !isModeHint(box.text) && !EMPTY_BOX_KEYS.test(lastRow);
 }
 
 /** `readTerminalState` together with `block`: the rows of what is open, from its title to its keys. */

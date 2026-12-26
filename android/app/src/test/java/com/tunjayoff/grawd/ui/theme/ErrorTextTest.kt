@@ -54,6 +54,12 @@ class ErrorTextTest {
     }
 
     @Test
+    fun `what lies outside the accessible folders can be a folder itself`() {
+        val text = TurkishStrings.errorText(ApiException(403, "English", "outside_accessible_folders"))
+        assertEquals("Burası ev dizininin ve oturumlarının klasörlerinin dışında.", text)
+    }
+
+    @Test
     fun `a translation keeps the details`() {
         val folder = ApiException(400, "Folder not found: /a", "folder_not_found", buildJsonObject { put("path", "/a") })
         assertEquals("Klasör bulunamadı: /a", TurkishStrings.errorText(folder))

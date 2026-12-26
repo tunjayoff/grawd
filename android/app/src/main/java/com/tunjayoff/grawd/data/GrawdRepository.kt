@@ -125,6 +125,10 @@ class GrawdRepository(
     private val _sessions = MutableStateFlow<List<SessionSummary>>(emptyList())
     val sessions: StateFlow<List<SessionSummary>> = _sessions.asStateFlow()
 
+    /** Null while they are unknown, and with an older workstation. */
+    private val _sessionCounts = MutableStateFlow<SessionCounts?>(null)
+    val sessionCounts: StateFlow<SessionCounts?> = _sessionCounts.asStateFlow()
+
     /** False until the list is known, so that an empty one is not mistaken for a workstation without sessions. */
     private val _areSessionsLoaded = MutableStateFlow(false)
     val areSessionsLoaded: StateFlow<Boolean> = _areSessionsLoaded.asStateFlow()
@@ -154,6 +158,10 @@ class GrawdRepository(
     /** What the workstation can do that older ones cannot. */
     private val _capabilities = MutableStateFlow<Set<String>>(emptySet())
     val capabilities: StateFlow<Set<String>> = _capabilities.asStateFlow()
+
+    /** Whether agy is set to ask for no approval in any mode. */
+    private val _alwaysProceed = MutableStateFlow(false)
+    val alwaysProceed: StateFlow<Boolean> = _alwaysProceed.asStateFlow()
 
     /** The messages that sessions are being forked at. */
     private val _forkingMessageIds = MutableStateFlow<Set<String>>(emptySet())
@@ -369,6 +377,7 @@ class GrawdRepository(
         synchronized(sessionsLock) {
             sessionsJob?.cancel()
             _sessions.value = emptyList()
+            _sessionCounts.value = null
             _areSessionsLoaded.value = false
             _isRefreshingSessions.value = false
         }
@@ -378,6 +387,7 @@ class GrawdRepository(
         _models.value = emptyList()
         _commands.value = emptyList()
         _capabilities.value = emptySet()
+        _alwaysProceed.value = false
         forkClientIds.clear()
         _customizations.value = CustomizationsSummary()
         _usage.value = UsageResponse()
@@ -412,6 +422,7 @@ class GrawdRepository(
         _customizations.value = status.customizations
         if (status.commands.isNotEmpty()) _commands.value = status.commands
         _capabilities.value = status.capabilities.toSet()
+        _alwaysProceed.value = status.alwaysProceed
         _pendingPermissions.value = status.pendingPermissions
         _connectionState.value = ConnectionState.Connected(machineName, endpoint, transport)
 
@@ -546,16 +557,20 @@ class GrawdRepository(
             val filter = sessionFilter
             sessionsJob = scope.launch {
                 val pin = settings.pairing.value.pin
-                val list = try {
+                val page = try {
                     api.listSessions(filter.query, filter.workspace, filter.status)
                 } catch (_: IOException) {
                     null // The list from before is still the best there is
                 } catch (_: SerializationException) {
                     null
                 }
+                val list = page?.sessions
                 synchronized(sessionsLock) {
                     ensureActive()
-                    if (list != null) _sessions.value = list
+                    if (list != null) {
+                        _sessions.value = list
+                        _sessionCounts.value = page.counts
+                    }
                     _areSessionsLoaded.value = true
                     _isRefreshingSessions.value = false
                 }
@@ -692,6 +707,7 @@ class GrawdRepository(
                 _customizations.value = status.customizations
                 if (status.commands.isNotEmpty()) _commands.value = status.commands
                 _capabilities.value = status.capabilities.toSet()
+                _alwaysProceed.value = status.alwaysProceed
                 mergePermissions(knownPermissions, status.pendingPermissions)
             } catch (_: Exception) {
             } finally {
@@ -1370,7 +1386,8 @@ class GrawdRepository(
     }
 
     fun deleteSession(sessionId: String) {
-        _sessions.update { list -> list.filterNot { it.id == sessionId } }
+        val deleted = _sessions.getAndUpdate { list -> list.filterNot { it.id == sessionId } }.firstOrNull { it.id == sessionId }
+        if (deleted != null) _sessionCounts.update { it?.copy(all = it.all - 1, active = it.active - if (deleted.isActive) 1 else 0) }
         if (_activeChat.value?.sessionId == sessionId) closeActiveSession()
         synchronized(chatLock) {
             refreshes[sessionId]?.job?.cancel()

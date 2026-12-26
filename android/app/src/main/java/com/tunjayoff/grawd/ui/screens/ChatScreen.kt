@@ -31,6 +31,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListLayoutInfo
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -72,6 +73,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -97,6 +99,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.CustomAccessibilityAction
@@ -298,6 +301,7 @@ fun ChatScreen(
     val respondingPermissionIds by repo.respondingPermissionIds.collectAsState()
     val answeringQuestionIds by repo.answeringQuestionIds.collectAsState()
     val unsentDrafts by repo.unsentDrafts.collectAsState()
+    val alwaysProceed by repo.alwaysProceed.collectAsState()
     val state = chat ?: return
     val permissions = remember(pendingPermissions, state.sessionId) {
         pendingPermissions.filter { it.sessionId == state.sessionId }
@@ -363,12 +367,10 @@ fun ChatScreen(
     val listState = rememberLazyListState(
         initialFirstVisibleItemIndex = (displayItems.size).coerceAtLeast(0),
     )
-    val isNearBottom by remember {
-        derivedStateOf {
-            val total = listState.layoutInfo.totalItemsCount
-            val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-            total == 0 || lastVisible >= total - 3
-        }
+    val tail = remember(state.sessionId) { Tail() }
+    val nearBottomPx = with(LocalDensity.current) { NEAR_BOTTOM.toPx() }
+    val isAwayFromEnd by remember(tail, nearBottomPx) {
+        derivedStateOf { !tail.isCatchingUp && !listState.layoutInfo.isNearEnd(nearBottomPx) }
     }
 
     // Uses the time until the chat has slid in to format the messages it is going to show first
@@ -411,7 +413,7 @@ fun ChatScreen(
             repo.loadEarlierMessages()
         }
     }
-    if (didInitialScroll && !search.isOpen) FollowTail(listState, isRunning = state.isRunning, isStreaming = state.isStreaming)
+    if (didInitialScroll && !search.isOpen) FollowTail(listState, tail, isRunning = state.isRunning, isStreaming = state.isStreaming)
     val listAlpha by animateFloatAsState(
         targetValue = if (didInitialScroll) 1f else 0f,
         animationSpec = if (didInitialScroll) tween(120) else snap(),
@@ -843,7 +845,7 @@ fun ChatScreen(
                     )
 
                     // Centered scroll-to-bottom circular pill above the composer dock
-                    if (didInitialScroll && !isNearBottom && displayItems.isNotEmpty()) {
+                    if (didInitialScroll && isAwayFromEnd && displayItems.isNotEmpty()) {
                         Box(
                             modifier = Modifier
                                 .align(Alignment.BottomCenter)
@@ -956,7 +958,10 @@ fun ChatScreen(
                         onPickMode = { showModeSheet = true },
                         onPickModel = { showModelSheet = true },
                         onStop = { repo.cancelActiveTurn() },
-                        onSend = { text, images, clientId -> repo.sendPrompt(text, images, clientId) },
+                        onSend = { text, images, clientId ->
+                            repo.sendPrompt(text, images, clientId)
+                            tail.jumps++
+                        },
                         searchFiles = searchFiles,
                         onOpenSheet = { sheet ->
                             when (sheet) {
@@ -1003,9 +1008,11 @@ fun ChatScreen(
     }
 
     if (showModeSheet) {
+        LaunchedEffect(repo) { repo.refreshStatus(forceUsage = false) }
         ModePickerSheet(
             modes = state.availableModes,
             selectedModeId = state.currentModeId,
+            alwaysProceed = alwaysProceed,
             onSelectMode = {
                 repo.updateActiveConfig(modeId = it)
                 showModeSheet = false
@@ -1270,22 +1277,46 @@ private fun HoldPlace(listState: LazyListState, items: List<DisplayItem>, firstI
     }
 }
 
+/** The end of a chat, as far as the list is on its way there. */
+@Stable
+private class Tail {
+    /** Counts how often the user wanted to see the end, wherever they were reading: that is what sending a message means. */
+    var jumps by mutableIntStateOf(0)
+
+    /** Until it has arrived, there is no need for a button that does the same. */
+    var isCatchingUp by mutableStateOf(false)
+}
+
+private val NEAR_BOTTOM = 120.dp
+
+/** Whether less than [margin] pixels are hidden below. A reply can be many screens long, so items say little about that. */
+private fun LazyListLayoutInfo.isNearEnd(margin: Float): Boolean {
+    val last = visibleItemsInfo.lastOrNull() ?: return true
+    // What follows the last message is a pixel high
+    return last.index >= totalItemsCount - 2 && last.offset + last.size - (viewportEndOffset - afterContentPadding) <= margin
+}
+
 /**
  * Keeps the end of the chat in view while messages arrive, unless the user has scrolled away from it. A reply
  * that is being written is followed without animations: they would restart with every word.
  */
 @Composable
-private fun FollowTail(listState: LazyListState, isRunning: Boolean, isStreaming: Boolean) {
+private fun FollowTail(listState: LazyListState, tail: Tail, isRunning: Boolean, isStreaming: Boolean) {
     val running by rememberUpdatedState(isRunning)
     val streaming by rememberUpdatedState(isStreaming)
-    LaunchedEffect(listState) {
+    LaunchedEffect(listState, tail) {
         var follows = !listState.canScrollForward // A search may have ended somewhere else
+        var jumps = tail.jumps
         // Changes of the layout that are not caused by new messages, like an expanded table, must not scroll
         var settledCount = listState.layoutInfo.totalItemsCount
         var isSettled = true
-        snapshotFlow { listState.isScrollInProgress to listState.layoutInfo }.collect { (isScrolling, layout) ->
+        snapshotFlow { Triple(listState.isScrollInProgress, listState.layoutInfo, tail.jumps) }.collect { (isScrolling, layout, wanted) ->
             val last = layout.totalItemsCount - 1
-            if (isScrolling) {
+            if (wanted != jumps) {
+                jumps = wanted
+                follows = true // Also to the message itself, which the list may not have yet
+                isSettled = false
+            } else if (isScrolling) {
                 follows = false // Not by this function: it does not look at the list while it scrolls it
                 return@collect
             }
@@ -1295,11 +1326,14 @@ private fun FollowTail(listState: LazyListState, isRunning: Boolean, isStreaming
                 settledCount = layout.totalItemsCount
                 isSettled = !running
             } else if (follows && last >= 0 && !isSettled) {
+                tail.isCatchingUp = true
                 try {
                     if (streaming) listState.scrollToItem(last) else listState.animateScrollToItem(last)
                 } catch (_: CancellationException) {
                     currentCoroutineContext().ensureActive()
                     follows = false // The user took over
+                } finally {
+                    tail.isCatchingUp = false
                 }
             }
         }

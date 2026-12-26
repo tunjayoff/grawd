@@ -268,6 +268,19 @@ describe('file preview', () => {
     assert.equal((await browse(outside)).status, 403);
   });
 
+  test('a folder created in one of a session outside the home directory is reported as such', async (t) => {
+    const project = fs.realpathSync.native(fs.mkdtempSync(path.join(path.dirname(home), 'grawd-project-')));
+    t.after(() => fs.rmSync(project, { recursive: true, force: true }));
+    addConversation({ cwd: project });
+    const mkdir = (parentPath) => daemon.post('/api/fs/mkdir', { parentPath, name: 'new', gitInit: true });
+    const { status, body } = await mkdir(project);
+    const created = path.join(project, 'new');
+    assert.deepEqual([status, body.path, body.isGitRepo, body.listing?.current], [201, created, true, created], JSON.stringify(body));
+    assert.equal(body.listing.parent, project);
+    assert.equal((await mkdir(path.dirname(project))).body.code, 'outside_accessible_folders');
+    assert.equal(fs.existsSync(path.join(path.dirname(project), 'new')), false);
+  });
+
   test('does not follow symlinks out of the home directory or into credentials', async () => {
     fs.symlinkSync('/etc/hosts', path.join(home, 'escape.txt'));
     fs.mkdirSync(path.join(home, '.ssh'));

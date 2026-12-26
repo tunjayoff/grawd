@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.ComponentName
 import android.speech.RecognizerIntent
 import androidx.activity.ComponentActivity
+import androidx.activity.ComponentDialog
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.height
@@ -11,9 +12,12 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshots.Snapshot
@@ -43,6 +47,7 @@ import com.tunjayoff.grawd.data.ApiException
 import com.tunjayoff.grawd.data.AppLanguage
 import com.tunjayoff.grawd.data.ChatMatch
 import com.tunjayoff.grawd.data.ChatMatchesResponse
+import com.tunjayoff.grawd.data.GrawdRepository
 import com.tunjayoff.grawd.data.PairingConfig
 import com.tunjayoff.grawd.data.PendingQuestion
 import com.tunjayoff.grawd.data.PermissionOption
@@ -56,7 +61,10 @@ import com.tunjayoff.grawd.data.TerminalKeyReceipt
 import com.tunjayoff.grawd.data.TerminalPanel
 import com.tunjayoff.grawd.data.TerminalScreen
 import com.tunjayoff.grawd.data.ThemeMode
+import com.tunjayoff.grawd.data.ToolCallItem
 import com.tunjayoff.grawd.data.WorkspaceFile
+import com.tunjayoff.grawd.ui.components.ActivityInspectorSheet
+import com.tunjayoff.grawd.ui.components.BYPASS_MODE
 import com.tunjayoff.grawd.ui.components.ChatComposer
 import com.tunjayoff.grawd.ui.components.ChatDraft
 import com.tunjayoff.grawd.ui.components.MarkdownView
@@ -73,6 +81,7 @@ import com.tunjayoff.grawd.ui.components.StopRequest
 import com.tunjayoff.grawd.ui.components.StreamingMarkdownView
 import com.tunjayoff.grawd.ui.components.TerminalPanelBanner
 import com.tunjayoff.grawd.ui.components.TerminalScreenSheet
+import com.tunjayoff.grawd.ui.components.modeIcon
 import com.tunjayoff.grawd.ui.components.permissionDetails
 import com.tunjayoff.grawd.ui.components.speechIntent
 import com.tunjayoff.grawd.ui.theme.EnglishStrings
@@ -94,6 +103,7 @@ import org.junit.runner.RunWith
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowDialog
 import org.robolectric.shadows.ShadowToast
 
 @RunWith(AndroidJUnit4::class)
@@ -470,7 +480,8 @@ class CardsTest {
         val pairs = listOf(EnglishStrings, TurkishStrings).map {
             listOf(it.rename, it.renameSession, it.sessionName, it.renamedOnlyInGrawd, it.renameCommandHint, it.sessionActions, it.forkFromHere, it.forking,
                 it.forkSharesFolder, it.searchInChat, it.olderMatch, it.newerMatch, it.closeSearch, it.noMatches, it.searchUnsupported,
-                it.terminalProgramOpen, it.showTerminal, it.closePanel, it.terminalIsEmpty, it.stopAll, it.stopAllTitle, it.stopAllBody)
+                it.terminalProgramOpen, it.showTerminal, it.closePanel, it.terminalIsEmpty, it.stopAll, it.stopAllTitle, it.stopAllBody,
+                it.alwaysProceedNotice, it.olderSessionsNotListed)
         }
         assertTrue(pairs[0].zip(pairs[1]).none { (en, tr) -> en == tr })
         assertEquals("Bu ad yalnızca Grawd’da görünür", TurkishStrings.renamedOnlyInGrawd)
@@ -599,6 +610,51 @@ class CardsTest {
         val found = File("src/main/java/com/tunjayoff/grawd/ui").walk().filter { it.extension == "kt" }
             .flatMap { file -> file.readLines().filter(fixed::containsMatchIn).map { "${file.name}: ${it.trim()}" } }
         assertEquals(emptyList<String>(), found.toList())
+    }
+
+    @Test
+    fun `only skipping all permissions looks like a warning`() {
+        val modes = GrawdRepository.DEFAULT_MODES.map { it.id } + "something new"
+        assertEquals(listOf(BYPASS_MODE), modes.filter { modeIcon(it) == Icons.Rounded.WarningAmber })
+        // The buttons take the icon from there as well
+        val own = Regex("Icons\\.Rounded\\.(?:WarningAmber|Shield)")
+        val found = listOf("components/ChatComposer.kt", "screens/SessionsScreen.kt").filter { own.containsMatchIn(File("src/main/java/com/tunjayoff/grawd/ui/$it").readText()) }
+        assertEquals(emptyList<String>(), found)
+    }
+
+    @Test
+    fun `Back leads from the details of an activity to its overview, and from there out`() {
+        var dismissed by mutableIntStateOf(0)
+        val call = ToolCallItem(id = "1", name = "run_command", title = "npm test", kind = "execute")
+        val thoughts = mutableStateOf(listOf("a first thought"))
+        val calls = mutableStateOf(listOf(call))
+        compose.setContent {
+            GrawdTheme(themeMode = ThemeMode.DARK, language = AppLanguage.ENGLISH) {
+                if (dismissed == 0) ActivityInspectorSheet(calls.value, thoughts.value, onOpenFile = {}, onDismiss = { dismissed++ })
+            }
+        }
+        fun pressBack() {
+            compose.runOnIdle { (ShadowDialog.getLatestDialog() as ComponentDialog).onBackPressedDispatcher.onBackPressed() }
+            compose.waitForIdle()
+        }
+        val overview = compose.onNodeWithContentDescription(EnglishStrings.close)
+        for (row in listOf("npm test", "a first thought")) {
+            compose.onNodeWithText(row).performClick()
+            overview.assertDoesNotExist()
+            pressBack()
+            overview.assertExists()
+            assertEquals(row, 0, dismissed)
+        }
+        pressBack()
+        assertEquals(1, dismissed)
+
+        // Without a tool, the thoughts are all there is
+        calls.value = emptyList()
+        dismissed = 0
+        thoughts.value = listOf("nothing but a thought")
+        compose.onNodeWithText("nothing but a thought").assertExists()
+        pressBack()
+        assertEquals(1, dismissed)
     }
 
     @Test

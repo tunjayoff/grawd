@@ -50,14 +50,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowUpward
-import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Mic
-import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Stop
-import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -671,11 +668,6 @@ internal fun ChatComposer(
                 }
 
                 // Execution mode button
-                val modeIcon = when (modeId) {
-                    "bypass", "auto", "accept-edits" -> Icons.Rounded.WarningAmber
-                    "plan" -> Icons.Rounded.AutoAwesome
-                    else -> Icons.Rounded.Shield
-                }
                 val modeTint = when (modeId) {
                     "bypass" -> palette.amber
                     "auto", "accept-edits" -> palette.emerald
@@ -690,7 +682,7 @@ internal fun ChatComposer(
                         .clickable(onClick = onPickMode),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Icon(modeIcon, contentDescription = s.executionMode, tint = modeTint, modifier = Modifier.size(19.dp))
+                    Icon(modeIcon(modeId), contentDescription = s.executionMode, tint = modeTint, modifier = Modifier.size(19.dp))
                 }
 
                 // Model + Effort pill. It only gets what the buttons leave over, or a long name would push Send out

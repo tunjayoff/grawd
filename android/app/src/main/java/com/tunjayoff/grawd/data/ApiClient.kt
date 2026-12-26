@@ -67,6 +67,9 @@ private const val HTTP_PARTIAL_CONTENT = 206
 private const val HTTP_RANGE_NOT_SATISFIABLE = 416
 internal const val HTTP_SERVER_ERROR = 500
 private const val RETRY_DELAY_MS = 450L
+
+/** How many sessions the phone lists, besides older ones that are still active. */
+internal const val SESSION_LIST_LIMIT = 80
 private const val COPY_BLOCK_BYTES = 64 * 1024L
 
 class ApiClient {
@@ -215,14 +218,14 @@ class ApiClient {
         return get("/api/status$q")
     }
 
-    suspend fun listSessions(query: String = "", workspace: String = "", status: String = "", limit: Int = 80): List<SessionSummary> {
+    suspend fun listSessions(query: String = "", workspace: String = "", status: String = "", limit: Int = SESSION_LIST_LIMIT): SessionsListResponse {
         val params = buildList {
             add("limit=$limit")
             if (query.isNotBlank()) add("q=${encode(query)}")
             if (workspace.isNotBlank()) add("workspace=${encode(workspace)}")
             if (status.isNotBlank()) add("status=${encode(status)}")
         }.joinToString("&")
-        return get<SessionsListResponse>("/api/sessions?$params").sessions
+        return get("/api/sessions?$params")
     }
 
     suspend fun getSession(sessionId: String): SessionDetailResponse =

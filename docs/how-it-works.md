@@ -41,7 +41,7 @@ The phone shows all of this as the records have it. It would show the wrong call
 
 In a notification, *Allow* asks you to unlock the phone first, and it is missing when the command is too long to be read there.
 
-*Default* mode asks "per your permission settings": if `toolPermission` in `~/.gemini/antigravity-cli/settings.json` is `always-proceed`, `agy` runs commands without asking in every mode, and no approval reaches the phone. Set it to `request-review` to approve from the phone.
+*Default* mode asks "per your permission settings": if `toolPermission` in `~/.gemini/antigravity-cli/settings.json` is `always-proceed`, `agy` runs commands without asking in every mode, and no approval reaches the phone. Set it to `request-review` to approve from the phone. While `always-proceed` is set, the phone says so above the list of modes.
 
 ## Model and mode
 
@@ -51,6 +51,14 @@ Both can be changed from the message box. In a terminal, the bridge does what yo
 - Skipping all permissions is decided when `agy` starts. To switch it on or off, open the session again in the terminal.
 
 Unsent text in the terminal's input box is left alone; the model can be changed once it is gone. While the list of agents (`Alt+[`, `agy` 1.6) is open beside the chat, the phone types nothing. Terminal tabs opened before an update of Grawd have to be opened again.
+
+Outside of a terminal, the daemon remembers the mode you have chosen for a session in `~/.config/grawd/modes.json`. An idle `agy acp` is closed after 15 minutes; the session keeps its mode when it is opened again, and stays among the active ones until you archive it. A fork starts in the mode of the session it came from, except that skipping all permissions is never passed on.
+
+## Sending while the terminal has unsent text
+
+What the phone types is added to what is in the input box, and `Enter` would send both as one message. So the daemon looks at the box first. If it has text in it, nothing is typed, and the message returns to the phone. That can be text you have typed on the PC, or the message that `agy` puts there after a `/rewind`. The same goes for the shell mode (`!`), and for taking a message out of the queue, for which `agy` would replace the text in the box. The hints that `agy` writes into the empty box after `Shift+Tab` do not count.
+
+The daemon reads this from the screen as `agy` 1.5.32 draws it, so it needs a tab that was opened with bridge protocol 3 or newer.
 
 ## Mentioning files
 
@@ -109,6 +117,10 @@ Grawd never writes to `agy`'s own files.
 The daemon uses `session/fork` of `agy acp`. The place to fork at goes into a field that `agy` does not document and would silently ignore if it changed, which would copy the whole session. So the daemon counts the steps of the new session, and deletes it again if they are not the expected ones.
 
 A fork's transcript only begins with its first new message. The phone gets the messages before from the transcript of the session it came from, as that was at the time of the fork. If that session has been deleted, they are missing.
+
+## Deleting a session
+
+`agy conversations clean` deletes a session and its subagents, but leaves their files in `~/.gemini/antigravity-cli/brain/` behind: transcripts, artifacts, uploaded images and logs. The daemon therefore deletes those folders as well, once `agy` has confirmed the deletion. This cannot be undone. Only sessions that are deleted on the phone are treated like this.
 
 ## Searching in a chat
 

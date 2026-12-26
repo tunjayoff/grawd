@@ -27,6 +27,10 @@ if (args[0] === 'models') {
   console.log(behavior().version ?? '1.5.32');
 } else if (args[0] === 'conversations') {
   log({ event: 'conversations', args });
+  if (behavior().clean) {
+    console.error(behavior().clean);
+    process.exit(1);
+  }
   for (const suffix of ['', '-wal', '-shm']) fs.rmSync(path.join(conversationsDir, `${args.at(-1)}.db${suffix}`), { force: true });
 } else if (args[0] === 'acp') {
   serveAcp();

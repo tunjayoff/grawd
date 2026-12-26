@@ -227,17 +227,11 @@ function* iterateRows(sql, params) {
   }
 }
 
-export function listConversations(
-  { query = '', workspace = '', status = '', limit = 60, offset = 0 } = {},
-  liveMap = null,
-  terminalMap = null,
-  unarchivedSet = null,
-  pendingQuestionSet = null,
-  pendingApprovalSet = null,
-) {
-  const safeLimit = Math.min(Math.max(Number(limit) || 60, 1), 200);
-  const safeOffset = Math.max(Number(offset) || 0, 0);
+const pageLimit = (limit) => Math.min(Math.max(Number(limit) || 60, 1), 200);
+const pageStart = (offset) => Math.max(Number(offset) || 0, 0);
 
+/** All conversations that fit the filters, newest first. */
+function* iterateConversations({ query = '', workspace = '', status = '' }, ...known) {
   // Filters depend on live state and decoded paths, so they run here before the page is cut
   const matches = (item) => {
     if (workspace && item.cwd !== workspace && item.workspaceName !== workspace) return false;
@@ -246,19 +240,33 @@ export function listConversations(
     return true;
   };
 
-  const items = [];
-  let skipped = 0;
   for (const row of iterateConversationRows(query)) {
-    const item = formatSessionRow(row, liveMap, terminalMap, unarchivedSet, pendingQuestionSet, pendingApprovalSet);
-    if (!matches(item)) continue;
-    if (skipped < safeOffset) {
-      skipped++;
-      continue;
-    }
-    items.push(item);
-    if (items.length === safeLimit) break;
+    const item = formatSessionRow(row, ...known);
+    if (matches(item)) yield item;
   }
-  return items;
+}
+
+/** `known` is what the daemon knows beyond agy's database; see `formatSessionRow` for the order. */
+export function listConversations({ limit, offset, ...filters } = {}, ...known) {
+  return iterateConversations(filters, ...known).drop(pageStart(offset)).take(pageLimit(limit)).toArray();
+}
+
+/**
+ * One page of the sessions, with how many there are in all. The first page also has the active ones that are too old
+ * for it: they are waiting for somebody, and nothing else would show them.
+ */
+export function listSessionPage({ limit, offset, ...filters } = {}, ...known) {
+  const first = pageStart(offset);
+  const end = first + pageLimit(limit);
+  const sessions = [];
+  const counts = { all: 0, active: 0 };
+  for (const item of iterateConversations(filters, ...known)) {
+    const isOnPage = counts.all >= first && counts.all < end;
+    counts.all++;
+    if (item.isActive) counts.active++;
+    if (isOnPage || (first === 0 && item.isActive)) sessions.push(item);
+  }
+  return { sessions, counts };
 }
 
 const META_SQL = `
@@ -661,6 +669,20 @@ export function listSubagents(parentConversationId, liveMap = null) {
       killed: Boolean(row.killed),
     };
   });
+}
+
+const DESCENDANTS_SQL = `
+  WITH RECURSIVE descendants(id) AS (
+    SELECT conversation_id FROM conversation_summaries WHERE parent_conversation_id = ?
+    UNION
+    SELECT conversation_id FROM conversation_summaries JOIN descendants ON parent_conversation_id = descendants.id
+  )
+  SELECT id FROM descendants
+`;
+
+/** The ids of all subagents of a conversation, and of theirs. */
+export function listDescendants(conversationId) {
+  return (conversationDb.all(DESCENDANTS_SQL, [conversationId], DB_BUSY_TIMEOUT_MS) || []).map((row) => row.id);
 }
 
 const OWNER_SQL = 'SELECT parent_conversation_id FROM conversation_summaries WHERE conversation_id = ?';
@@ -1592,10 +1614,12 @@ export function extractLiveActivity(messages, isRunning) {
   return 'Thinking...';
 }
 
+/** `alwaysProceed`: agy asks for no approval at all, whatever the mode of a session is. */
 export function readAgyDefaultSettings() {
   const settingsPath = path.join(path.dirname(AGY_DB_PATH), 'settings.json');
+  const unknown = { defaultMode: 'default', defaultModel: '', alwaysProceed: false };
   try {
-    if (!fs.existsSync(settingsPath)) return { defaultMode: 'default', defaultModel: '' };
+    if (!fs.existsSync(settingsPath)) return unknown;
     const data = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
     const perm = data.toolPermission || '';
     const defaultMode = perm === 'always-proceed'
@@ -1606,9 +1630,10 @@ export function readAgyDefaultSettings() {
     return {
       defaultMode,
       defaultModel: typeof data.model === 'string' ? data.model : '',
+      alwaysProceed: perm === 'always-proceed',
     };
   } catch {
-    return { defaultMode: 'default', defaultModel: '' };
+    return unknown;
   }
 }
 

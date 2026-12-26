@@ -4,6 +4,12 @@ import android.app.Application
 import android.content.ClipboardManager
 import android.content.ComponentName
 import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedDispatcher
+import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
@@ -11,6 +17,7 @@ import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.assertIsNotDisplayed
 import androidx.compose.ui.test.assertIsNotFocused
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.assertTextEquals
@@ -30,11 +37,14 @@ import androidx.compose.ui.test.onLast
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToIndex
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeDown
+import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.tunjayoff.grawd.FakeKeystore
@@ -145,6 +155,91 @@ class ScreensTest {
         compose.onNodeWithText("message 42").assertDoesNotExist()
         compose.onNodeWithContentDescription("Scroll to bottom").performClick()
         waitForText("message 42")
+    }
+
+    private val toBottom get() = compose.onAllNodesWithContentDescription(EnglishStrings.scrollToBottom).fetchSemanticsNodes().isNotEmpty()
+
+    @Test
+    fun `a sent message is shown, however far up the chat was`() {
+        workstation.reply("POST /api/sessions/$SESSION/prompt", """{"ok":true}""")
+        showChat(messages = 80)
+        waitForText("message 80")
+        val list = compose.onNode(hasScrollToIndexAction())
+        list.performScrollToIndex(0)
+        compose.onNodeWithText("message 1").assertIsDisplayed()
+        compose.onNode(hasSetTextAction()).performTextInput("just sent")
+        compose.onNodeWithText("message 80").assertDoesNotExist()
+        compose.mainClock.autoAdvance = false // The spinners of a running turn never come to rest
+        compose.onNodeWithContentDescription("Send").performClick()
+        val shown = hasText("just sent") and hasSetTextAction().not()
+        eventuallyTrue("the message on screen") {
+            compose.mainClock.advanceTimeByFrame()
+            runCatching { compose.onNode(shown).assertIsDisplayed() }.isSuccess
+        }
+        eventuallyTrue("the answer") { repo.activeChat.value!!.isRunning && workstation.count("POST /api/sessions/$SESSION/prompt") == 1 }
+        compose.mainClock.advanceTimeBy(1_000)
+        assertFalse("nothing is left below", toBottom)
+    }
+
+    @Test
+    fun `the way to the bottom is offered within a single long reply`() {
+        val long = (1..120).joinToString("\\n\\n") { "paragraph $it" }
+        showMessages(message(1), """{"id":"2","role":"assistant","text":"$long"}""")
+        waitForText("paragraph 120")
+        compose.waitForIdle()
+        assertFalse("at the end", toBottom)
+        val list = compose.onNode(hasScrollToIndexAction())
+        fun scrollUp(dp: Int) = list.performTouchInput {
+            down(center)
+            moveBy(Offset(0f, viewConfiguration.touchSlop + dp.dp.toPx()))
+            advanceEventTime(500) // So that it does not go on by itself
+            up()
+        }
+        scrollUp(40)
+        compose.waitForIdle()
+        assertFalse("a few lines are not worth a button", toBottom)
+        repeat(3) { scrollUp(250) }
+        compose.waitForIdle()
+        compose.onNodeWithText("paragraph 120").assertIsNotDisplayed()
+        assertTrue("a screen further up", toBottom)
+        compose.onNodeWithContentDescription(EnglishStrings.scrollToBottom).performClick()
+        compose.waitForIdle()
+        compose.onNodeWithText("paragraph 120").assertIsDisplayed()
+        assertFalse(toBottom)
+    }
+
+    @Test
+    fun `a message the terminal has no room for because of unsent text goes back to the composer`() {
+        workstation.reply(
+            "POST /api/sessions/$SESSION/prompt",
+            """{"error":"There is unsent text in the input box of the terminal. Send or clear it there first.","code":"terminal_draft"}""",
+            status = 409,
+        )
+        showChat(messages = 2)
+        waitForText("message 2")
+        compose.onNode(hasSetTextAction()).performTextInput("from the phone")
+        compose.onNodeWithContentDescription("Send").performClick()
+        waitForText("There is unsent text in the input box of the terminal. Send or clear it there first.")
+        compose.onNode(hasSetTextAction()).assertTextEquals("from the phone")
+        assertEquals(listOf("message 1", "message 2"), repo.activeChat.value!!.messages.map { it.text })
+        assertFalse(repo.activeChat.value!!.isRunning)
+    }
+
+    @Test
+    fun `the modes of a chat say so when agy asks for no approval at all`() {
+        workstation.reply("GET /api/status", """{"ok":true,"endpoints":{"ordered":[]}}""")
+        showChat(messages = 1)
+        waitForText("message 1")
+        openSheet("/mode")
+        waitForText(EnglishStrings.executionMode)
+        compose.onNodeWithText(EnglishStrings.alwaysProceedNotice).assertDoesNotExist() // Nor with an older workstation
+        compose.onNode(SemanticsMatcher.keyIsDefined(SemanticsActions.Dismiss)).performSemanticsAction(SemanticsActions.Dismiss)
+        compose.waitUntil(30_000) { compose.onAllNodesWithText(EnglishStrings.executionMode).fetchSemanticsNodes().isEmpty() }
+
+        // Changed on the PC since the phone has connected
+        workstation.reply("GET /api/status", """{"ok":true,"endpoints":{"ordered":[]},"alwaysProceed":true}""")
+        openSheet("/mode")
+        awaitLoaded(EnglishStrings.alwaysProceedNotice)
     }
 
     @Test
@@ -795,16 +890,20 @@ class ScreensTest {
         compose.onNode(pointedOut and (hasText(text) or hasAnyDescendant(hasText(text)))).assertExists()
     }
 
-    private fun showList(capabilities: String): MutableList<String> {
+    private var isHomeVisible by mutableStateOf(true)
+    private lateinit var backDispatcher: OnBackPressedDispatcher
+
+    private fun showList(capabilities: String, sessions: String = """{"sessions":[{"id":"$SESSION","title":"Main","isActive":true}]}"""): MutableList<String> {
         workstation.reply("GET /api/status", """{"ok":true,"machineName":"test pc","endpoints":{"ordered":[]}$capabilities}""")
-        workstation.reply("GET /api/sessions", """{"sessions":[{"id":"$SESSION","title":"Main","isActive":true}]}""")
-        repo.settings.setShowGrawd(false) // It never stops moving
+        workstation.reply("GET /api/sessions", sessions)
+        repo.settings.setShowGrawd(false) // It has things of its own to do
         repo.connect()
         eventuallyTrue("list") { repo.sessions.value.isNotEmpty() && repo.connectionState.value is ConnectionState.Connected }
         val opened = mutableListOf<String>()
         compose.setContent {
             GrawdTheme(themeMode = ThemeMode.DARK, language = AppLanguage.ENGLISH) {
-                SessionsScreen(repo, onOpenSession = { opened += it.id }, onOpenCreatedSession = {}, onOpenSettings = {})
+                backDispatcher = LocalOnBackPressedDispatcherOwner.current!!.onBackPressedDispatcher
+                SessionsScreen(repo, isVisible = isHomeVisible, onOpenSession = { opened += it.id }, onOpenCreatedSession = {}, onOpenSettings = {})
             }
         }
         waitForText("Main")
@@ -833,6 +932,97 @@ class ScreensTest {
         compose.onNodeWithText(EnglishStrings.delete).performClick()
         eventuallyTrue("deletion") { workstation.count("DELETE /api/sessions/$SESSION") == 1 }
         assertEquals(emptyList<String>(), opened)
+    }
+
+    @Test
+    fun `Back closes the search instead of the app, but only where the search can be seen`() {
+        showList("")
+        assertFalse("without a search, Back leaves", compose.runOnIdle { backDispatcher.hasEnabledCallbacks() })
+        compose.onNodeWithContentDescription(EnglishStrings.searchSessions).performClick()
+        val field = hasSetTextAction() and hasAnySibling(hasText(EnglishStrings.searchPlaceholder))
+        compose.onNode(field).performTextInput("main")
+        waitForText(EnglishStrings.resultsCount("1"))
+        compose.waitUntil(30_000) { workstation.requests.any { it.requestUrl?.queryParameter("q") == "main" } }
+
+        isHomeVisible = false // Behind a chat, which has a Back of its own
+        assertFalse(compose.runOnIdle { backDispatcher.hasEnabledCallbacks() })
+        isHomeVisible = true
+        compose.runOnIdle { backDispatcher.onBackPressed() }
+        awaitShown(EnglishStrings.resultsCount("1"), false)
+        waitForText(EnglishStrings.activeSessions)
+        assertFalse(compose.runOnIdle { backDispatcher.hasEnabledCallbacks() })
+        compose.waitUntil(30_000) { workstation.requests.last { it.path.orEmpty().startsWith("/api/sessions?") }.requestUrl!!.queryParameter("q") == null }
+        compose.onNodeWithContentDescription(EnglishStrings.searchSessions).performClick()
+        compose.onNodeWithText(EnglishStrings.searchPlaceholder).assertExists()
+    }
+
+    private fun sessions(count: Int, counts: String = "") =
+        (1..count).joinToString(",", """{"sessions":[""", "]$counts}") { """{"id":"$it","title":"${if (it == 1) "Main" else "s$it"}","isActive":${it == 1}}""" }
+
+    private fun choose(filter: String) {
+        compose.onNodeWithContentDescription(EnglishStrings.viewOptions).performClick()
+        compose.onNodeWithText(filter).performClick()
+    }
+
+    @Test
+    fun `the number of sessions is that of the workstation, not of the list`() {
+        showList("", sessions(80, ""","counts":{"all":214,"active":1}"""))
+        compose.onNodeWithText("213").assertIsDisplayed()
+        choose(EnglishStrings.allSessionsFilter)
+        compose.onNodeWithText("All sessions (214)").assertIsDisplayed()
+        choose(EnglishStrings.archivedFilter)
+        compose.onNodeWithText("Archived sessions (213)").assertIsDisplayed()
+        compose.onNode(hasScrollToIndexAction()).performScrollToNode(hasText(EnglishStrings.olderSessionsNotListed))
+
+        // A new session pushes one out of the list, and still adds to the number
+        workstation.reply("GET /api/sessions", sessions(80, ""","counts":{"all":215,"active":2}"""))
+        repo.refreshSessions()
+        eventuallyTrue("counts") { repo.sessionCounts.value?.all == 215 }
+        choose(EnglishStrings.allSessionsFilter)
+        compose.onNode(hasScrollToIndexAction()).performScrollToIndex(0)
+        waitForText("All sessions (215)")
+
+        workstation.reply("DELETE /api/sessions/80", """{"ok":true}""")
+        workstation.handle("GET /api/sessions") { workstation.json(500, "{}") }
+        repo.deleteSession("80")
+        waitForText("All sessions (214)")
+    }
+
+    @Test
+    fun `an older workstation leaves open how many sessions there are`() {
+        showList("", sessions(80))
+        compose.onNodeWithText("79+").assertIsDisplayed()
+        choose(EnglishStrings.allSessionsFilter)
+        compose.onNodeWithText("All sessions (80+)").assertIsDisplayed()
+        workstation.reply("GET /api/sessions", sessions(12))
+        repo.refreshSessions()
+        waitForText("All sessions (12)")
+        compose.onNodeWithText(EnglishStrings.olderSessionsNotListed).assertDoesNotExist()
+    }
+
+    @Test
+    fun `folders used since the phone has connected are offered`() {
+        fun folders(vararg names: String) = workstation.reply(
+            "GET /api/workspaces", """{"workspaces":[${names.joinToString(",") { """{"path":"/w/$it","name":"$it"}""" }}]}""",
+        )
+        folders("old")
+        showList("")
+        eventuallyTrue("folders") { repo.workspaces.value.size == 1 }
+        folders("fresh", "old")
+        compose.onNodeWithContentDescription(EnglishStrings.workspaceAndOptions).performClick()
+        waitForText("fresh")
+        compose.onNode(SemanticsMatcher.keyIsDefined(SemanticsActions.Dismiss)).performSemanticsAction(SemanticsActions.Dismiss)
+        compose.waitUntil(30_000) { compose.onAllNodesWithText("fresh").fetchSemanticsNodes().isEmpty() }
+
+        folders("pulled", "old")
+        compose.onNode(hasScrollToIndexAction()).performTouchInput { swipeDown() }
+        compose.waitUntil(30_000) { repo.workspaces.value.firstOrNull()?.name == "pulled" }
+
+        folders("newest", "old")
+        compose.onNode(hasSetTextAction()).performTextInput("hi")
+        compose.onNode(hasText("old") and hasClickAction()).performClick() // The folder, above the message box
+        waitForText(EnglishStrings.chooseFolder)
+        waitForText("newest")
     }
 
     @Test

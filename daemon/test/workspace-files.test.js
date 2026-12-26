@@ -136,6 +136,10 @@ describe('names', () => {
     assert.deepEqual(await search(dir, 'src/'), ['src/a/', 'src/zeta.js', 'src/a/deep.js', 'lib/src/', 'lib/src/alpha.js']);
     assert.deepEqual((await search(dir, 'src/z'))[0], 'src/zeta.js');
     assert.deepEqual((await search(dir, './src/z'))[0], 'src/zeta.js');
+    // A file is still there once its path is complete; only a folder gives way to what is in it
+    assert.deepEqual(await search(dir, 'src/zeta.js'), ['src/zeta.js']);
+    assert.deepEqual(await search(dir, 'SRC/A/deep.js'), ['src/a/deep.js']);
+    assert.deepEqual(await search(dir, 'src/a/'), ['src/a/deep.js']);
   });
 
   test('match whatever their Unicode form, accents and Turkish case', async () => {

@@ -323,7 +323,7 @@ data class AppStrings(
             "agent_exited" -> "agy beklenmedik şekilde kapandı. Mesajı tekrar göndermeyi dene."
             "agent_signed_out" -> "agy'de oturum kapalı. Bilgisayarda agy'yi çalıştırıp giriş yap."
             "agent_not_started" -> "agy başlatılamadı. Bilgisayarda kurulu ve erişilebilir olduğunu kontrol et."
-            "outside_accessible_folders" -> "Bu dosya, ev dizininin ve oturumlarının klasörlerinin dışında."
+            "outside_accessible_folders" -> "Burası ev dizininin ve oturumlarının klasörlerinin dışında."
             "file_is_secret" -> "Bu dosyada giriş bilgileri var; önizlenemez."
             "database_busy" -> "Antigravity veritabanı şu an meşgul, tekrar dene."
             "title_empty" -> "Oturumun bir adı olmalı."
@@ -398,6 +398,16 @@ data class AppStrings(
             "Bu oturumun çalışan turu, arka plan görevleri ve alt ajanları durur."
         } else {
             "Stops the current turn, background tasks, and subagents of this session."
+        }
+    val olderSessionsNotListed: String
+        get() = if (isTurkish) "Daha eski oturumlar burada listelenmiyor. Arayarak bulabilirsin." else "Older sessions are not listed here. Search to find them."
+
+    /** For agy's setting `toolPermission: always-proceed`. */
+    val alwaysProceedNotice: String
+        get() = if (isTurkish) {
+            "PC'deki agy ayarın \"always-proceed\": hangi modu seçersen seç, komutlar ve dosya değişiklikleri sana sorulmadan yapılır."
+        } else {
+            "agy on your PC is set to \"always-proceed\": whichever mode you choose, commands and file edits run without asking you."
         }
     val searchUnsupported: String get() = if (isTurkish) "Sohbetlerde aramak için PC'deki Grawd'ı güncelle." else "Update Grawd on the PC to search in chats."
 
@@ -502,13 +512,13 @@ data class AppStrings(
     fun showAllRows(count: Int): String =
         if (isTurkish) "Tümünü göster ($count satır)" else "Show all ($count rows)"
 
-    fun resultsCount(count: Int): String =
+    fun resultsCount(count: String): String =
         if (isTurkish) "Sonuçlar ($count)" else "Results ($count)"
 
-    fun archivedCount(count: Int): String =
+    fun archivedCount(count: String): String =
         if (isTurkish) "Arşivlenenler ($count)" else "Archived sessions ($count)"
 
-    fun allSessionsCount(count: Int): String =
+    fun allSessionsCount(count: String): String =
         if (isTurkish) "Tüm oturumlar ($count)" else "All sessions ($count)"
 
     fun groupedByBadge(label: String): String = when {

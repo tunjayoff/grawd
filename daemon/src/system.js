@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { BoundedMap } from './bounded-map.js';
+import { AGY_BRAIN_DIR } from './config.js';
 import { HttpError } from './errors.js';
 import {
   fileUriToPath, isInsideDirectory, isValidFolderName, isWindows, resolveAgyBinary,
@@ -204,9 +205,21 @@ export function warmSystemCaches() {
   getAgyVersion(true);
 }
 
-export async function deleteConversation(conversationId) {
+/** Takes away what agy keeps in its folder "brain": the transcripts, artifacts, uploaded images and logs of a conversation. */
+async function removeBrain(conversationId) {
+  const target = path.join(AGY_BRAIN_DIR, conversationId);
+  if (!isConversationId(conversationId) || !isInsideDirectory(AGY_BRAIN_DIR, target)) return;
+  await fs.promises.rm(target, { recursive: true, force: true, maxRetries: 3 });
+}
+
+/**
+ * Deletes a conversation for good. agy deletes its subagents along with it, but of all of them it leaves the files in
+ * "brain" behind, so `subagentIds` has to be asked for beforehand.
+ */
+export async function deleteConversation(conversationId, subagentIds = []) {
   if (!isConversationId(conversationId)) throw new HttpError(400, 'Invalid conversation ID');
   await execFileAsync(resolveAgyBinary(), ['conversations', 'clean', '--yes', conversationId], { timeout: 20_000 });
+  for (const id of [conversationId, ...subagentIds]) await removeBrain(id);
 }
 
 const GIT_TIMEOUT_MS = 8000;
@@ -469,7 +482,7 @@ export async function createDirectory(parentPath, rawName, { gitInit = false, se
     path: target,
     name,
     isGitRepo,
-    listing: browseDirectories(target),
+    listing: browseDirectories(target, sessionFolders),
   };
 }
 

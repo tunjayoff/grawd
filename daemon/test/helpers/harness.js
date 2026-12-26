@@ -167,6 +167,7 @@ export async function openFakeTerminal(conversationId, {
   const server = net.createServer((conn) => {
     let buf = '';
     conn.setEncoding('utf8');
+    conn.on('error', () => {}); // The daemon does not wait for a slow answer, and on a busy PC every answer can be slow
     conn.on('data', (chunk) => {
       buf += chunk;
       if (!buf.includes('\n')) return;

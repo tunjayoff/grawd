@@ -87,6 +87,12 @@ private enum class GrawdBehavior {
     PEEK_EDGE,
 }
 
+/**
+ * How many things Grawd does before it falls asleep again. Every animation has the whole screen drawn at up to 120 Hz, which
+ * costs more than half a CPU core, so it only plays when somebody has just come here or has tapped it.
+ */
+private const val ACTIONS_UNTIL_REST = 3
+
 internal val THOUGHT_SYMBOLS = listOf("</>", "{ }", "?", "♪", "✦", "~")
 
 @Composable
@@ -125,6 +131,9 @@ fun GrawdPlayground(
     var isAhaMoment by remember { mutableStateOf(false) }
     var showSparkle by remember { mutableStateOf(false) }
     var tapNonce by remember { mutableIntStateOf(0) }
+    // Fast asleep, with no clock running: nothing is drawn but a look around now and then
+    var isResting by remember { mutableStateOf(false) }
+    var isPeeking by remember { mutableStateOf(false) }
 
     val posFraction = remember { Animatable(Random.nextFloat() * 0.56f + 0.22f) }
     val hopDp = remember { Animatable(0f) }
@@ -132,9 +141,9 @@ fun GrawdPlayground(
     val squashY = remember { Animatable(1f) }
     val tiltDeg = remember { Animatable(0f) }
 
-    // Smooth continuous clocks — paused cleanly when Home is covered, read inside layout/draw lambdas (zero 120Hz recomposition!)
+    // Smooth continuous clocks — paused cleanly while Grawd rests or Home is covered, read inside layout/draw lambdas (zero 120Hz recomposition!)
     val infinite = rememberInfiniteTransition(label = "grawdClocks")
-    val breatheState = if (isActive) {
+    val breatheState = if (isActive && !isResting) {
         infinite.animateFloat(
             initialValue = 0f,
             targetValue = 1f,
@@ -150,14 +159,14 @@ fun GrawdPlayground(
             label = "cloudBob",
         )
     } else remember { mutableStateOf(0f) }
-    val sleepZState = if (isActive && behavior == GrawdBehavior.SLEEPING) {
+    val sleepZState = if (isActive && behavior == GrawdBehavior.SLEEPING && !isResting) {
         infinite.animateFloat(
             initialValue = 0f,
             targetValue = 1f,
             animationSpec = infiniteRepeatable(tween(2200, easing = LinearEasing), RepeatMode.Restart),
             label = "sleepZ",
         )
-    } else remember { mutableStateOf(0f) }
+    } else remember { mutableStateOf(0.5f) } // The "zZ" stands still where it is seen best
     val dustState = if (isActive && behavior == GrawdBehavior.SCAMPER) {
         infinite.animateFloat(
             initialValue = 0f,
@@ -168,8 +177,8 @@ fun GrawdPlayground(
     } else remember { mutableStateOf(0f) }
 
     // Natural random single & double blinking while awake
-    LaunchedEffect(isActive) {
-        if (!isActive) return@LaunchedEffect
+    LaunchedEffect(isActive, isResting) {
+        if (!isActive || isResting) return@LaunchedEffect
         while (true) {
             delay(Random.nextLong(2100L, 5800L))
             if (behavior != GrawdBehavior.SLEEPING && behavior != GrawdBehavior.HOP_PLAY) {
@@ -200,6 +209,8 @@ fun GrawdPlayground(
 
     // Organic, non-repetitive autonomous life engine — strictly structured concurrency (zero racing Animatable cancellations!)
     LaunchedEffect(isActive, tapNonce) {
+        isResting = false
+        isPeeking = false
         if (!isActive) return@LaunchedEffect
         val recent = ArrayDeque<GrawdBehavior>()
         if (tapNonce > 0) {
@@ -260,13 +271,12 @@ fun GrawdPlayground(
             resetPosture()
         }
 
-        while (true) {
+        repeat(ACTIONS_UNTIL_REST) {
             val weights = linkedMapOf(
                 GrawdBehavior.STROLL to 25,
                 GrawdBehavior.SCAMPER to 15,
                 GrawdBehavior.IDLE_LOOK to 18,
                 GrawdBehavior.THINKING to (if (hasRunningSession) 24 else 15),
-                GrawdBehavior.SLEEPING to (if (hasRunningSession) 7 else 13),
                 GrawdBehavior.HOP_PLAY to 13,
                 GrawdBehavior.STRETCH to 11,
                 GrawdBehavior.PEEK_EDGE to 11,
@@ -275,11 +285,6 @@ fun GrawdPlayground(
             recent.forEachIndexed { i, b ->
                 val factor = if (i == recent.lastIndex) 0.06f else 0.32f
                 weights[b] = ((weights[b] ?: 0) * factor).roundToInt().coerceAtLeast(1)
-            }
-            if (recent.lastOrNull() == GrawdBehavior.SLEEPING) {
-                weights[GrawdBehavior.STRETCH] = 32
-                weights[GrawdBehavior.STROLL] = 24
-                weights[GrawdBehavior.SLEEPING] = 0
             }
 
             val total = weights.values.sum().coerceAtLeast(1)
@@ -376,14 +381,7 @@ fun GrawdPlayground(
                     tiltDeg.animateTo(0f, tween(220))
                 }
 
-                GrawdBehavior.SLEEPING -> {
-                    coroutineScope {
-                        launch { squashX.animateTo(1.14f, tween(420)) }
-                        launch { squashY.animateTo(0.76f, tween(420)) }
-                        launch { tiltDeg.animateTo(if (facingRight) 4.5f else -4.5f, tween(420)) }
-                    }
-                    delay(Random.nextLong(4000L, 7200L))
-                }
+                GrawdBehavior.SLEEPING -> Unit // Not picked: it is what everything else ends in
 
                 GrawdBehavior.HOP_PLAY -> {
                     val hops = Random.nextInt(1, 4)
@@ -431,11 +429,29 @@ fun GrawdPlayground(
                 }
             }
         }
+
+        // Dozes off, breathing for a moment, and then lies still
+        isAhaMoment = false
+        resetPosture()
+        behavior = GrawdBehavior.SLEEPING
+        coroutineScope {
+            launch { squashX.animateTo(1.14f, tween(420)) }
+            launch { squashY.animateTo(0.76f, tween(420)) }
+            launch { tiltDeg.animateTo(if (facingRight) 4.5f else -4.5f, tween(420)) }
+        }
+        delay(2200L)
+        isResting = true
+        while (true) {
+            delay(Random.nextLong(12_000L, 25_000L))
+            isPeeking = true
+            delay(700L)
+            isPeeking = false
+        }
     }
 
     val isStretchedUp by remember { derivedStateOf { squashY.value > 1.05f } }
     val spriteRes = when {
-        behavior == GrawdBehavior.SLEEPING -> R.drawable.mascot_grawd_sleep
+        behavior == GrawdBehavior.SLEEPING -> if (isPeeking) R.drawable.mascot_grawd else R.drawable.mascot_grawd_sleep
         behavior == GrawdBehavior.HOP_PLAY || showSparkle || isAhaMoment -> R.drawable.mascot_grawd_happy
         behavior == GrawdBehavior.STRETCH && isStretchedUp -> R.drawable.mascot_grawd_happy
         isBlinking -> R.drawable.mascot_grawd_blink

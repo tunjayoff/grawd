@@ -11,6 +11,7 @@ import { HttpError, isDatabaseBusy, toHttpError } from './errors.js';
 import { sendFile } from './file-response.js';
 import { isConversationId } from './ids.js';
 import { sendJson } from './json-response.js';
+import { SessionModes } from './session-modes.js';
 import { SessionRevisions } from './session-revisions.js';
 import {
   closeConversationDb,
@@ -28,9 +29,11 @@ import {
   isDatabaseReadable,
   listBackgroundTasks,
   listConversations,
+  listDescendants,
   listRecentWorkspaces,
   listSessionFolders,
   listSessionArtifacts,
+  listSessionPage,
   listSubagents,
   plainMentions,
   readAgyDefaultSettings,
@@ -64,7 +67,7 @@ import { TerminalBridge, detectModeFromCmdline } from './terminal-bridge.js';
 import { TerminalApprovals } from './terminal-approvals.js';
 import { configureTerminal, renameInTerminal } from './terminal-config.js';
 import { answerTerminalQuestion } from './terminal-question.js';
-import { isOrchestrator, readStatusRow, readSubagentApproval, readTerminalState, readTerminalView } from './terminal-screen.js';
+import { hasDraft, isOrchestrator, readStatusRow, readSubagentApproval, readTerminalState, readTerminalView } from './terminal-screen.js';
 import { notRunning, stopAgentInTerminal, stopTaskInTerminal, unconfirmed } from './terminal-tasks.js';
 import { LocalTitles, cleanTitle } from './titles.js';
 import { searchTranscript } from './transcript-search.js';
@@ -81,6 +84,7 @@ const TURN_START_MS = 5000; // Until agy's database says so, a prompt that was j
 const UNKNOWN_SETTLES_MS = 1500;
 const REDRAW_POLL_MS = 100;
 const REDRAW_POLLS = 6;
+const DRAFT_SETTLES_MS = 1000; // What was just sent stays in the input box until the terminal is drawn again
 const STOP_PATIENCE_MS = 5000;
 const STOP_POLL_MS = 100;
 /** The bridge protocol that types a key only while the cursor of a list is where it was seen. */
@@ -155,6 +159,11 @@ const INJECTION_ERRORS = {
     409,
     'A panel or another program is open in the terminal and would receive the text. Close it on the PC first.',
     { code: 'terminal_panel_open' },
+  ],
+  draft: [
+    409,
+    'There is unsent text in the input box of the terminal. Send or clear it there first.',
+    { code: 'terminal_draft' },
   ],
 };
 /** Whether typed text would reach neither the input box nor an approval or a question. */
@@ -231,6 +240,7 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
     if (isOpen !== false) return false;
     return acp.ownTurns.has(sessionId) || quietMs > ABANDONED_AFTER_MS;
   });
+  const modes = new SessionModes(path.join(CONFIG_DIR, 'modes.json'));
   const unarchivedFile = path.join(CONFIG_DIR, 'unarchived.json');
   const unarchivedSet = new Set();
   try {
@@ -249,6 +259,13 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
       // Ignore write errors
     }
   }
+  /** A session that the phone works in belongs to its active ones until somebody archives it, not only while its agent runs. */
+  function keepActive(sessionId) {
+    if (unarchivedSet.has(sessionId)) return;
+    unarchivedSet.add(sessionId);
+    saveUnarchivedSet();
+  }
+
   // Track messages queued from mobile into a live running terminal until they appear in transcript.jsonl
   const terminalQueuedBySession = new Map(); // sessionId -> [{ id, text, imageCount, files, addedAt, seenInTui }]
   const terminalQueueSuppressTuiUntil = new BoundedMap(256); // sessionId -> epoch ms (ignore stale TUI frame right after clear)
@@ -453,7 +470,7 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
       pendingQuestion: live?.pendingQuestion || extractPendingQuestion(messages, isRunning, sessionId),
       usage: live?.usage || extractLastContextUsage(messages),
       currentModelId: terminalConfig.modelId || live?.currentModelId || extractLastModel(messages) || '',
-      currentModeId: terminalConfig.modeId || live?.currentModeId || readAgyDefaultSettings().defaultMode || 'default',
+      currentModeId: terminalConfig.modeId || live?.currentModeId || modes.get(sessionId) || readAgyDefaultSettings().defaultMode || 'default',
       hasError: Boolean(meta?.hasError),
     };
     return { state, meta, live, termInfo };
@@ -585,6 +602,21 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
     }
   }
 
+  /**
+   * What is typed is added to the text in the input box, and Enter sends both as one message. Returns the terminal as it
+   * looks once the box is empty. Bridges older than protocol 3 do not tell what is in there.
+   */
+  async function requireNoDraft(term) {
+    let now = term;
+    for (const end = Date.now() + DRAFT_SETTLES_MS; now.screen && hasDraft(now.screen);) {
+      if (Date.now() > end) throw new HttpError(...INJECTION_ERRORS.draft);
+      await sleep(REDRAW_POLL_MS);
+      const read = await terminalBridge.readScreen(term.sockPath);
+      if (read) now = { ...term, screen: read.lines, approvalOpen: read.approvalOpen };
+    }
+    return now;
+  }
+
   async function sendTerminalKeys(sockPath, keys, delayMs) {
     const sent = await terminalBridge.sendRawKeysToSocket(sockPath, keys).catch(() => ({ ok: false }));
     if (!sent.ok) {
@@ -606,9 +638,10 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
   }
 
   async function sendPromptToTerminal(sessionId, term, text, images) {
-    await requireNoDialog(sessionId, term);
     // An idle ACP agent from an earlier phone turn would be a second process on this conversation
     await acp.release(sessionId);
+    // First, because the list of commands at the input box would pass for a panel. It is no draft that a dialog covers
+    await requireNoDialog(sessionId, await requireNoDraft(term));
     const queued = getConversationMeta(sessionId)?.status === 'running';
     const files = await saveUploadedImages(sessionId, images);
     if (!queued) promptTypedAt.set(sessionId, Date.now());
@@ -643,7 +676,8 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
     if (index < 0) {
       throw new HttpError(409, 'This message is no longer queued; the terminal was left alone.', { code: 'queued_message_gone' });
     }
-    await requireNoDialog(sessionId, term);
+    // Up Arrow replaces what is in the input box, and the keys after it clear it
+    await requireNoDialog(sessionId, await requireNoDraft(term));
     const trackedBefore = terminalQueuedBySession.get(sessionId) || [];
     const remaining = current
       .filter((_, i) => i !== index)
@@ -736,6 +770,8 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
         sleep,
       });
       if (body.modelId) chosenModels.set(sessionId, body.modelId);
+      // Skipping all permissions was chosen for this terminal, not for the session
+      if (body.modeId && body.modeId !== 'bypass') modes.set(sessionId, body.modeId);
       const screen = (await terminalBridge.readScreen(term.sockPath))?.lines ?? term.screen;
       return publishTerminalConfig(sessionId, { ...term, screen });
     });
@@ -904,6 +940,7 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
     const meta = getConversationMeta(sessionId, acp.getLiveMap());
     const preferredModeId = body.modeId
       || acp.getSessionState(sessionId)?.currentModeId
+      || modes.get(sessionId)
       || readAgyDefaultSettings().defaultMode;
     await acp.ensureAttached(sessionId, body.cwd || meta?.cwd, { preferredModeId });
   }
@@ -912,9 +949,10 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
     await requireNoTerminal(
       sessionId, 'delete_in_terminal', 'This session is open in a PC terminal. Close that tab first, then delete it.',
     );
+    const subagentIds = listDescendants(sessionId);
     await acp.close(sessionId);
-    await deleteConversation(sessionId);
-    watcher.unwatch(sessionId);
+    watcher.unwatch(sessionId); // It would keep the transcript open
+    await deleteConversation(sessionId, subagentIds);
     forgetConversation(sessionId);
     revisions.forget(sessionId);
     for (const map of [terminalPanels, unknownSince, terminalQueuedBySession, terminalQueueSuppressTuiUntil, lastBroadcastQueueSig, lastPendingQuestionId, questionAskedAt]) {
@@ -922,6 +960,7 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
     }
     if (unarchivedSet.delete(sessionId)) saveUnarchivedSet();
     titles.delete(sessionId);
+    modes.delete(sessionId);
   }
 
   const answeringSessions = new Set();
@@ -1031,14 +1070,22 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
     );
     if (conflict) throw conflict;
 
-    return acp.sendPrompt(sessionId, {
+    const sent = await acp.sendPrompt(sessionId, {
       cwd,
       text,
       images,
       modelId: body.modelId,
-      modeId: body.modeId,
+      modeId: body.modeId || modes.get(sessionId),
       thoughtLevel: body.thoughtLevel,
     });
+    if (!sent.cancelled) keepActive(sessionId);
+    return sent;
+  }
+
+  /** Keeps what is known of a session that the phone has opened: its agent is let go when it is idle. */
+  function rememberSession(session) {
+    modes.set(session.sessionId, session.currentModeId);
+    keepActive(session.sessionId);
   }
 
   /**
@@ -1082,9 +1129,12 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
     if (position === 'before' && point.role !== 'user') throw new HttpError(400, 'Only a message of the user can be forked before');
     const cwd = sessionFolder(sessionId);
     const stepCount = position === 'before' ? point.stepIndex : point.turnEnd;
+    // Skipping all permissions is not passed on: that is decided for every session anew
+    const modeId = modes.get(sessionId) === 'bypass' ? '' : modes.get(sessionId);
     const session = stepCount === 0
-      ? await acp.createSession({ cwd: cwd || os.homedir() })
-      : await acp.forkSession(sessionId, { cwd, lastStep: position === 'before' ? stepCount - 1 : point.stepIndex, stepCount });
+      ? await acp.createSession({ cwd: cwd || os.homedir(), modeId })
+      : await acp.forkSession(sessionId, { cwd, lastStep: position === 'before' ? stepCount - 1 : point.stepIndex, stepCount, modeId });
+    rememberSession(session);
     return { session, text: point.text };
   }
 
@@ -1120,6 +1170,7 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
         usage,
         models,
         customizations,
+        alwaysProceed: readAgyDefaultSettings().alwaysProceed,
         commands: getSlashCommands(),
         capabilities: CAPABILITIES,
         pendingPermissions: pendingPermissions(),
@@ -1129,14 +1180,14 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
     if (method === 'GET' && pathname === '/api/sessions') {
       const terminalMap = await terminalBridge.getTerminalStateMap();
       const pendingQSet = new Set(lastPendingQuestionId.keys());
-      const items = listConversations({
+      const page = listSessionPage({
         query: url.searchParams.get('q') || '',
         workspace: url.searchParams.get('workspace') || '',
         status: url.searchParams.get('status') || '',
         limit: url.searchParams.get('limit') || 60,
         offset: url.searchParams.get('offset') || 0,
       }, acp.getLiveMap(), terminalMap, unarchivedSet, pendingQSet, terminalApprovals.sessionIds);
-      return sendJson(res, 200, { sessions: items });
+      return sendJson(res, 200, page);
     }
 
     if (method === 'POST' && pathname === '/api/sessions') {
@@ -1147,6 +1198,7 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
         modeId: body.modeId,
         thoughtLevel: body.thoughtLevel,
       });
+      rememberSession(created);
       return sendJson(res, 201, { session: created });
     }
 
@@ -1243,8 +1295,7 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
       }
 
       if (action === 'unarchive' && method === 'POST') {
-        unarchivedSet.add(sessionId);
-        saveUnarchivedSet();
+        keepActive(sessionId);
         return sendJson(res, 200, { ok: true, isActive: true });
       }
 
@@ -1320,6 +1371,7 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
         let state = acp.getSessionState(sessionId);
         if (body.modelId) state = await acp.setModel(sessionId, body.modelId);
         if (body.modeId && body.modeId !== state.currentModeId) state = await acp.setMode(sessionId, body.modeId);
+        if (body.modeId) modes.set(sessionId, body.modeId);
         if (body.thoughtLevel) state = await acp.setConfigOption(sessionId, 'thought_level', body.thoughtLevel);
         return sendJson(res, 200, { state });
       }

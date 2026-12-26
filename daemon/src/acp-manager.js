@@ -162,7 +162,7 @@ export class AcpManager {
    * elsewhere. Where to fork is told in a field that agy does not document, and one that it does not understand it
    * ignores without a word. So the result is counted, and thrown away if it is not what was asked for.
    */
-  async forkSession(sourceId, { cwd, lastStep, stepCount }) {
+  async forkSession(sourceId, { cwd, lastStep, stepCount, modeId = '' }) {
     const state = createSessionState(null, resolveResumeDirectory(cwd));
     state.userInitiated = true;
     const worker = this.#spawnWorker(state, false);
@@ -178,6 +178,7 @@ export class AcpManager {
       state.sessionId = res.sessionId;
       if (!await hasSteps(state.sessionId, stepCount)) throw forkMismatch();
       hydrateMetadata(state, res);
+      if (modeId && modeId !== state.currentModeId) await this.#applyMode(state, modeId);
     } catch (err) {
       await this.#dispose(state);
       if (state.sessionId) {

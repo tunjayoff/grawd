@@ -425,7 +425,12 @@ data class SessionDetailResponse(
 @Serializable
 data class SessionsListResponse(
     val sessions: List<SessionSummary> = emptyList(),
+    val counts: SessionCounts? = null,
 )
+
+/** How many sessions there are on the workstation, however many of them the list has. */
+@Serializable
+data class SessionCounts(val all: Int = 0, val active: Int = 0)
 
 @Serializable
 data class CreateSessionResponse(
@@ -462,6 +467,8 @@ data class StatusResponse(
     val usage: UsageResponse = UsageResponse(),
     val models: List<ModelInfo> = emptyList(),
     val customizations: CustomizationsSummary = CustomizationsSummary(),
+    /** agy asks for no approval, whatever the mode. Older workstations do not say so. */
+    val alwaysProceed: Boolean = false,
     val commands: List<SlashCommandInfo> = emptyList(),
     val capabilities: List<String> = emptyList(),
     val pendingPermissions: List<PermissionRequest> = emptyList(),

@@ -146,7 +146,7 @@ function isSubsequence(query, text) {
 function rank(query, { folded, name }) {
   // With a folder in it, the query is the beginning of a path, not of a name
   if (query.includes('/')) {
-    if (folded === query) return -1; // The folder that is being looked into
+    if (folded === query && query.endsWith('/')) return -1; // The folder that is being looked into
     if (folded.startsWith(query)) return 0;
     if (folded.includes(`/${query}`)) return 1;
   } else {

@@ -11,9 +11,10 @@ import {
   resetAgy, setAgyBehavior, setRunning, startDaemon, waitFor,
 } from './helpers/harness.js';
 
-const { AGY_DB_PATH, CONFIG_DIR } = await import('../src/config.js');
+const { AGY_BRAIN_DIR, AGY_DATA_DIR, AGY_DB_PATH, CONFIG_DIR } = await import('../src/config.js');
 const { OwnTurns } = await import('../src/own-turns.js');
 const { findQueuedIndex } = await import('../src/server.js');
+const { SessionModes } = await import('../src/session-modes.js');
 
 let daemon;
 let phone;
@@ -279,6 +280,29 @@ describe('agent processes', () => {
     assert.ok(agyLog().findIndex((e) => e.event === 'exit') < agyLog().findIndex((e) => e.event === 'conversations'));
   });
 
+  test('deleting takes the files of a session and of all its subagents along, and nothing else', async (t) => {
+    const id = addConversation();
+    const child = addConversation({ parentId: id });
+    const grandchild = addConversation({ parentId: child });
+    const linked = addConversation({ parentId: id });
+    const other = addConversation();
+    for (const each of [id, child, grandchild, other]) appendSteps(each, [{ step_index: 0, type: 'USER_INPUT', content: 'private' }]);
+    const elsewhere = fs.mkdtempSync(path.join(home, 'elsewhere-'));
+    fs.writeFileSync(path.join(elsewhere, 'mine.txt'), 'x');
+    fs.symlinkSync(elsewhere, path.join(AGY_BRAIN_DIR, linked));
+    const kept = () => [id, child, grandchild, linked, other].filter((each) => fs.existsSync(path.join(AGY_BRAIN_DIR, each)));
+
+    setAgyBehavior({ clean: 'database is locked' });
+    t.mock.method(console, 'error', () => {});
+    assert.equal((await daemon.del(`/api/sessions/${id}`)).status, 500);
+    assert.equal(kept().length, 5, 'agy still has the session, so its files stay');
+
+    setAgyBehavior({});
+    assert.equal((await daemon.del(`/api/sessions/${id}`)).status, 200);
+    assert.deepEqual(kept(), [other]);
+    assert.ok(fs.existsSync(path.join(elsewhere, 'mine.txt')), 'links are not followed');
+  });
+
   test('only real conversation ids reach the agy command line (O6)', async () => {
     for (const bad of ['-y', '--all', '..', 'abc']) {
       assert.equal((await daemon.del(`/api/sessions/${bad}`)).status, 404);
@@ -286,6 +310,93 @@ describe('agent processes', () => {
     }
     assert.deepEqual(agyLog(), []);
   });
+});
+
+describe('a session of the phone whose agent was let go because it was idle', () => {
+  const settingsPath = path.join(AGY_DATA_DIR, 'settings.json');
+  const listed = async (id) => (await daemon.get('/api/sessions?limit=200')).body.sessions.find((s) => s.id === id);
+  const modesSet = () => agyLog('rpc').filter((e) => e.method === 'session/set_mode').map((e) => e.params.modeId);
+  let idleTimeoutMs;
+
+  /** Lets the real timer run out. */
+  async function becomeIdle(id) {
+    await waitFor(() => !daemon.bridge.acp.sessions.has(id), 'the agent to be let go');
+    await waitFor(() => liveAgents().length === 0, 'the agent to exit');
+  }
+
+  beforeEach(() => {
+    ({ idleTimeoutMs } = daemon.bridge.acp);
+    daemon.bridge.acp.idleTimeoutMs = 50;
+    // With this setting, a session without a known mode counts as "auto"
+    fs.writeFileSync(settingsPath, JSON.stringify({ toolPermission: 'always-proceed' }));
+  });
+  afterEach(() => {
+    daemon.bridge.acp.idleTimeoutMs = idleTimeoutMs;
+    fs.rmSync(settingsPath, { force: true });
+  });
+
+  test('keeps the mode it was created in, also after it was archived', async () => {
+    const id = await createSession({ modeId: 'default' });
+    addConversation({ id });
+    await becomeIdle(id);
+    assert.equal((await live(id)).currentModeId, 'default');
+    await daemon.post(`/api/sessions/${id}/archive`);
+    await daemon.post(`/api/sessions/${id}/unarchive`);
+    assert.equal((await live(id)).currentModeId, 'default');
+    assert.deepEqual(new SessionModes(path.join(CONFIG_DIR, 'modes.json')).get(id), 'default', 'also after a restart of the daemon');
+    assert.equal((await live(addConversation())).currentModeId, 'auto', 'any other session follows the setting');
+  });
+
+  test('is opened again in the mode that was chosen last, however that happens', async () => {
+    const id = addConversation();
+    assert.equal((await daemon.post(`/api/sessions/${id}/config`, { modeId: 'plan' })).status, 200);
+    await becomeIdle(id);
+    // An answer from a notification does not name a mode
+    for (const reopen of [() => prompt(id, 'hi'), () => daemon.post(`/api/sessions/${id}/attach`), () => daemon.post(`/api/sessions/${id}/config`, { modelId: 'model-b' })]) {
+      const before = modesSet().length;
+      assert.ok((await reopen()).status < 300);
+      assert.equal((await live(id)).currentModeId, 'plan');
+      assert.deepEqual(modesSet().slice(before), ['plan']);
+      await becomeIdle(id);
+    }
+    await daemon.del(`/api/sessions/${id}`);
+    assert.equal(new SessionModes(path.join(CONFIG_DIR, 'modes.json')).get(id), '', 'a deleted session is forgotten');
+  });
+
+  test('stays among the active ones until it is archived', async () => {
+    const created = await createSession();
+    addConversation({ id: created });
+    const prompted = addConversation();
+    assert.equal((await listed(prompted)).isActive, false);
+    assert.equal((await prompt(prompted, 'hi')).status, 202);
+    for (const id of [created, prompted]) {
+      await becomeIdle(id);
+      assert.equal((await listed(id)).isActive, true);
+      assert.ok(JSON.parse(fs.readFileSync(path.join(CONFIG_DIR, 'unarchived.json'), 'utf8')).includes(id));
+      await daemon.post(`/api/sessions/${id}/archive`);
+      assert.equal((await listed(id)).isActive, false);
+    }
+    assert.equal((await prompt(prompted, 'FAIL')).status, 202, 'a new message brings it back');
+    assert.equal((await listed(prompted)).isActive, true);
+  });
+});
+
+test('the phone is told when agy asks for no approval in any mode', async (t) => {
+  const settingsPath = path.join(AGY_DATA_DIR, 'settings.json');
+  t.after(() => fs.rmSync(settingsPath, { force: true }));
+  const isAlways = async () => (await daemon.get('/api/status')).body.alwaysProceed;
+  assert.equal(await isAlways(), false);
+  for (const [settings, expected] of [['{"toolPermission":"always-proceed"}', true], ['{"toolPermission":"request-review"}', false], ['{', false]]) {
+    fs.writeFileSync(settingsPath, settings);
+    assert.equal(await isAlways(), expected, settings);
+  }
+});
+
+test('the session list names how many there are', async () => {
+  const cwd = path.join(home, 'many');
+  for (let i = 0; i < 3; i++) addConversation({ cwd });
+  const { sessions, counts } = (await daemon.get(`/api/sessions?limit=2&workspace=${encodeURIComponent(cwd)}`)).body;
+  assert.deepEqual([sessions.length, counts], [2, { all: 3, active: 0 }]);
 });
 
 describe('bypass mode (Y3)', () => {

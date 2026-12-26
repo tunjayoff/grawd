@@ -219,6 +219,20 @@ describe('POST /api/sessions/:id/fork', () => {
     assert.equal((await get(id)).forkedFrom, null);
   });
 
+  test('asks for as many approvals as its parent does', async () => {
+    const id = threeTurns();
+    const setMode = (modeId) => daemon.post(`/api/sessions/${id}/config`, { modeId });
+    assert.equal((await setMode('plan')).status, 200);
+    for (const text of ['three', 'one']) {
+      const { body } = await fork(id, await messageOf(id, text));
+      assert.equal(body.session.currentModeId, 'plan', text);
+      await daemon.bridge.acp.close(body.session.sessionId);
+      assert.equal((await get(body.session.sessionId)).live.currentModeId, 'plan', 'also once its agent is gone');
+    }
+    assert.equal((await setMode('bypass')).status, 200);
+    assert.equal((await fork(id, await messageOf(id, 'three'))).body.session.currentModeId, 'default', 'but skips none by itself');
+  });
+
   test('or with everything up to the end of its turn', async () => {
     const id = threeTurns();
     for (const text of ['one', 'r1']) {

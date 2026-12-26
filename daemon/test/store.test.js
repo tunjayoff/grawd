@@ -32,6 +32,22 @@ describe('session list', () => {
     assert.deepEqual(page(60, 0), ids.toReversed());
     assert.deepEqual([...page(2, 0), ...page(2, 2)], ids.toReversed(), 'pages are complete and do not overlap');
   });
+
+  test('a page tells how many sessions there are in all, and never leaves an active one out', () => {
+    const cwd = path.join(home, 'counted');
+    const ids = Array.from({ length: 7 }, () => addConversation({ cwd })).toReversed();
+    const oldest = ids.at(-1);
+    const page = (options, unarchived = [oldest]) => {
+      const { sessions, counts } = store.listSessionPage({ workspace: cwd, ...options }, null, null, new Set(unarchived));
+      return [sessions.map((s) => s.id), counts];
+    };
+    assert.deepEqual(page({ limit: 3 }), [[...ids.slice(0, 3), oldest], { all: 7, active: 1 }]);
+    assert.deepEqual(page({ limit: 3, offset: 3 }), [ids.slice(3, 6), { all: 7, active: 1 }], 'further pages are only that');
+    assert.deepEqual(page({ limit: 10 }, []), [ids, { all: 7, active: 0 }]);
+    const newer = addConversation({ cwd });
+    assert.deepEqual(page({ limit: 3 }, [])[1], { all: 8, active: 0 }, 'a new session adds to the count');
+    assert.equal(page({ limit: 3 }, [])[0][0], newer);
+  });
 });
 
 describe('transcript', () => {

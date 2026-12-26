@@ -10,6 +10,7 @@ import {
 } from './helpers/harness.js';
 import { PANELS } from './fixtures/panels.js';
 
+const { AGY_BRAIN_DIR } = await import('../src/config.js');
 const { TerminalBridge } = await import('../src/terminal-bridge.js');
 
 const IMAGE = { data: 'aGk=', mimeType: 'image/png' };
@@ -272,6 +273,79 @@ describe('a panel in the terminal', () => {
     terminal.screen = IDLE;
     assert.equal((await sent).status, 202);
     assert.deepEqual(terminal.prompts, ['hi']);
+  });
+});
+
+describe('unsent text in the terminal', () => {
+  const RULE = '─'.repeat(110);
+  const CHAT = ['─'.repeat(60), '> an earlier prompt', '  Reply.', ''];
+  const box = (rows, status = '                              Model A') => [...CHAT, RULE, ...rows, RULE, status];
+  const EMPTY = box(['>'], '? for shortcuts               Model A');
+
+  test('is neither sent along with a message of the phone nor lost', async () => {
+    terminal = await openFakeTerminal(id, { screen: EMPTY });
+    const drafts = {
+      typed: box(['> HALFDRAFT do not send']),
+      'put there by a rewind': box(['> second message, taken back', '  with another line']),
+      'a command': [...box(['> /mod'], '> /model  Set a model'), '', '  ↑/↓ Navigate · enter Select · tab Complete', 'esc to cancel    Model A'],
+      'a shell command': box(['! ls'], ' activated bash mode · esc to cancel'),
+    };
+    for (const [name, screen] of Object.entries(drafts)) {
+      terminal.screen = screen;
+      const res = await prompt({ text: 'PHONEMSG', images: [IMAGE], clientId: 'same' });
+      assert.deepEqual([res.status, res.body.code], [409, 'terminal_draft'], name);
+    }
+    assert.deepEqual([terminal.keys, terminal.prompts], [[], []]);
+    assert.equal(fs.existsSync(path.join(AGY_BRAIN_DIR, id, '.user_uploaded')), false, 'no image is left behind');
+    assert.equal((await post('cancel')).body.ok, false, 'and no turn is thought to be running');
+    terminal.screen = EMPTY;
+    assert.equal((await prompt({ text: 'PHONEMSG', clientId: 'same' })).status, 202);
+    assert.deepEqual(terminal.prompts, ['PHONEMSG']);
+  });
+
+  test('is not taken for a hint in the empty box, also not while a turn is running', async () => {
+    terminal = await openFakeTerminal(id, { screen: EMPTY });
+    const hint = ['> Plan mode: research & plan only (shift+tab to cycle)'];
+    terminal.screen = box(hint, '? for shortcuts               plan · Model A');
+    assert.equal((await prompt({ text: 'idle' })).status, 202);
+    setRunning(id, true);
+    terminal.screen = box(hint, 'esc to cancel                 plan · Model A');
+    assert.equal((await prompt({ text: 'queued' })).body.queued, true);
+    terminal.screen = box(['>'], '  Press up to edit queued messages   plan · Model A');
+    assert.equal((await prompt({ text: 'queued too' })).body.queued, true);
+    terminal.screen = box(['> my draft'], '  Press up to edit queued messages   plan · Model A');
+    assert.equal((await prompt({ text: 'no' })).body.code, 'terminal_draft');
+    assert.deepEqual(terminal.prompts, ['idle', 'queued', 'queued too']);
+  });
+
+  test('is not a message that has just been sent and is still on the screen', async () => {
+    terminal = await openFakeTerminal(id, { screen: box(['> the message before']) });
+    const sent = prompt({ text: 'hi' });
+    await sleep(250);
+    assert.deepEqual(terminal.prompts, []);
+    terminal.screen = EMPTY;
+    assert.equal((await sent).status, 202);
+    assert.deepEqual(terminal.prompts, ['hi']);
+  });
+
+  test('a dialog that opens meanwhile still gets no message', async () => {
+    terminal = await openFakeTerminal(id, { screen: box(['> the message before']) });
+    const sent = prompt({ text: 'hi' });
+    await sleep(150);
+    terminal.screen = [...CHAT, 'Command', RULE, '', 'Requesting permission for:', '   ls', '', 'Run this command?', '> 1. Yes, run command', '  2. No, cancel', '', '  ↑/↓ Navigate · tab Amend'];
+    assert.equal((await sent).body.code, 'terminal_approval_open');
+    assert.deepEqual(terminal.prompts, []);
+  });
+
+  test('outlives the removal of a queued message, which would clear the box', async () => {
+    setRunning(id, true);
+    terminal = await openFakeTerminal(id, { screen: EMPTY });
+    await prompt({ text: 'queued' });
+    terminal.screen = box(['> my draft'], '  Press up to edit queued messages   Model A');
+    assert.equal((await post('queue-remove', { text: 'queued' })).body.code, 'terminal_draft');
+    assert.deepEqual(terminal.keys, []);
+    terminal.screen = EMPTY;
+    assert.equal((await post('queue-remove', { text: 'queued' })).status, 200);
   });
 });
 

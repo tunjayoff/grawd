@@ -23,6 +23,7 @@ import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -193,8 +194,9 @@ internal fun SheetRow(
 }
 
 @Composable
-internal fun ModeList(modes: List<ModeInfo>, selectedModeId: String, onSelectMode: (String) -> Unit) {
+internal fun ModeList(modes: List<ModeInfo>, selectedModeId: String, alwaysProceed: Boolean, onSelectMode: (String) -> Unit) {
     val s = LocalStrings.current
+    if (alwaysProceed) AlwaysProceedNotice()
     SheetGroup {
         modes.forEachIndexed { index, mode ->
             if (index > 0) SheetRowDivider()
@@ -211,9 +213,39 @@ internal fun ModeList(modes: List<ModeInfo>, selectedModeId: String, onSelectMod
     }
 }
 
+/** The modes describe what they ask for, and with this setting of agy they ask for nothing. */
+@Composable
+private fun AlwaysProceedNotice() {
+    val palette = LocalGrawdPalette.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(18.dp))
+            .background(palette.surface)
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        horizontalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Icon(Icons.Rounded.Info, contentDescription = null, tint = palette.amber, modifier = Modifier.size(20.dp))
+        Text(
+            text = LocalStrings.current.alwaysProceedNotice,
+            fontSize = 13.sp,
+            lineHeight = 18.sp,
+            color = palette.textSecondary,
+            modifier = Modifier.weight(1f),
+        )
+    }
+}
+
+/** [alwaysProceed]: agy is set to ask for no approval in any mode. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun ModePickerSheet(modes: List<ModeInfo>, selectedModeId: String, onSelectMode: (String) -> Unit, onDismiss: () -> Unit) {
+fun ModePickerSheet(
+    modes: List<ModeInfo>,
+    selectedModeId: String,
+    alwaysProceed: Boolean = false,
+    onSelectMode: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
@@ -228,7 +260,7 @@ fun ModePickerSheet(modes: List<ModeInfo>, selectedModeId: String, onSelectMode:
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             SheetHeader(LocalStrings.current.executionMode)
-            ModeList(modes, selectedModeId, onSelectMode)
+            ModeList(modes, selectedModeId, alwaysProceed, onSelectMode)
         }
     }
 }

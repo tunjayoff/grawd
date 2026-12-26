@@ -94,6 +94,18 @@ class DaemonEndToEndTest {
     }
 
     @Test
+    fun `the setting of agy that turns approvals off and the number of sessions arrive`() {
+        eventuallyTrue("counts") { repo.sessionCounts.value?.all == repo.sessions.value.size }
+        assertTrue(repo.sessions.value.size >= 3)
+        assertEquals(false, repo.alwaysProceed.value)
+        File(started.home, ".gemini/antigravity-cli/settings.json").writeText("""{"toolPermission":"always-proceed"}""")
+        repo.refreshStatus(forceUsage = false)
+        eventuallyTrue("setting") { repo.alwaysProceed.value }
+        repo.unpair()
+        assertEquals(false to null, repo.alwaysProceed.value to repo.sessionCounts.value)
+    }
+
+    @Test
     fun `refused changes and failed prompts leave the phone in step with the daemon`() {
         runBlocking { repo.createAndOpenSession(started.home, null, "bypass", null) }
         repo.sendPrompt("SLOW")

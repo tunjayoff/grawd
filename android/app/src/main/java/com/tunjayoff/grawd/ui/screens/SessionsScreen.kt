@@ -3,6 +3,7 @@ package com.tunjayoff.grawd.ui.screens
 import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.speech.RecognizerIntent
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -45,7 +46,6 @@ import androidx.compose.material.icons.automirrored.rounded.FormatListBulleted
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Archive
 import androidx.compose.material.icons.rounded.ArrowUpward
-import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CalendarToday
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Checklist
@@ -64,7 +64,6 @@ import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
-import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -109,11 +108,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.tunjayoff.grawd.data.ConnectionState
 import com.tunjayoff.grawd.data.GrawdRepository
+import com.tunjayoff.grawd.data.SESSION_LIST_LIMIT
 import com.tunjayoff.grawd.data.SessionSummary
+import com.tunjayoff.grawd.ui.components.BYPASS_MODE
 import com.tunjayoff.grawd.ui.components.CircleIconPill
 import com.tunjayoff.grawd.ui.components.ErrorBanner
 import com.tunjayoff.grawd.ui.components.GrawdPlayground
 import com.tunjayoff.grawd.ui.components.MAX_SAVED_DRAFT_CHARS
+import com.tunjayoff.grawd.ui.components.modeIcon
 import com.tunjayoff.grawd.ui.components.speechIntent
 import com.tunjayoff.grawd.ui.components.FolderPickerSheet
 import com.tunjayoff.grawd.ui.components.ModePickerSheet
@@ -152,6 +154,7 @@ fun SessionsScreen(
     val focusManager = LocalFocusManager.current
     val connection by repo.connectionState.collectAsState()
     val sessions by repo.sessions.collectAsState()
+    val sessionCounts by repo.sessionCounts.collectAsState()
     val areSessionsLoaded by repo.areSessionsLoaded.collectAsState()
     val isRefreshing by repo.isRefreshingSessions.collectAsState()
     val usage by repo.usage.collectAsState()
@@ -161,6 +164,7 @@ fun SessionsScreen(
     val unreadSessionIds by repo.unreadSessionIds.collectAsState()
     val showGrawd by repo.settings.showGrawd.collectAsState()
     val homeError by repo.homeError.collectAsState()
+    val alwaysProceed by repo.alwaysProceed.collectAsState()
 
     var searchOpen by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
@@ -180,9 +184,22 @@ fun SessionsScreen(
     val askForName: ((SessionSummary) -> Unit)? = if ("rename" in capabilities) ({ renameCandidate = it }) else null
 
     val isSearching by remember { derivedStateOf { searchQuery.isNotBlank() } }
+    fun closeSearch() {
+        searchOpen = false
+        searchQuery = ""
+    }
+    // Behind the chat or the settings, Back is not for this screen
+    BackHandler(enabled = searchOpen && isVisible) { closeSearch() }
+
     // Whoever waits for an answer comes first; the others keep their order
     val activeSessions = remember(sessions) { sessions.filter { it.isActive }.sortedByDescending { it.needsAttention } }
     val archivedSessions = remember(sessions) { sessions.filterNot { it.isActive } }
+
+    // An older workstation does not tell how many there are; then a full list may not be all
+    val isListCut = sessionCounts?.let { sessions.size < it.all } ?: (sessions.size >= SESSION_LIST_LIMIT)
+    fun countLabel(listed: Int, total: Int?) = "${total ?: listed}" + if (total == null && isListCut) "+" else ""
+    val allCount = countLabel(sessions.size, sessionCounts?.all)
+    val archivedCount = countLabel(archivedSessions.size, sessionCounts?.let { it.all - it.active })
 
     // Home quick-start composer state
     val draft = rememberSaveable(saver = HomeDraftSaver) { HomeDraft() }
@@ -314,10 +331,7 @@ fun SessionsScreen(
                                 .size(width = 48.dp, height = 42.dp)
                                 .clip(leftShape)
                                 .background(if (searchOpen) palette.surfaceSubtle else palette.pill)
-                                .clickable {
-                                    searchOpen = !searchOpen
-                                    if (!searchOpen) searchQuery = ""
-                                },
+                                .clickable { if (searchOpen) closeSearch() else searchOpen = true },
                             contentAlignment = Alignment.Center,
                         ) {
                             Icon(
@@ -530,6 +544,7 @@ fun SessionsScreen(
                     onRefresh = {
                         repo.refreshSessions(showIndicator = true)
                         repo.refreshStatus(forceUsage = true)
+                        repo.refreshWorkspaces()
                     },
                     modifier = Modifier.fillMaxSize(),
                 ) {
@@ -571,10 +586,10 @@ fun SessionsScreen(
                         }
 
                         val sectionTitle = when {
-                            isSearching -> s.resultsCount(visiblePrimary.size)
+                            isSearching -> s.resultsCount(allCount)
                             viewFilter == SessionViewFilter.ACTIVE -> s.activeSessions
-                            viewFilter == SessionViewFilter.ARCHIVED -> s.archivedCount(archivedSessions.size)
-                            else -> s.allSessionsCount(sessions.size)
+                            viewFilter == SessionViewFilter.ARCHIVED -> s.archivedCount(archivedCount)
+                            else -> s.allSessionsCount(allCount)
                         }
 
                         if (groupBy == SessionGroupBy.NONE) {
@@ -677,7 +692,7 @@ fun SessionsScreen(
                                         modifier = Modifier.weight(1f),
                                     )
                                     Text(
-                                        text = "${archivedSessions.size}",
+                                        text = archivedCount,
                                         fontSize = 13.sp,
                                         color = palette.textMuted,
                                     )
@@ -702,6 +717,17 @@ fun SessionsScreen(
                                 }
                             }
                         }
+
+                        if (isListCut && !isSearching && (viewFilter != SessionViewFilter.ACTIVE || archiveExpanded)) {
+                            item(key = "older-hint") {
+                                Text(
+                                    text = s.olderSessionsNotListed,
+                                    fontSize = 13.sp,
+                                    color = palette.textSecondary,
+                                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 14.dp),
+                                )
+                            }
+                        }
                     }
                 }
 
@@ -709,7 +735,7 @@ fun SessionsScreen(
                     draft = draft,
                     isConnected = connection is ConnectionState.Connected,
                     isStarting = startingSession,
-                    isBypass = selectedMode == "bypass",
+                    modeId = selectedMode,
                     modeLabel = selectedModeLabel,
                     folderLabel = selectedWsLabel,
                     modelLabel = selectedModelLabel,
@@ -749,9 +775,11 @@ fun SessionsScreen(
     }
 
     if (showModePicker) {
+        LaunchedEffect(repo) { repo.refreshStatus(forceUsage = false) }
         ModePickerSheet(
             modes = GrawdRepository.DEFAULT_MODES,
             selectedModeId = selectedMode,
+            alwaysProceed = alwaysProceed,
             onSelectMode = {
                 selectedMode = it
                 showModePicker = false
@@ -895,7 +923,7 @@ private fun BoxScope.HomeComposer(
     draft: HomeDraft,
     isConnected: Boolean,
     isStarting: Boolean,
-    isBypass: Boolean,
+    modeId: String,
     modeLabel: String,
     folderLabel: String,
     modelLabel: String,
@@ -960,9 +988,9 @@ private fun BoxScope.HomeComposer(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 ComposerContextPill(
-                    icon = if (isBypass) Icons.Rounded.Shield else Icons.Rounded.Bolt,
+                    icon = modeIcon(modeId),
                     label = modeLabel,
-                    tint = if (isBypass) palette.amber else palette.textPrimary,
+                    tint = if (modeId == BYPASS_MODE) palette.amber else palette.textPrimary,
                     onClick = onPickMode,
                 )
                 ComposerContextPill(

@@ -51,6 +51,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -107,6 +108,11 @@ fun NewSessionSheet(
     onDismiss: () -> Unit,
 ) {
     val s = LocalStrings.current
+    val alwaysProceed by repo.alwaysProceed.collectAsState()
+    LaunchedEffect(repo) {
+        repo.refreshWorkspaces()
+        repo.refreshStatus(forceUsage = false)
+    }
     // A tap on a folder must not reorder the list under the finger; one from the browser has to appear in it
     var leadingCwd by remember { mutableStateOf(selectedCwd) }
 
@@ -176,7 +182,7 @@ fun NewSessionSheet(
 
             SetupPage.MODE -> SheetPage {
                 SheetHeader(s.executionMode, onBack = goBack)
-                ModeList(GrawdRepository.DEFAULT_MODES, selectedMode) {
+                ModeList(GrawdRepository.DEFAULT_MODES, selectedMode, alwaysProceed) {
                     onSelectMode(it)
                     goBack()
                 }
@@ -194,6 +200,7 @@ fun FolderPickerSheet(
     onSelectCwd: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
+    LaunchedEffect(repo) { repo.refreshWorkspaces() }
     PagedSheet(start = SetupPage.FOLDERS, onDismiss = onDismiss) { page, goTo ->
         if (page == SetupPage.BROWSER) {
             FolderBrowser(repo, startIn = selectedCwd, onBack = { goTo(SetupPage.FOLDERS) }, onUse = onSelectCwd)

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 import {
-  findCall, readApproval, readInputBox, readModelReply, readStatusRow, readSubagentApproval, readTerminalState,
+  findCall, hasDraft, readApproval, readInputBox, readModelReply, readStatusRow, readSubagentApproval, readTerminalState,
 } from '../src/terminal-screen.js';
 import { PANELS } from './fixtures/panels.js';
 
@@ -157,6 +157,57 @@ test('the input box, with and without completions below it', () => {
   assert.equal(readInputBox([RULE, '> hi', '  there', RULE, STATUS]).text, 'hi\n  there');
   assert.equal(readInputBox(['> an earlier prompt', RULE, '> /model x', RULE, '> X (High)  x', '  ↑/↓ Navigate · enter Select']).text, '/model x');
   assert.equal(readInputBox(command(['   x'])), null);
+});
+
+describe('unsent text in the input box', () => {
+  // As agy 1.5.32 draws them; recorded in a sandbox without a network
+  const box = (width, rows, status) => ['  Reply 1.', '', '─'.repeat(width), ...rows, '─'.repeat(width), status];
+  const IDLE = '? for shortcuts                                                       Gemini Neon · high';
+  const TYPED = '                                                                      Gemini Neon · high';
+  const RUNNING = 'esc to cancel                                                         Gemini Neon · high';
+  const QUEUED = '  Press up to edit queued messages                                    Gemini Neon · high';
+
+  test('an empty box has none, whatever hint agy writes into it', () => {
+    const hints = [
+      'Accept-edits mode: file edits auto-approved (shift+tab to cycle)', 'Plan mode: research & plan only (shift+tab to cycle)',
+      'Auto mode: edits & safe commands auto-approved (shift+tab to cycle)',
+      'Best-of-N mode: parallel arms, /model to pick models (shift+tab to cycle)',
+    ];
+    for (const status of [IDLE, RUNNING, QUEUED, TYPED]) {
+      for (const row of ['>', '> ', ...hints.map((hint) => `> ${hint}`)]) assert.equal(hasDraft(box(110, [row], status)), false, `${row} | ${status}`);
+    }
+    // Cut off by a narrow terminal, where the last row is as well
+    for (const hint of ['Accept-edits mode: file edits auto-approved ...', 'Plan mode: research & plan only (shift+tab t...']) {
+      for (const status of ['? for shortcuts', 'esc to cancel']) assert.equal(hasDraft(box(50, [`> ${hint}`], status)), false, hint);
+    }
+    assert.equal(hasDraft(box(30, ['> Plan mode: research & pl...'], 'esc to cancel')), false);
+    // A hint that nobody has seen yet, in Vim mode as well
+    assert.equal(hasDraft(box(110, ['> Ask anything...'], IDLE)), false);
+    assert.equal(hasDraft(box(110, ['> Ask anything...'], `-- INSERT -- ${IDLE}`)), false);
+  });
+
+  test('typed, recalled and rewound text counts, over several lines and while a turn is running', () => {
+    for (const status of [TYPED, RUNNING, QUEUED, '-- INSERT --                                   Gemini Neon · high']) {
+      assert.equal(hasDraft(box(110, ['> half a thought'], status)), true, status);
+      assert.equal(hasDraft(box(110, ['> one', '  two', '', '  three'], status)), true, status);
+    }
+    for (const text of ['Plan mode: is it any good?', 'Auto', 'accept...', '? for shortcuts', 'shift+tab to cycle']) {
+      assert.equal(hasDraft(box(110, [`> ${text}`], TYPED)), true, text);
+    }
+  });
+
+  test('a command that is being completed counts, and so does the mode for shell commands', () => {
+    const completing = [...box(110, ['> /mod'], '> /model  Set a model'), '', '  ↑/↓ Navigate · enter Select · tab Complete', RUNNING];
+    assert.equal(hasDraft(completing), true);
+    for (const row of ['!', '! ls']) assert.equal(hasDraft(box(110, [row], ' activated bash mode · esc to cancel')), true, row);
+  });
+
+  test('what a dialog or a panel shows is none', () => {
+    const chat = ['─'.repeat(60), '> an earlier prompt', '  Reply 1.', '─'.repeat(60), '> the last prompt', '  Reply 2.', ''];
+    assert.equal(hasDraft([...chat, ...command(['   touch a.txt'])]), false);
+    for (const [title, keys] of Object.values(PANELS)) assert.equal(hasDraft([...box(80, ['>'], ''), title, '', '> first', keys, TYPED]), false, title);
+    assert.equal(hasDraft([]), false);
+  });
 });
 
 describe('what the keyboard belongs to', () => {
