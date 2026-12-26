@@ -291,6 +291,8 @@ describe('POST /api/sessions/:id/fork', () => {
 
   test('is refused by an agy that is too old for it or does not offer it', async () => {
     const id = threeTurns();
+    // Let the startup `agy --version` cache settle before temporarily mocking an older agy
+    await waitFor(async () => (await get(id)).actions.fork, 'the version of agy');
     const messageId = await messageOf(id, 'two');
     for (const behavior of [{ version: '1.5.27' }, { withoutFork: true }]) {
       setAgyBehavior(behavior);
