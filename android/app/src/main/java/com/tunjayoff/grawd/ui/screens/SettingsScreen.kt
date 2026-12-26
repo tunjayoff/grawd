@@ -28,6 +28,7 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.Extension
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.LinkOff
@@ -35,9 +36,11 @@ import androidx.compose.material.icons.rounded.NotificationsNone
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -66,6 +69,8 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -79,6 +84,7 @@ import com.tunjayoff.grawd.data.ConnectionState
 import com.tunjayoff.grawd.data.CustomizationsSummary
 import com.tunjayoff.grawd.data.GrawdRepository
 import com.tunjayoff.grawd.data.PairingConfig
+import com.tunjayoff.grawd.data.ReleaseChecker
 import com.tunjayoff.grawd.data.ThemeMode
 import com.tunjayoff.grawd.service.GrawdBackgroundService
 import com.tunjayoff.grawd.ui.components.CircleIconPill
@@ -91,6 +97,9 @@ import kotlinx.coroutines.launch
 
 private enum class RowPosition { SINGLE, TOP, MIDDLE, BOTTOM }
 
+/** Of a check for updates that was asked for on this screen. */
+private enum class UpdateCheck { NONE, RUNNING, ANSWERED, FAILED }
+
 private fun groupedShape(pos: RowPosition): RoundedCornerShape = when (pos) {
     RowPosition.SINGLE -> RoundedCornerShape(20.dp)
     RowPosition.TOP -> RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp, bottomStart = 4.dp, bottomEnd = 4.dp)
@@ -101,7 +110,9 @@ private fun groupedShape(pos: RowPosition): RoundedCornerShape = when (pos) {
 @Composable
 fun SettingsScreen(
     repo: GrawdRepository,
+    releases: ReleaseChecker,
     onBack: () -> Unit,
+    onOpenReleaseNotes: () -> Unit,
     onToggleKeepAlive: (Boolean) -> Unit,
 ) {
     val palette = LocalGrawdPalette.current
@@ -116,6 +127,15 @@ fun SettingsScreen(
     val keepAlive by repo.settings.keepAlive.collectAsState()
     val backgroundLink by repo.settings.backgroundLink.collectAsState()
     val showGrawd by repo.settings.showGrawd.collectAsState()
+    val update by releases.state.collectAsState()
+    val scope = rememberCoroutineScope()
+    var updateCheck by remember { mutableStateOf(UpdateCheck.NONE) }
+
+    fun checkForUpdate() {
+        if (updateCheck == UpdateCheck.RUNNING) return
+        updateCheck = UpdateCheck.RUNNING
+        scope.launch { updateCheck = if (releases.check(force = true)) UpdateCheck.ANSWERED else UpdateCheck.FAILED }
+    }
 
     var showUsageSheet by remember { mutableStateOf(false) }
     var showWorkstationSheet by remember { mutableStateOf(false) }
@@ -169,6 +189,7 @@ fun SettingsScreen(
                 onClick = {
                     repo.refreshStatus(forceUsage = true)
                     if (connection is ConnectionState.Disconnected) repo.connect()
+                    checkForUpdate()
                 },
             )
         }
@@ -228,6 +249,18 @@ fun SettingsScreen(
         }
 
         Spacer(Modifier.height(18.dp))
+
+        val newRelease = update.newRelease
+        if (newRelease != null && !update.isSkipped) {
+            ExpressiveSettingsRow(
+                icon = Icons.Rounded.SystemUpdate,
+                title = s.updateAvailable,
+                position = RowPosition.SINGLE,
+                trailingContent = { AccentPill(newRelease.tagName) },
+                onClick = onOpenReleaseNotes,
+            )
+            Spacer(Modifier.height(18.dp))
+        }
 
         // Group 1: Workstation, Usage, Capabilities (Expressive 2dp gap grouped pills)
         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -317,7 +350,26 @@ fun SettingsScreen(
 
         Spacer(Modifier.height(18.dp))
 
-        // Group 3: Unpair
+        // Group 3: Version, unless a new one is announced at the top
+        if (!update.showBadge) {
+            val version = "v${update.currentVersion}"
+            ExpressiveSettingsRow(
+                icon = if (newRelease != null) Icons.Rounded.SystemUpdate else Icons.Rounded.Info,
+                title = if (newRelease != null) s.update else s.appVersion,
+                position = RowPosition.SINGLE,
+                trailingText = when {
+                    newRelease != null -> s.skippedRelease(newRelease.tagName)
+                    updateCheck == UpdateCheck.ANSWERED -> "$version · ${s.upToDate}"
+                    updateCheck == UpdateCheck.FAILED -> s.updateCheckFailed
+                    else -> version
+                },
+                trailingContent = if (newRelease == null && updateCheck == UpdateCheck.RUNNING) ({ CheckingSpinner() }) else null,
+                onClick = if (newRelease != null) onOpenReleaseNotes else ::checkForUpdate,
+            )
+            Spacer(Modifier.height(18.dp))
+        }
+
+        // Group 4: Unpair
         ExpressiveSettingsRow(
             icon = Icons.Rounded.LinkOff,
             title = s.unpairWorkstation,
@@ -443,6 +495,32 @@ private fun ExpressiveSettingsRow(
             )
         }
     }
+}
+
+@Composable
+private fun AccentPill(text: String) {
+    val palette = LocalGrawdPalette.current
+    Text(
+        text = text,
+        fontSize = 13.sp,
+        fontWeight = FontWeight.SemiBold,
+        color = palette.accent,
+        maxLines = 1,
+        modifier = Modifier
+            .clip(CircleShape)
+            .background(palette.accentSoft)
+            .padding(horizontal = 10.dp, vertical = 3.dp),
+    )
+}
+
+@Composable
+private fun CheckingSpinner() {
+    val label = LocalStrings.current.checkingForUpdates
+    CircularProgressIndicator(
+        color = LocalGrawdPalette.current.accent,
+        strokeWidth = 2.dp,
+        modifier = Modifier.size(18.dp).semantics { contentDescription = label },
+    )
 }
 
 @Composable

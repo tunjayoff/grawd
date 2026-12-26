@@ -52,6 +52,7 @@ What mattered to me while building it:
 - **New sessions from anywhere:** pick a folder on the PC, a model and a mode
 - **Notifications** when a turn ends or the agent needs you, with Allow, Deny and Reply right there
 - **Search** through all your past conversations
+- **Update notice** when a new release is out, with its notes. You can skip a version
 - **Photos, voice input and slash commands** in the message box
 - English and Turkish, dark and light
 
@@ -107,7 +108,7 @@ You need an Android 9+ phone, Node.js 22.16+ or 24+, and `agy`, signed in.
 
 ## Before you pair
 
-Whoever holds the pairing link can run commands on your PC through `agy`. Treat it like a password. All traffic is encrypted and the app only talks to the PC whose fingerprint you confirmed. The details are in [How it works](docs/how-it-works.md#security).
+Whoever holds the pairing link can run commands on your PC through `agy`. Treat it like a password. All traffic is encrypted and the app only talks to the PC whose fingerprint you confirmed. The one exception: it asks GitHub for the latest Grawd release, at most every six hours unless you tap refresh in the settings. The details are in [How it works](docs/how-it-works.md#security).
 
 ## License
 

@@ -142,6 +142,19 @@ import kotlinx.coroutines.launch
 private enum class SessionViewFilter { ACTIVE, ARCHIVED, ALL }
 private enum class SessionGroupBy { NONE, DATE, STATUS, FOLDER }
 
+/** In the corner of a round button of 44 dp, its center lies on the edge of the circle. The button itself has to tell what it means. */
+@Composable
+private fun UpdateDot(modifier: Modifier = Modifier) {
+    val palette = LocalGrawdPalette.current
+    Box(
+        modifier = modifier
+            .size(13.dp)
+            .background(palette.canvas, CircleShape)
+            .padding(2.dp)
+            .background(palette.accent, CircleShape),
+    )
+}
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun SessionsScreen(
@@ -150,6 +163,7 @@ fun SessionsScreen(
     onOpenSession: (SessionSummary) -> Unit,
     onOpenCreatedSession: (String) -> Unit,
     onOpenSettings: () -> Unit,
+    hasUpdate: Boolean = false,
     clock: () -> Instant = Instant::now,
 ) {
     val palette = LocalGrawdPalette.current
@@ -318,11 +332,14 @@ fun SessionsScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                CircleIconPill(
-                    icon = Icons.Rounded.Menu,
-                    contentDescription = s.settings,
-                    onClick = onOpenSettings,
-                )
+                Box {
+                    CircleIconPill(
+                        icon = Icons.Rounded.Menu,
+                        contentDescription = if (hasUpdate) s.settingsWithUpdate else s.settings,
+                        onClick = onOpenSettings,
+                    )
+                    if (hasUpdate) UpdateDot(Modifier.align(Alignment.TopEnd))
+                }
 
                 // Expressive split pill pair: [ Search | ⋮ ]
                 Box {

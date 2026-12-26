@@ -44,6 +44,7 @@ import com.tunjayoff.grawd.data.GrawdRepository
 import com.tunjayoff.grawd.data.isConversationId
 import com.tunjayoff.grawd.service.GrawdBackgroundService
 import com.tunjayoff.grawd.ui.components.PairingConfirmDialog
+import com.tunjayoff.grawd.ui.components.ReleaseNotesSheet
 import com.tunjayoff.grawd.ui.screens.ChatScreen
 import com.tunjayoff.grawd.ui.screens.PairingScreen
 import com.tunjayoff.grawd.ui.screens.SessionsScreen
@@ -67,12 +68,14 @@ class MainActivity : ComponentActivity() {
     private val notifPermLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) {}
 
     private var pendingDeepLinkSessionId = mutableStateOf<String?>(null)
+    private var pendingReleaseNotes = mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
         val repo = (application as GrawdApp).repository
+        val releases = (application as GrawdApp).releases
         // Recreating the activity, or reopening it from Recents, delivers the original intent once more
         val isReplay = savedInstanceState != null ||
             intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0
@@ -91,12 +94,16 @@ class MainActivity : ComponentActivity() {
             val themeMode by repo.settings.themeMode.collectAsState()
             val language by repo.settings.language.collectAsState()
             val openFromNotif by pendingDeepLinkSessionId
+            val openNotesFromNotif by pendingReleaseNotes
+            val update by releases.state.collectAsState()
             val backgroundLink by repo.settings.backgroundLink.collectAsState()
             val proposedPairing by repo.proposedPairing.collectAsState()
 
             var currentScreen by rememberSaveable(stateSaver = ScreenSaver) { mutableStateOf(Screen.SESSIONS) }
             var parentSessionStack by rememberSaveable(stateSaver = SessionIdsSaver) { mutableStateOf(emptyList()) }
             var openSessionId by rememberSaveable { mutableStateOf<String?>(null) }
+            // Which release rather than whether: the sheet must not come back by itself with a later one
+            var shownNotesTag by rememberSaveable { mutableStateOf<String?>(null) }
             val settingsProgress = rememberSaveable(saver = LayerProgressSaver) { Animatable(0f) }
             val chatProgress = rememberSaveable(saver = LayerProgressSaver) { Animatable(0f) }
             val navScope = rememberCoroutineScope()
@@ -179,6 +186,24 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
+            fun openReleaseNotes() {
+                shownNotesTag = releases.state.value.newRelease?.tagName
+            }
+
+            LaunchedEffect(openNotesFromNotif) {
+                if (!openNotesFromNotif) return@LaunchedEffect
+                pendingReleaseNotes.value = false
+                openReleaseNotes()
+                if (!repo.settings.pairing.value.isPaired) return@LaunchedEffect // No settings yet, but the notes can be read
+                currentScreen = Screen.SESSIONS
+                parentSessionStack = emptyList()
+                repo.closeActiveSession()
+                navScope.launch {
+                    chatProgress.snapTo(0f)
+                    settingsProgress.animateTo(1f, drawerSpring)
+                }
+            }
+
             GrawdTheme(themeMode = themeMode, language = language) {
                 proposedPairing?.let { proposal ->
                     PairingConfirmDialog(
@@ -186,6 +211,18 @@ class MainActivity : ComponentActivity() {
                         current = pairing,
                         onConfirm = repo::confirmProposedPairing,
                         onReject = repo::rejectProposedPairing,
+                    )
+                }
+                update.newRelease?.takeIf { it.tagName == shownNotesTag }?.let { release ->
+                    ReleaseNotesSheet(
+                        release = release,
+                        currentVersion = update.currentVersion,
+                        isSkipped = update.isSkipped,
+                        onSkip = {
+                            releases.skip(release.tagName)
+                            shownNotesTag = null
+                        },
+                        onDismiss = { shownNotesTag = null },
                     )
                 }
                 val chromeBg = LocalGrawdPalette.current.chrome
@@ -281,6 +318,7 @@ class MainActivity : ComponentActivity() {
                                         openChatAnimated()
                                     },
                                     onOpenSettings = { openSettingsAnimated() },
+                                    hasUpdate = update.showBadge,
                                 )
                                 if (showScrim) {
                                     Box(
@@ -305,7 +343,9 @@ class MainActivity : ComponentActivity() {
                                 ) {
                                     SettingsScreen(
                                         repo = repo,
+                                        releases = releases,
                                         onBack = { closeSettingsAnimated() },
+                                        onOpenReleaseNotes = { openReleaseNotes() },
                                         onToggleKeepAlive = { enabled ->
                                             repo.settings.setKeepAlive(enabled)
                                         },
@@ -349,6 +389,7 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         (application as GrawdApp).repository.onAppResumed()
+        (application as GrawdApp).releases.checkInBackground()
     }
 
     override fun onPause() {
@@ -368,5 +409,10 @@ class MainActivity : ComponentActivity() {
         val sid = intent.getStringExtra(GrawdBackgroundService.EXTRA_SESSION_ID)
         // The activity is exported, so other apps can put anything here
         if (sid != null && isConversationId(sid)) pendingDeepLinkSessionId.value = sid
+        if (intent.getBooleanExtra(EXTRA_OPEN_RELEASE_NOTES, false)) pendingReleaseNotes.value = true
+    }
+
+    companion object {
+        const val EXTRA_OPEN_RELEASE_NOTES = "open_release_notes"
     }
 }

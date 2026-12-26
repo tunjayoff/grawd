@@ -20,6 +20,8 @@ import com.tunjayoff.grawd.data.GrawdRepository
 import com.tunjayoff.grawd.data.PendingQuestion
 import com.tunjayoff.grawd.data.PermissionOption
 import com.tunjayoff.grawd.data.PermissionRequest
+import com.tunjayoff.grawd.data.Release
+import com.tunjayoff.grawd.data.ReleaseChecker
 import com.tunjayoff.grawd.ui.components.permissionDetails
 import com.tunjayoff.grawd.ui.theme.AppStrings
 import java.io.IOException
@@ -36,6 +38,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 class NotificationCoordinator(
     private val context: Context,
     private val repo: GrawdRepository,
+    private val releases: ReleaseChecker,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -79,6 +82,14 @@ class NotificationCoordinator(
             }
                 .collect { (state, enabled) -> trackOutage(state, enabled) }
         }
+
+        scope.launch {
+            releases.state.collect { update ->
+                // Skipped, or installed in the meantime
+                if (!update.showBadge) nm.cancel(TAG_UPDATE, UPDATE_NOTIF_ID)
+                releases.takeUnannounced()?.let(::showUpdate)
+            }
+        }
     }
 
     private fun isOnScreen(sessionId: String) = repo.isForeground && repo.activeChat.value?.sessionId == sessionId
@@ -92,7 +103,7 @@ class NotificationCoordinator(
             .setContentText(text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setAutoCancel(true)
-            .setContentIntent(buildOpenSessionIntent(sessionId, requestCode))
+            .setContentIntent(openApp(requestCode) { putExtra(GrawdBackgroundService.EXTRA_SESSION_ID, sessionId) })
             .setPriority(NotificationCompat.PRIORITY_HIGH)
 
     private fun showApproval(announced: PermissionRequest, isReminder: Boolean) {
@@ -231,14 +242,6 @@ class NotificationCoordinator(
         val isAudible = lastAudibleOutageAt?.let { now - it >= OUTAGE_QUIET_MS } ?: true
         if (isAudible) lastAudibleOutageAt = now
         val s = AppStrings.resolve(repo.settings.language.value)
-        val openApp = PendingIntent.getActivity(
-            context,
-            CONNECTION_ERROR_NOTIF_ID,
-            Intent(context, MainActivity::class.java).apply {
-                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            },
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
         val notification = NotificationCompat.Builder(context, GrawdApp.CHANNEL_ALERTS)
             .setSmallIcon(R.drawable.ic_stat_grawd)
             .setContentTitle(s.connectionLostNotif)
@@ -246,10 +249,24 @@ class NotificationCoordinator(
             .setAutoCancel(true)
             .setOnlyAlertOnce(true)
             .setSilent(!isAudible)
-            .setContentIntent(openApp)
+            .setContentIntent(openApp(CONNECTION_ERROR_NOTIF_ID))
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)
             .build()
         nm.notify(TAG_CONNECTION_ERROR, CONNECTION_ERROR_NOTIF_ID, notification)
+    }
+
+    private fun showUpdate(release: Release) {
+        if (!repo.settings.keepAlive.value) return
+        val s = strings
+        val notification = NotificationCompat.Builder(context, GrawdApp.CHANNEL_UPDATES)
+            .setSmallIcon(R.drawable.ic_stat_grawd)
+            .setContentTitle(s.updateNotifTitle(release.tagName))
+            .setContentText(s.updateNotifBody)
+            .setAutoCancel(true)
+            .setContentIntent(openApp(UPDATE_NOTIF_ID) { putExtra(MainActivity.EXTRA_OPEN_RELEASE_NOTES, true) })
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .build()
+        nm.notify(TAG_UPDATE, UPDATE_NOTIF_ID, notification)
     }
 
     /**
@@ -291,23 +308,23 @@ class NotificationCoordinator(
         runCatching { nm.cancel(sessionId.hashCode()) }
     }
 
-    private fun buildOpenSessionIntent(sessionId: String, requestCode: Int): PendingIntent {
-        val openIntent = Intent(context, MainActivity::class.java).apply {
+    /** [requestCode] tells the intents apart: Android compares everything but the extras. */
+    private fun openApp(requestCode: Int, addExtras: Intent.() -> Unit = {}): PendingIntent = PendingIntent.getActivity(
+        context,
+        requestCode,
+        Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            putExtra(GrawdBackgroundService.EXTRA_SESSION_ID, sessionId)
-        }
-        return PendingIntent.getActivity(
-            context,
-            requestCode,
-            openIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
-    }
+            addExtras()
+        },
+        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+    )
 
     companion object {
         private const val LEGACY_STATUS_NOTIFICATION_ID = 1001
         private const val CONNECTION_ERROR_NOTIF_ID = 1002
         private const val TAG_CONNECTION_ERROR = "connection-error"
+        private const val UPDATE_NOTIF_ID = 1003
+        private const val TAG_UPDATE = "app-update"
         private const val SESSION_TAG_PREFIX = "session-"
         private val APPROVAL_NOTIF_ID = "approval".hashCode()
 

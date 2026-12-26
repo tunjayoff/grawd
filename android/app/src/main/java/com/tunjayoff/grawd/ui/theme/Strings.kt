@@ -476,6 +476,30 @@ data class AppStrings(
         }
     val searchUnsupported: String get() = if (isTurkish) "Sohbetlerde aramak için PC'deki Grawd'ı güncelle." else "Update Grawd on the PC to search in chats."
 
+    /** For dates and names of days. */
+    val locale: Locale get() = if (isTurkish) Locale.forLanguageTag("tr-TR") else Locale.ENGLISH
+
+    val updateAvailable: String get() = if (isTurkish) "Güncelleme var" else "Update available"
+    val update: String get() = if (isTurkish) "Güncelleme" else "Update"
+    val settingsWithUpdate: String get() = if (isTurkish) "Ayarlar, güncelleme var" else "Settings, update available"
+    val appVersion: String get() = if (isTurkish) "Uygulama sürümü" else "App version"
+    val upToDate: String get() = if (isTurkish) "Güncel" else "Up to date"
+    val checkingForUpdates: String get() = if (isTurkish) "Güncellemeler kontrol ediliyor" else "Checking for updates"
+    val updateCheckFailed: String get() = if (isTurkish) "Kontrol edilemedi" else "Couldn't check"
+    val openOnGitHub: String get() = if (isTurkish) "GitHub'da aç" else "Open on GitHub"
+    val skipThisVersion: String get() = if (isTurkish) "Bu sürümü pas geç" else "Skip this version"
+    val versionIsSkipped: String get() = if (isTurkish) "Bu sürümü pas geçtin" else "You skipped this version"
+    val noReleaseNotes: String get() = if (isTurkish) "Bu sürüm için not yazılmamış." else "This release has no notes."
+    val noBrowserApp: String get() = if (isTurkish) "Bağlantıyı açacak bir tarayıcı yok." else "There is no browser to open the link."
+    val updatesChannelName: String get() = if (isTurkish) "Uygulama güncellemeleri" else "App updates"
+    val updatesChannelDescription: String
+        get() = if (isTurkish) "Grawd'ın yeni bir sürümü çıktığında bir kez bildirir" else "Notifies once when a new version of Grawd is out"
+    val updateNotifBody: String get() = if (isTurkish) "Sürüm notlarını görmek için dokun" else "Tap to view release notes"
+
+    fun updateNotifTitle(tag: String): String = if (isTurkish) "Grawd $tag çıktı" else "Grawd $tag is available"
+
+    fun skippedRelease(tag: String): String = if (isTurkish) "$tag · Pas geçildi" else "$tag · Skipped"
+
     /** Suggested until the workstation has sent its own list. */
     val fallbackCommands: List<SlashCommandInfo>
         get() = if (isTurkish) {

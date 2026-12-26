@@ -28,6 +28,7 @@ import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.tunjayoff.grawd.FakeGitHub
 import com.tunjayoff.grawd.FakeKeystore
 import com.tunjayoff.grawd.data.AppLanguage
 import com.tunjayoff.grawd.data.ConnectionState
@@ -84,6 +85,7 @@ class ScreenStatesTest {
 
     private val workstation = FakeWorkstation()
     private lateinit var repo: GrawdRepository
+    private val releases = FakeGitHub().checker(ApplicationProvider.getApplicationContext())
 
     @Before
     fun setUp() {
@@ -275,7 +277,7 @@ class ScreenStatesTest {
     fun `staying connected asks Android to spare the app while the phone sleeps`() {
         val app = ApplicationProvider.getApplicationContext<Application>()
         connect()
-        show { SettingsScreen(repo, onBack = {}, onToggleKeepAlive = {}) }
+        show { SettingsScreen(repo, releases, onBack = {}, onOpenReleaseNotes = {}, onToggleKeepAlive = {}) }
         compose.onNodeWithText(s.notifications).performClick()
         waitForText(s.backgroundLinkTitle)
         compose.onNodeWithText(s.sleepHint).assertDoesNotExist()
@@ -292,7 +294,7 @@ class ScreenStatesTest {
         ShadowBuild.setManufacturer("Xiaomi")
         val app = ApplicationProvider.getApplicationContext<Application>()
         connect()
-        show { SettingsScreen(repo, onBack = {}, onToggleKeepAlive = {}) }
+        show { SettingsScreen(repo, releases, onBack = {}, onOpenReleaseNotes = {}, onToggleKeepAlive = {}) }
         compose.onNodeWithText(s.notifications).performClick()
         waitForText(s.backgroundLinkTitle)
         compose.onNodeWithText(s.autostartHint).assertDoesNotExist()
@@ -472,7 +474,7 @@ class ScreenStatesTest {
         val items = (1..5).joinToString(",") { """{"group":"Group $it","window":"Daily","remainingPercent":50}""" }
         workstation.reply("GET /api/status", """{"ok":true,"machineName":"pc","usage":{"items":[$items]}}""")
         connect()
-        show { SettingsScreen(repo, onBack = {}, onToggleKeepAlive = {}) }
+        show { SettingsScreen(repo, releases, onBack = {}, onOpenReleaseNotes = {}, onToggleKeepAlive = {}) }
         compose.onNodeWithText(s.usage).performScrollTo().performClick()
         compose.onNodeWithText("Group 5", substring = true).performScrollTo().assertIsDisplayed()
     }
@@ -481,7 +483,7 @@ class ScreenStatesTest {
     @Config(qualifiers = "w640dp-h360dp")
     fun `a pairing can be saved in landscape`() {
         connect()
-        show { SettingsScreen(repo, onBack = {}, onToggleKeepAlive = {}) }
+        show { SettingsScreen(repo, releases, onBack = {}, onOpenReleaseNotes = {}, onToggleKeepAlive = {}) }
         compose.onAllNodesWithText(s.workstation).onFirst().performScrollTo().performClick()
         compose.onNodeWithText(s.edit).performScrollTo().performClick()
         compose.onNodeWithText(s.saveAndReconnect).performScrollTo().assertIsDisplayed()

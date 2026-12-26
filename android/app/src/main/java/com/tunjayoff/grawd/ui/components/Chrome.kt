@@ -310,8 +310,7 @@ private fun formatResetTime(raw: String, s: AppStrings): String {
     return try {
         val instant = Instant.parse(raw)
         val local = instant.atZone(ZoneId.systemDefault())
-        val locale = if (s.isTurkish) java.util.Locale.forLanguageTag("tr-TR") else java.util.Locale.ENGLISH
-        s.resetsAt(local.format(DateTimeFormatter.ofPattern("EEE HH:mm", locale)))
+        s.resetsAt(local.format(DateTimeFormatter.ofPattern("EEE HH:mm", s.locale)))
     } catch (_: Exception) {
         ""
     }

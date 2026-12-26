@@ -164,7 +164,8 @@ For that to work while you use other apps, turn on *Settings → Notifications �
 
 ## Security
 
-- All traffic is TLS. The daemon creates its own key in `~/.config/grawd/tls/`; the pairing link carries the key's fingerprint, and the app talks to nothing else. This works the same over Wi-Fi, Tailscale and USB because it does not depend on addresses or names.
+- All traffic is TLS. The daemon creates its own key in `~/.config/grawd/tls/`; the pairing link carries the key's fingerprint, and the app accepts no other PC. This works the same over Wi-Fi, Tailscale and USB because it does not depend on addresses or names.
+- Besides the PC, the app only asks GitHub (`api.github.com`) for the latest release of Grawd: when it is opened, at most every six hours, and when you tap refresh or the version in the settings. The request carries the version of the app and nothing about you, the PC or your sessions. The app installs nothing itself; it opens the release page in the browser, and only one of this repository.
 - A pairing link opened on the phone only takes effect after confirmation. Compare the fingerprint with the output of `npm run pair`.
 - The access token is stored encrypted with the Android Keystore and is only sent in the `Authorization` header. It does not expire by itself; renew it with `--rotate-token` or in the app under *Settings → Workstation*.
 - Whoever has the token can run commands on the PC through `agy`. File previews are limited to the home directory, without credential folders such as `~/.ssh` or browser profiles.
