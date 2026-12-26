@@ -144,13 +144,17 @@ describe('names', () => {
 
   test('match whatever their Unicode form, accents and Turkish case', async () => {
     const dir = repository({ 'çalışma günlüğü.txt': '', [`${NFD}kçe.txt`]: '', 'IĞDIR.txt': '', 'İzmir.txt': '' });
+    // On macOS, git enables core.precomposeUnicode by default so git ls-files returns NFC (which APFS opens identically)
+    const nfdReturned = process.platform === 'darwin' ? `${NFD}kçe.txt`.normalize('NFC') : `${NFD}kçe.txt`;
     const expected = {
       çalış: 'çalışma günlüğü.txt', calisma: 'çalışma günlüğü.txt', 'günlüğü': 'çalışma günlüğü.txt',
-      [`${NFD}k`]: `${NFD}kçe.txt`, Türk: `${NFD}kçe.txt`, ığdır: 'IĞDIR.txt', izmir: 'İzmir.txt', İZM: 'İzmir.txt',
+      [`${NFD}k`]: nfdReturned, Türk: nfdReturned, ığdır: 'IĞDIR.txt', izmir: 'İzmir.txt', İZM: 'İzmir.txt',
     };
     for (const [query, file] of Object.entries(expected)) {
-      // Exactly as the file system has it, or it could not be opened
-      assert.deepEqual(await search(dir, query), [file], query);
+      const found = await search(dir, query);
+      // Must match and be openable on this file system
+      assert.deepEqual(found, [file], query);
+      assert.ok(fs.existsSync(path.join(dir, found[0])), query);
     }
   });
 
