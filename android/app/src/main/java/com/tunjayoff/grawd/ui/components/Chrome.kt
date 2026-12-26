@@ -90,9 +90,17 @@ fun CircleIconPill(
     }
 }
 
+/** How full the context of a chat is, or null when the workstation does not tell although there is a reply ([hasReply]), which must have used some. */
+internal fun contextPercent(usage: SessionUsage?, hasReply: Boolean): Int? = when {
+    usage != null && usage.size > 0 -> ((usage.used.toFloat() / usage.size.toFloat()) * 100f).toInt().coerceIn(0, 100)
+    hasReply -> null
+    else -> 0
+}
+
+/** The context of the chat, and nothing else: the limits of the plan are in the sheet that it opens. */
 @Composable
-fun UsageRingButton(
-    percent: Int,
+fun ContextRingButton(
+    percent: Int?,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     shape: Shape = CircleShape,
@@ -100,8 +108,8 @@ fun UsageRingButton(
 ) {
     val palette = LocalGrawdPalette.current
     val s = LocalStrings.current
-    val clamped = percent.coerceIn(0, 100)
-    val label = "${s.usage}: ${s.percentUsed(clamped)}"
+    val clamped = (percent ?: 0).coerceIn(0, 100)
+    val label = if (percent == null) s.contextWindow else "${s.contextWindow}: ${s.percentUsed(clamped)}"
     val arcColor = when {
         clamped >= 90 -> palette.rose
         clamped >= 70 -> palette.amber
@@ -140,7 +148,7 @@ fun UsageRingButton(
             }
         }
         Text(
-            text = "$clamped",
+            text = if (percent == null) "–" else "$clamped",
             fontSize = 11.sp,
             fontWeight = FontWeight.SemiBold,
             letterSpacing = (-0.3).sp,

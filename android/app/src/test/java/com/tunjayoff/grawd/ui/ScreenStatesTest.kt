@@ -221,7 +221,7 @@ class ScreenStatesTest {
     fun `the buttons of a chat are described in the language of the app`() {
         showChat(language = AppLanguage.TURKISH)
         val t = TurkishStrings
-        for (label in listOf(t.send, t.attachImage, t.executionMode, t.voiceInput, "${t.usage}: ${t.percentUsed(0)}")) {
+        for (label in listOf(t.send, t.attachImage, t.executionMode, t.voiceInput, t.contextWindow)) {
             compose.onNodeWithContentDescription(label).assertExists()
         }
     }

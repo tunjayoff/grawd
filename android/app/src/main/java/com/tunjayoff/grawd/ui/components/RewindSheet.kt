@@ -140,10 +140,13 @@ internal fun RewindSheet(
             )
             val known = preview
             if (known != null) {
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(s.rewindRemoves(known.removedMessages), fontSize = 14.sp, color = palette.textPrimary)
-                    if (known.startsNewSession) Note(s.rewindStartsNewSession)
-                }
+                // Before the first message, agy begins another session and leaves this one as it is: nothing is removed
+                Text(
+                    text = if (known.startsNewSession) s.rewindStartsNewSession else s.rewindRemoves(known.removedMessages),
+                    fontSize = 14.sp,
+                    lineHeight = 20.sp,
+                    color = palette.textPrimary,
+                )
                 Column(modifier = Modifier.selectableGroup(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     ScopeChoice(
                         title = s.rewindChatOnly,

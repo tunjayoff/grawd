@@ -49,6 +49,7 @@ import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.tunjayoff.grawd.data.ApiException
 import com.tunjayoff.grawd.data.AppLanguage
+import com.tunjayoff.grawd.data.BackgroundTaskInfo
 import com.tunjayoff.grawd.data.ChatMatch
 import com.tunjayoff.grawd.data.ChatMatchesResponse
 import com.tunjayoff.grawd.data.GrawdRepository
@@ -63,6 +64,7 @@ import com.tunjayoff.grawd.data.RewindPreview
 import com.tunjayoff.grawd.data.RewindScope
 import com.tunjayoff.grawd.data.SlashCommandInfo
 import com.tunjayoff.grawd.data.StopTarget
+import com.tunjayoff.grawd.data.SubagentSummary
 import com.tunjayoff.grawd.data.TerminalKeyReceipt
 import com.tunjayoff.grawd.data.TerminalPanel
 import com.tunjayoff.grawd.data.TerminalScreen
@@ -77,6 +79,7 @@ import com.tunjayoff.grawd.ui.components.MarkdownView
 import com.tunjayoff.grawd.ui.components.PairingConfirmDialog
 import com.tunjayoff.grawd.ui.components.PermissionDockPanel
 import com.tunjayoff.grawd.ui.components.QuestionDockPanel
+import com.tunjayoff.grawd.ui.components.SessionOverviewSheet
 import com.tunjayoff.grawd.ui.components.ChatSearch
 import com.tunjayoff.grawd.ui.components.ChatSearchBar
 import com.tunjayoff.grawd.ui.components.MAX_TITLE_CHARS
@@ -723,6 +726,40 @@ class CardsTest {
         dismissed = 0
         thoughts.value = listOf("nothing but a thought")
         compose.onNodeWithText("nothing but a thought").assertExists()
+        pressBack()
+        assertEquals(1, dismissed)
+    }
+
+    @Test
+    fun `Back leads from the details of a task to the list, and from there out`() {
+        val repo = GrawdRepository(ApplicationProvider.getApplicationContext())
+        val tasks = listOf(BackgroundTaskInfo(id = "s/task-1", shortId = "task-1", title = "Dev server", command = "npm run dev"))
+        val agents = listOf(SubagentSummary(id = "a", title = "Runner", status = "active"))
+        var dismissed by mutableIntStateOf(0)
+        compose.setContent {
+            GrawdTheme(themeMode = ThemeMode.DARK, language = AppLanguage.ENGLISH) {
+                if (dismissed == 0) {
+                    SessionOverviewSheet(
+                        repo, cwd = "/w", backgroundTasks = tasks, plan = emptyList(), subagents = agents, artifacts = emptyList(),
+                        onOpenSubagent = {}, onOpenArtifact = {}, onDismiss = { dismissed++ },
+                    )
+                }
+            }
+        }
+        fun pressBack() {
+            compose.runOnIdle { (ShadowDialog.getLatestDialog() as ComponentDialog).onBackPressedDispatcher.onBackPressed() }
+            compose.waitForIdle()
+        }
+        repeat(2) {
+            compose.onNodeWithText("Dev server").performClick()
+            compose.onNodeWithText("npm run dev").assertExists()
+            pressBack()
+            compose.onNodeWithText("npm run dev").assertDoesNotExist()
+            compose.onNodeWithText(EnglishStrings.agents).assertExists()
+            assertEquals(0, dismissed)
+        }
+        compose.onNodeWithText(EnglishStrings.agents).performClick()
+        compose.onNodeWithText("Runner").assertExists()
         pressBack()
         assertEquals(1, dismissed)
     }

@@ -23,7 +23,7 @@ const AGENT_FILES = /^\s*(?:Workspace|Global): /;
 const TASK_ROW = /^[> ] \S \[(\d\d):(\d\d):(\d\d)\] (.+?) {2,}(\S+(?: \S+)*)$/;
 const AGENT_ROW = /^[> ] +\|_ \S+ Agent\((.+?)\)(?: · | {2,})/;
 const FOLDED_AGENTS = /^[> ] ▸ .*\(\d+ running\b/;
-const ENDED_AGENT = / {2,}(?:Killed|Done|Failed)\b[^│]*$/;
+const ENDED_AGENT = / {2,}(?:Killed|Done|Failed)(?: · [^│]*)?$/; // At work, it says there what the agent does, such as "Failed tests rerun · 14s"
 const PAGE_ID = /^\s*ID: ([0-9a-f-]{36})$/;
 const ENDED = /\b(?:done|killed|failed)\b/i;
 

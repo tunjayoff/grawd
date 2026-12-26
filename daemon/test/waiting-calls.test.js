@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { after, before, describe, test } from 'node:test';
-import { addConversation, appendSteps, createDatabase, startDaemon, transcriptPath } from './helpers/harness.js';
+import { addConversation, appendSteps, createDatabase, setWaiting, startDaemon, transcriptPath } from './helpers/harness.js';
 
 const store = await import('../src/store.js');
 const { AGY_DB_PATH } = await import('../src/config.js');
@@ -196,6 +196,16 @@ describe('real server readLastCalls', () => {
     const perm = await expectPermission(parentId, subagentScreen(['echo done']));
     assert.equal(perm.isVerified, false);
     assert.deepEqual(perm.options.map((o) => o.kind), ['reject_once']);
+  });
+
+  test('the call of a subagent that also waits for its own command is known', async () => {
+    const parentId = addConversation({ running: true });
+    const subId = addSubagent(parentId, { title: 'Worker' });
+    setWaiting(subId, true);
+    appendSteps(subId, [userStep(0), plannerStep(1, [runCall('echo next')])]);
+    const perm = await expectPermission(parentId, subagentScreen(['echo next']));
+    assert.equal(perm.isVerified, true);
+    assert.equal(perm.rawInput.CommandLine, 'echo next');
   });
 
   test('a waiting call is still verified through the server', async () => {

@@ -27,6 +27,7 @@ import {
   getConversationMeta,
   getForkParent,
   hasEarlierMessages,
+  isAtWork,
   isDatabaseReadable,
   listBackgroundTasks,
   listConversations,
@@ -92,6 +93,7 @@ const REDRAW_POLLS = 6;
 const DRAFT_SETTLES_MS = 1000; // What was just sent stays in the input box until the terminal is drawn again
 const STOP_PATIENCE_MS = 5000;
 const STOP_POLL_MS = 100;
+const NOTE_PATIENCE_MS = 1000;
 /** The bridge protocol that types a key only while the cursor of a list is where it was seen. */
 const EXACT_KEYS_PROTOCOL = 4;
 /** Every key that a phone can press in a terminal. It names one of them; which screens take it, readTerminalView decides. */
@@ -322,11 +324,11 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
     return fromPhone.map(({ id, text, imageCount }) => ({ id, text, imageCount }));
   }
 
-  /** The tool calls that the agent of this session, or its running subagents, are still waiting on. */
+  /** The tool calls that the agent of this session, or its subagents at work, are still waiting on. */
   function readLastCalls(sessionId, ofSubagents) {
     if (ofSubagents) {
       return listSubagents(sessionId, acp.getLiveMap())
-        .filter((agent) => agent.status === 'running' && !agent.killed)
+        .filter(isAtWork)
         .flatMap((agent) => readWaitingCalls(agent.id).map((call) => ({ ...call, agentId: agent.id, agentTitle: agent.title })));
     }
     return readWaitingCalls(sessionId);
@@ -859,7 +861,6 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
 
   const findTask = (sessionId, id) => listBackgroundTasks(sessionId, acp.getLiveMap()).find((task) => task.id === id);
   const findAgent = (sessionId, id) => listSubagents(sessionId, acp.getLiveMap()).find((agent) => agent.id === id);
-  const isAtWork = (item) => item?.status === 'running' && !item.killed;
 
   /**
    * Stops a background task ("task") or a subagent ("agent") in the terminal of the session, or everything that an agent
@@ -887,6 +888,8 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
       else if (item.command) await stopTaskInTerminal({ ...terminal, task: item });
       // Neither the terminal nor agy's files would tell for sure what has become of a timer
       else throw new HttpError(409, 'Timers can only be stopped on the PC.', { code: 'stop_not_supported' });
+      // agy notes who has stopped a subagent a moment after it has
+      for (const end = Date.now() + NOTE_PATIENCE_MS; kind === 'agent' && find()?.status === 'idle' && Date.now() < end;) await sleep(STOP_POLL_MS);
     });
     await publishSessionState(sessionId);
     return { ok: true, via: 'terminal' };

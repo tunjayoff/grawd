@@ -272,7 +272,17 @@ data class SubagentSummary(
     val stepCount: Int = 0,
     val updatedAt: String = "",
     val killed: Boolean = false,
-)
+) {
+    /** Also "active", which is a subagent that waits for a command of its own. */
+    val isAtWork: Boolean get() = !killed && status in WORKING_STATUSES
+
+    /** Before it was done. */
+    val isStopped: Boolean get() = status == "stopped"
+
+    private companion object {
+        val WORKING_STATUSES = setOf("running", "active", "waiting_approval")
+    }
+}
 
 @Serializable
 data class BackgroundTaskInfo(

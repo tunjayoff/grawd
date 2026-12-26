@@ -158,7 +158,8 @@ import com.tunjayoff.grawd.ui.components.TerminalScreenSheet
 import com.tunjayoff.grawd.ui.components.SheetCommand
 import com.tunjayoff.grawd.ui.components.StreamingMarkdownView
 import com.tunjayoff.grawd.ui.components.UsageBottomSheet
-import com.tunjayoff.grawd.ui.components.UsageRingButton
+import com.tunjayoff.grawd.ui.components.ContextRingButton
+import com.tunjayoff.grawd.ui.components.contextPercent
 import com.tunjayoff.grawd.ui.components.codeLines
 import com.tunjayoff.grawd.ui.components.extractActivityImages
 import com.tunjayoff.grawd.ui.components.rememberCodePanel
@@ -449,7 +450,11 @@ fun ChatScreen(
     suspend fun rewindTo(message: DisplayItem.User, scope: RewindScope) {
         val result = repo.rewindSession(state.sessionId, message.messageId, scope)
         draft.reuse(result.text)
-        if (!result.isBoxClear) context.showNote(s.rewindBoxNotClear)
+        tail.jumps++ // The message was somewhere above, and the end is another one now
+        when {
+            result.startsNewSession -> context.showNote(if (result.isBoxClear) s.rewoundToStart else s.rewoundToStartBoxNotClear)
+            !result.isBoxClear -> context.showNote(s.rewindBoxNotClear)
+        }
         rewindTarget = null // Last, because this runs for as long as the sheet is open
     }
     state.terminalMovedTo?.let { next ->
@@ -497,16 +502,8 @@ fun ChatScreen(
         // Older apps would send it as a prompt, so the workstation does not list it
         if (offered.isEmpty() || !state.actions.canRename) offered else offered + SlashCommandInfo("rename", s.renameCommandHint)
     }
-    val usageRingPct = remember(state.usage, usage) {
-        val u = state.usage
-        if (u != null && u.size > 0 && u.used > 0) {
-            ((u.used.toFloat() / u.size.toFloat()) * 100f).toInt().coerceIn(0, 100)
-        } else {
-            val item = usage.items.firstOrNull {
-                it.group.contains("Gemini", ignoreCase = true) && it.window.contains("Weekly", ignoreCase = true)
-            } ?: usage.items.firstOrNull()
-            if (item != null) (100 - item.remainingPercent).coerceIn(0, 100) else 0
-        }
+    val contextPct = remember(state.usage, displayItems) {
+        contextPercent(state.usage, hasReply = displayItems.any { it is DisplayItem.AssistantReply })
     }
 
     val statusStrip = remember(state.backgroundTasks, state.subagents, state.plan, state.artifacts, s) { statusStripOf(state, s) }
@@ -583,8 +580,8 @@ fun ChatScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
-                    UsageRingButton(
-                        percent = usageRingPct,
+                    ContextRingButton(
+                        percent = contextPct,
                         width = 48.dp,
                         shape = RoundedCornerShape(
                             topStart = 22.dp,
@@ -645,7 +642,7 @@ fun ChatScreen(
                             )
                         }
                         if (state.subagents.isNotEmpty()) {
-                            val runningSubCount = state.subagents.count { it.status == "running" }
+                            val runningSubCount = state.subagents.count { it.isAtWork }
                             DropdownMenuItem(
                                 text = {
                                     Text(
@@ -1350,20 +1347,27 @@ private fun FollowTail(listState: LazyListState, tail: Tail, isRunning: Boolean,
         // Changes of the layout that are not caused by new messages, like an expanded table, must not scroll
         var settledCount = listState.layoutInfo.totalItemsCount
         var isSettled = true
+        // Whoever wanted to see the end keeps it while the keyboard opens and the message box grows with its text
+        var holdsEnd = false
+        var settledHeight = listState.layoutInfo.viewportSize.height
         snapshotFlow { Triple(listState.isScrollInProgress, listState.layoutInfo, tail.jumps) }.collect { (isScrolling, layout, wanted) ->
             val last = layout.totalItemsCount - 1
             if (wanted != jumps) {
                 jumps = wanted
                 follows = true // Also to the message itself, which the list may not have yet
+                holdsEnd = true
                 isSettled = false
             } else if (isScrolling) {
                 follows = false // Not by this function: it does not look at the list while it scrolls it
+                holdsEnd = false
                 return@collect
             }
             if (layout.visibleItemsInfo.lastOrNull()?.index == last) follows = true
-            if (running || layout.totalItemsCount != settledCount) isSettled = false
+            val isResized = holdsEnd && layout.viewportSize.height != settledHeight
+            if (running || isResized || layout.totalItemsCount != settledCount) isSettled = false
             if (!listState.canScrollForward) {
                 settledCount = layout.totalItemsCount
+                settledHeight = layout.viewportSize.height
                 isSettled = !running
             } else if (follows && last >= 0 && !isSettled) {
                 tail.isCatchingUp = true
@@ -1372,6 +1376,7 @@ private fun FollowTail(listState: LazyListState, tail: Tail, isRunning: Boolean,
                 } catch (_: CancellationException) {
                     currentCoroutineContext().ensureActive()
                     follows = false // The user took over
+                    holdsEnd = false
                 } finally {
                     tail.isCatchingUp = false
                 }
@@ -1387,7 +1392,7 @@ private data class StatusStrip(val summary: String, val tone: Tone, val tab: Ove
 
 private fun statusStripOf(state: ActiveChatState, s: AppStrings): StatusStrip? {
     val runningTasks = state.backgroundTasks.count { it.status == "running" }
-    val runningAgents = state.subagents.count { it.status == "running" }
+    val runningAgents = state.subagents.count { it.isAtWork }
     val parts = buildList {
         if (runningTasks > 0) add(s.statusPillTasks(runningTasks))
         if (state.plan.isNotEmpty()) {

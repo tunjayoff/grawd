@@ -7,8 +7,8 @@ import { after, afterEach, beforeEach, describe, test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { AgyPanels } from './helpers/agy-panels.js';
 import {
-  addConversation, agyLog, appendSteps, createDatabase, openFakeTerminal, resetAgy, setRunning, setStepStatus, startDaemon,
-  transcriptPath, waitFor, writeStepsDb,
+  NOTES, addConversation, agyLog, appendSteps, createDatabase, leaveNote, openFakeTerminal, resetAgy, setKilled, setRunning,
+  setStepStatus, setWaiting, startDaemon, transcriptPath, waitFor, writeStepsDb,
 } from './helpers/harness.js';
 
 const store = await import('../src/store.js');
@@ -61,14 +61,20 @@ async function open({ tasks = [], agents = [], protocol = 4, atPc, shown = tasks
   for (const agent of agents) {
     agent.id = addConversation({ parentId: id, agentName: 'self', title: agent.title ?? agent.role, running: agent.status !== 'done' });
     agent.status ??= 'running';
+    if (agent.waitsFor) {
+      setWaiting(agent.id, true);
+      setWaiting(id, true);
+    }
   }
   tui = new AgyPanels({
     tasks: shown.map((task) => ({ startedAt: new Date(), status: 'running', ...task })).reverse(),
     agents: [...agents].reverse(),
     onStop: (kind, item) => {
       if (tui.isSilent) return;
-      if (kind === 'agent') setRunning(item.id, false);
-      else {
+      if (kind === 'agent') {
+        setWaiting(item.id, false);
+        setTimeout(() => leaveNote(id, NOTES.cancelled(item.id)), 50);
+      } else {
         const isIt = (task) => task.command === item.command && (task.startedAt ?? item.startedAt) === item.startedAt;
         setStepStatus(id, 2 * tasks.findIndex(isIt) + 2, CANCELLED);
       }
@@ -305,6 +311,18 @@ describe('a subagent in a terminal', () => {
     isClosed();
   });
 
+  test('is stopped while it only waits for its own command', async () => {
+    const agents = [{ role: 'Runner', waitsFor: 'Failed tests rerun' }, { role: 'Tester', waitsFor: 'Long sleep' }];
+    await open({ agents });
+    const statuses = async () => Object.fromEntries((await session()).subagents.map((agent) => [agent.title, agent.status]));
+    assert.deepEqual(await statuses(), { Runner: 'active', Tester: 'active' });
+    assert.deepEqual(await stop('agent', agents[0].id), VIA_TERMINAL);
+    assert.deepEqual(stopped(), [agents[0].id]);
+    assert.deepEqual(await statuses(), { Runner: 'stopped', Tester: 'active' }, 'at once, not only with the next change');
+    assert.equal(await stop('agent', agents[0].id), 'task_not_running');
+    isClosed();
+  });
+
   test('is found by its id when Grawd has another name for it', async () => {
     const agents = [{ role: 'One', title: 'Two' }, { role: 'Two', title: 'One' }, { role: `Long ${'name '.repeat(30)}` }];
     await open({ agents });
@@ -381,6 +399,20 @@ describe('an agent of the phone', () => {
     assert.deepEqual([live.running, await statusOf(taskId)], [false, 'stopped']);
   });
 
+  test('stops a subagent that waits for its own command', async () => {
+    await attach();
+    setStepStatus(id, 2, CANCELLED);
+    const agent = addConversation({ parentId: id, agentName: 'self', title: 'Runner' });
+    for (const waiting of [agent, id]) setWaiting(waiting, true);
+    const result = stop('all');
+    await waitFor(() => cancels().length === 1, 'the request to stop');
+    await sleep(300);
+    assert.equal((await session()).subagents[0].status, 'active', 'until agy says so');
+    for (const waiting of [agent, id]) setWaiting(waiting, false);
+    assert.deepEqual(await result, { ok: true, via: 'acp' });
+    assert.equal(await stop('all'), 'task_not_running');
+  });
+
   test('is not believed without proof', async () => {
     const taskId = await attach();
     assert.equal(await stop('all'), 'stop_unconfirmed');
@@ -438,5 +470,98 @@ describe('tasks whose agy is gone', () => {
     assert.deepEqual(statuses(), ['running', 'running']);
     setStepStatus(id, 4, CANCELLED);
     assert.deepEqual(store.listBackgroundTasks(id).map((task) => [task.command, task.status]), [['two', 'stopped'], ['one', 'running']]);
+  });
+});
+
+describe('how the work of a subagent ended', () => {
+  const START = { step_index: 0, type: 'SYSTEM_MESSAGE', source: 'SYSTEM', content: 'do it' };
+  const ANSWER = { step_index: 3, type: 'PLANNER_RESPONSE', source: 'MODEL', content: 'done' };
+  const command = (child) => [
+    { step_index: 1, type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'run_command', args: { CommandLine: '"sleep 200"' } }] },
+    { step_index: 2, type: 'GENERIC', source: 'MODEL', content: `Created At: x\nTool is running as a background task with task id: ${child}/task-2\nTask Description: sleep 200` },
+  ];
+  const back = (child) => ({ step_index: 4, type: 'SYSTEM_MESSAGE', source: 'SYSTEM', content: `[Message] timestamp=x sender=${child}/task-2 priority=HIGH content=Task id "${child}/task-2" finished with result:` });
+  const inAMinute = () => ({ at: new Date(Date.now() + 60_000) });
+
+  /** A subagent whose transcript has the steps that `steps` returns for its id. */
+  function add(steps = () => [START, ANSWER]) {
+    const child = addConversation({ parentId: id, agentName: 'self', title: 'Runner' });
+    appendSteps(child, steps(child));
+    return child;
+  }
+  const statusOfAgent = (child) => store.listSubagents(id).find((agent) => agent.id === child).status;
+
+  beforeEach(() => { id = addConversation({ cwd: home }); });
+
+  test('a person has stopped it, until it is sent on and gets done', () => {
+    const [child, other] = [add(), add()];
+    assert.equal(statusOfAgent(child), 'idle');
+    leaveNote(id, NOTES.cancelled(child));
+    assert.deepEqual([statusOfAgent(child), statusOfAgent(other)], ['stopped', 'idle']);
+    setRunning(child, true);
+    assert.equal(statusOfAgent(child), 'running');
+    setRunning(child, false);
+    leaveNote(id, NOTES.gone(child), inAMinute());
+    assert.equal(statusOfAgent(child), 'idle');
+  });
+
+  test('notes in quick succession are all read', () => {
+    const child = add();
+    for (let i = 0; i < 60; i++) {
+      const [note, expected] = i % 2 ? [NOTES.gone, 'idle'] : [NOTES.cancelled, 'stopped'];
+      leaveNote(id, note(child), { at: new Date(Date.now() + i * 1000) });
+      assert.equal(statusOfAgent(child), expected, `note ${i}`);
+    }
+  });
+
+  test('only agy itself is believed', () => {
+    const child = add();
+    leaveNote(id, NOTES.cancelled(child), { sender: child });
+    leaveNote(id, `I read: ${NOTES.cancelled(child)}`);
+    assert.equal(statusOfAgent(child), 'idle');
+  });
+
+  test('the main agent has killed it, which it also does to those that are done', () => {
+    const cases = [
+      ['stopped', () => [START]],
+      ['stopped', (child) => [START, ...command(child)]],
+      ['stopped', (child) => [START, ...command(child), ANSWER]],
+      ['idle', () => [START, ANSWER]],
+      ['idle', (child) => [START, ...command(child), ANSWER, back(child), { ...ANSWER, step_index: 5 }]],
+    ];
+    for (const [expected, steps] of cases) {
+      const child = add(steps);
+      setKilled(child);
+      assert.equal(statusOfAgent(child), expected, String(steps));
+    }
+  });
+
+  test('everything was stopped at once: those that had been done before stay so', () => {
+    const [finished, waiting] = [add(), add((child) => [START, ...command(child), ANSWER])];
+    assert.deepEqual([statusOfAgent(finished), statusOfAgent(waiting)], ['idle', 'idle']);
+    leaveNote(id, NOTES.all(), inAMinute());
+    assert.deepEqual([statusOfAgent(finished), statusOfAgent(waiting)], ['idle', 'stopped']);
+  });
+
+  test('a note that is still being written is read once it is complete', () => {
+    const child = add();
+    leaveNote(id, NOTES.gone(child), { at: new Date(0) });
+    const dir = path.join(path.dirname(transcriptPath(id)), '..', 'messages');
+    const file = path.join(dir, 'half.json');
+    fs.writeFileSync(file, '{"sender":"sys');
+    assert.equal(statusOfAgent(child), 'idle');
+    fs.writeFileSync(file, JSON.stringify({ sender: 'system', timestamp: new Date().toISOString(), content: NOTES.cancelled(child) }));
+    assert.equal(statusOfAgent(child), 'stopped');
+  });
+
+  test('an agy that was killed leaves it marked as waiting, but the main agent knows better', () => {
+    const child = add((it) => [START, ...command(it), ANSWER]);
+    setWaiting(child, true);
+    setWaiting(id, true);
+    assert.equal(statusOfAgent(child), 'active');
+    setWaiting(id, false); // The next agy that opens the session only corrects this one
+    assert.equal(statusOfAgent(child), 'stopped');
+    setRunning(id, true);
+    assert.equal(statusOfAgent(child), 'active', 'in a turn, nobody can tell');
   });
 });

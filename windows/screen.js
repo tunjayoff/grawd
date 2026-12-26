@@ -9,6 +9,7 @@ const MAX_PENDING_SEQUENCE = 4096;
 const ZERO_WIDTH = /^[\p{Mn}\p{Me}\u200d]$/u;
 const WIDE = /^(?:\p{Emoji_Presentation}|[\u1100-\u115f\u2e80-\u303e\u3041-\ua4cf\ua960-\ua97f\uac00-\ud7a3\uf900-\ufaff\ufe30-\ufe6f\uff01-\uff60\uffe0-\uffe6]|[\u{17000}-\u{18cff}\u{1b000}-\u{1b2ff}\u{20000}-\u{3fffd}])$/u;
 
+const widthOf = (char) => (char > '\x7f' && WIDE.test(char) ? 2 : 1);
 const clamp = (value, max) => Math.max(0, Math.min(value, max));
 
 export class Screen {
@@ -19,6 +20,7 @@ export class Screen {
     this.row = 0;
     this.col = 0;
     this.saved = [0, 0];
+    this.lastChar = ''; // What CSI b repeats
     [this.top, this.bottom] = [0, this.rows]; // The rows that scroll, without the last of these two
     this.mainCells = null; // The normal screen while a full-screen program covers it
     this.pending = '';
@@ -88,7 +90,7 @@ export class Screen {
   #print(text) {
     for (const char of text) {
       if (char > '\x7f' && (ZERO_WIDTH.test(char) || char === '\ufe0e' || char === '\ufe0f')) continue;
-      const width = char > '\x7f' && WIDE.test(char) ? Math.min(2, this.cols) : 1;
+      const width = Math.min(widthOf(char), this.cols);
       // The cursor stays behind the last column until something else is printed
       if (this.col + width > this.cols) {
         this.col = 0;
@@ -96,7 +98,13 @@ export class Screen {
       }
       this.cells[this.row].splice(this.col, width, ...[char, ''].slice(0, width));
       this.col += width;
+      this.lastChar = char;
     }
+  }
+
+  /** Prints the last character again, like tmux only up to the end of the row. agy uses this for TERM=tmux-256color. */
+  #repeat(count) {
+    if (this.lastChar) this.#print(this.lastChar.repeat(Math.min(count, Math.floor((this.cols - this.col) / widthOf(this.lastChar)))));
   }
 
   #control(char) {
@@ -129,6 +137,7 @@ export class Screen {
       this.cells = this.#blanks(this.rows);
       this.mainCells = null;
       this.saved = [0, 0];
+      this.lastChar = '';
       [this.top, this.bottom] = [0, this.rows];
       this.#move(0, 0);
     }
@@ -173,6 +182,8 @@ export class Screen {
       } else if (first === 2) {
         this.cells = this.#blanks(this.rows);
       }
+    } else if (final === 'b') {
+      this.#repeat(count);
     } else if (final === 'K') {
       if (first === 1) line.fill(' ', 0, col + 1);
       else line.fill(' ', first === 2 ? 0 : col);

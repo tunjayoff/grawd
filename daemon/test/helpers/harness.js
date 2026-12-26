@@ -69,6 +69,33 @@ export function setRunning(id, running) {
   db.close();
 }
 
+/** A subagent without a turn that waits for its own command, and the agent that waits for a subagent. */
+export function setWaiting(id, waiting) {
+  const db = new DatabaseSync(AGY_DB_PATH);
+  db.prepare("UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = ? WHERE conversation_id = ?").run(Number(waiting), id);
+  db.close();
+}
+
+export function setKilled(id) {
+  const db = new DatabaseSync(AGY_DB_PATH);
+  db.prepare("UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0, killed = 1 WHERE conversation_id = ?").run(id);
+  db.close();
+}
+
+/** What agy tells the main agent about its subagents, as 1.5.32 writes it. */
+export const NOTES = {
+  cancelled: (id) => `Subagent "${id}" has been explicitly canceled by the user and will be idle until you send a message to it directly.`,
+  gone: (id) => `Subagent ${id} has gone idle. This was the subagent's most recent response: done`,
+  all: () => '[Notice] All your subagents and background tasks have been stopped due to user force cancellation. If you want a subagent to continue working, it needs to be revived by sending it a new message.',
+};
+
+export function leaveNote(conversationId, content, { sender = 'system', at = new Date() } = {}) {
+  const dir = path.join(AGY_BRAIN_DIR, conversationId, '.system_generated', 'messages');
+  fs.mkdirSync(dir, { recursive: true });
+  const note = { id: crypto.randomUUID(), recipient: conversationId, sender, timestamp: at.toISOString(), hideFromUser: true, content };
+  fs.writeFileSync(path.join(dir, `${note.id}.json`), JSON.stringify(note));
+}
+
 export function transcriptPath(id) {
   return path.join(AGY_BRAIN_DIR, id, '.system_generated', 'logs', 'transcript.jsonl');
 }

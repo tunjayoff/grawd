@@ -240,6 +240,14 @@ describe('what the keyboard belongs to', () => {
     assert.equal(kind(CHAT, '                    │ x', ' ? all keys · alt+] chat     │ ? for shortcuts'), 'panel');
   });
 
+  test('the panel of /help, which begins with its tabs', () => {
+    const titleOf = (...rows) => readTerminalState([...BOX, ...rows, '', 'Keyboard: ↑/↓ Navigate  ←/→ Switch View  esc Close', '', STATUS]);
+    const wide = titleOf('Antigravity CLI   general    commands    shortcuts   (←/→ or tab to cycle)', 'Antigravity CLI understands your codebase');
+    assert.deepEqual([wide.kind, wide.title], ['panel', 'Help']);
+    assert.equal(titleOf(' general    commands    shortcuts', 'Antigravity CLI understands').title, 'Help', 'in a narrow terminal');
+    assert.equal(titleOf('General settings', 'x').title, 'General settings');
+  });
+
   test('approvals, also those that cannot be read', () => {
     const approval = readTerminalState([...CHAT, ...command(['   touch a.txt'])]);
     assert.deepEqual([approval.kind, approval.title], ['approval', 'Run this command?']);

@@ -37,6 +37,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -307,12 +308,12 @@ internal fun renameCommand(text: String): String? =
 
 private val RENAME_COMMAND = Regex("""/rename[ \t]+(\S.*)""", RegexOption.IGNORE_CASE)
 
-/** Commands that begin with the query first, then those that contain it, then those that only mention it. */
+/** The command itself first, then those that begin with the query, those that contain it, and those that only mention it. */
 internal fun matchCommands(query: String, commands: List<SlashCommandInfo>): List<SlashCommandInfo> {
     if (query.isEmpty()) return commands
     val (byName, others) = commands.partition { query in it.name.lowercase() }
     val (byPrefix, byInfix) = byName.partition { it.name.lowercase().startsWith(query) }
-    return byPrefix + byInfix + others.filter { query in it.description.lowercase() }
+    return byPrefix.sortedByDescending { it.name.equals(query, ignoreCase = true) } + byInfix + others.filter { query in it.description.lowercase() }
 }
 
 /** The file name that is being typed: the [query] after the "@" at [start], up to the cursor at [end]. */
@@ -369,7 +370,10 @@ private fun <T : Any> SuggestionList(
     row: @Composable RowScope.(T) -> Unit,
 ) {
     val palette = LocalGrawdPalette.current
+    // The best match comes first. A list that is kept would hold on to the row it showed before, with the new ones above it
+    val listState = remember(suggestions) { LazyListState() }
     LazyColumn(
+        state = listState,
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(max = 260.dp)

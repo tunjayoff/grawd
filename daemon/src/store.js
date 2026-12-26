@@ -9,6 +9,7 @@ import { JsonlFollower, JsonlTail, isLineStart, readLineAt, readLinesBefore } fr
 import { conversationFiles, countSteps, forgetLineage, listUserSteps, readLineage } from './lineage.js';
 import { planFromToolCall } from './plan.js';
 import { fileUriToPath } from './platform.js';
+import { wasStopped } from './subagent-ends.js';
 
 // SQLite waits synchronously, so this is also how long one locked query may stall the whole daemon
 const DB_BUSY_TIMEOUT_MS = 1000;
@@ -60,6 +61,9 @@ function quietMs(row) {
   const written = fs.statSync(getTranscriptPath(row.conversation_id), { throwIfNoEntry: false })?.mtimeMs ?? 0;
   return Date.now() - Math.max(modified, written);
 }
+
+/** agy writes the year 1 for whatever has not happened yet. */
+const realTime = (raw) => (raw && !/^[01]\d{3}-/.test(raw) ? raw : '');
 
 function normalizeStatus(row, liveState) {
   const notFullyIdle = Boolean(row.not_fully_idle);
@@ -148,7 +152,7 @@ function formatSessionRow(row, liveMap, terminalMap, unarchivedSet = null, pendi
     workspaceName: cwd ? path.basename(cwd) : '',
     stepCount: Number(row.step_count || 0),
     status,
-    updatedAt: row.last_modified_time || row.last_user_input_time || '',
+    updatedAt: realTime(row.last_modified_time) || realTime(row.last_user_input_time),
     hasPendingPermission,
     hasPendingQuestion,
     hasError,
@@ -652,6 +656,32 @@ const SUBAGENTS_SQL = `
   LIMIT 40
 `;
 
+/** Whether this item of `listSubagents` or `listBackgroundTasks` still works. "active" is a subagent that waits for its own command. */
+export const isAtWork = (item) => ['running', 'active', 'waiting_approval'].includes(item?.status) && !item.killed;
+
+const isMarkedAtWork = (row) => row.status === 'CASCADE_RUN_STATUS_RUNNING' || Boolean(row.not_fully_idle);
+
+/** Whether the main agent waits for nothing. It is only marked as idle for good once none of its subagents works any more. */
+function isDoneWithSubagents(conversationId, liveMap) {
+  if (liveMap?.get(conversationId)?.running) return false;
+  const row = conversationDb.all(META_SQL, [conversationId], DB_BUSY_TIMEOUT_MS)?.[0];
+  return Boolean(row) && !isMarkedAtWork(row);
+}
+
+/** "stopped" for a subagent that was stopped before it was done; "idle" also stands for one that is. */
+function subagentStatus(row, status, { parentConversationId, liveMap }) {
+  const isKilled = Boolean(row.killed);
+  // An agy that was killed leaves its subagents marked as waiting, and the next one never corrects that
+  const isLeftOver = status === 'active' && !isKilled && isDoneWithSubagents(parentConversationId, liveMap);
+  if (status !== 'idle' && !isKilled && !isLeftOver) return status;
+  if (isMarkedAtWork(row) && !liveMap?.has(row.conversation_id)) return 'stopped';
+  const id = row.conversation_id;
+  const isStopped = wasStopped({
+    id, parentId: parentConversationId, transcriptPath: getTranscriptPath(id), isKilled, modifiedAt: Date.parse(row.last_modified_time) || 0,
+  });
+  return isStopped ? 'stopped' : 'idle';
+}
+
 export function listSubagents(parentConversationId, liveMap = null) {
   const rows = conversationDb.all(SUBAGENTS_SQL, [parentConversationId], DB_BUSY_TIMEOUT_MS) || [];
   const roleMap = rows.length > 0 ? getTranscriptIndex(parentConversationId).subagentRoles : new Map();
@@ -665,6 +695,7 @@ export function listSubagents(parentConversationId, liveMap = null) {
       || agentName;
     return {
       ...formatted,
+      status: subagentStatus(row, formatted.status, { parentConversationId, liveMap }),
       title: resolvedTitle,
       agentName,
       killed: Boolean(row.killed),

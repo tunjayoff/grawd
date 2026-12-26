@@ -15,6 +15,7 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotDisplayed
@@ -46,6 +47,7 @@ import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeDown
+import androidx.compose.ui.test.swipeUp
 import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -60,6 +62,8 @@ import com.tunjayoff.grawd.ui.screens.ChatScreen
 import com.tunjayoff.grawd.ui.screens.SessionsScreen
 import com.tunjayoff.grawd.ui.theme.EnglishStrings
 import com.tunjayoff.grawd.ui.theme.GrawdTheme
+import java.time.Duration
+import java.time.Instant
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import org.junit.After
@@ -318,6 +322,67 @@ class ScreensTest {
         assertTrue(sent, "/grill-me now" in sent)
         compose.mainClock.advanceTimeBy(100)
         assertEquals(0, compose.onAllNodesWithText("/grill-me now").fetchSemanticsNodes().count { it.config.contains(androidx.compose.ui.semantics.SemanticsActions.SetText) })
+    }
+
+    @Test
+    fun `the best match is in full view, whatever the suggestions showed before`() {
+        val others = (1..30).joinToString(",") { """{"name":"other$it","description":"works with agents"}""" }
+        val own = """{"name":"agents-plus","description":"More of them"},{"name":"agents","description":"Lists them"}"""
+        showMessages(message(1), live = """"availableCommands":[$others,$own]""")
+        val input = compose.onNode(hasSetTextAction())
+        fun suggested(command: String) = hasText(command) and hasSetTextAction().not()
+        input.performTextInput("/")
+        waitForText("/other1")
+        val list = compose.onNode(hasScrollToIndexAction() and hasAnyDescendant(hasText("/other1")))
+        list.performTouchInput { swipeUp(startY = bottom - 1f, endY = centerY, durationMillis = 400) }
+        for (typed in listOf("agent", "s")) {
+            input.performTextInput(typed)
+            compose.waitForIdle()
+            val row = compose.onNode(suggested("/agents")).assertIsDisplayed().fetchSemanticsNode()
+            assertEquals("cut off after $typed", row.size.height.toFloat(), row.boundsInRoot.height, 0.5f)
+        }
+        val (exact, longer) = listOf("/agents", "/agents-plus").map { compose.onNode(suggested(it)).fetchSemanticsNode().boundsInRoot.top }
+        assertTrue("the command itself comes first", exact < longer)
+    }
+
+    private fun showRing(live: String, vararg messages: String) {
+        val items = """{"group":"Gemini Models","window":"Weekly","remainingPercent":92}"""
+        workstation.reply("GET /api/status", """{"ok":true,"machineName":"pc","usage":{"items":[$items]}}""")
+        repo.refreshStatus(forceUsage = true)
+        eventuallyTrue("the limits of the plan") { repo.usage.value.items.isNotEmpty() }
+        showMessages(*messages, live = live)
+    }
+
+    private fun assertRing(percent: Int) =
+        compose.onNodeWithContentDescription("${EnglishStrings.contextWindow}: ${EnglishStrings.percentUsed(percent)}").assertIsDisplayed()
+
+    @Test
+    fun `the ring of an empty chat stands for its context, not for the limits of the plan`() {
+        showRing("")
+        assertRing(0)
+        showsLimits()
+    }
+
+    @Test
+    fun `the ring of a chat goes on with the same meaning after a reply`() {
+        showRing(""""usage":{"used":10500,"size":1048576}""", message(1), message(2))
+        waitForText("message 2")
+        assertRing(1)
+        showsLimits()
+    }
+
+    @Test
+    fun `the ring does not claim an empty context when nobody knows`() {
+        showRing("", message(1), message(2))
+        waitForText("message 2")
+        compose.onNodeWithContentDescription(EnglishStrings.contextWindow).assertIsDisplayed()
+        compose.onNodeWithText("0").assertDoesNotExist()
+    }
+
+    /** They are still one tap away, with their names. */
+    private fun showsLimits() {
+        compose.onNodeWithContentDescription(EnglishStrings.contextWindow, substring = true).performClick()
+        waitForText(EnglishStrings.percentUsed(8))
     }
 
     private fun showMessages(vararg messages: String, live: String = "") {
@@ -664,6 +729,20 @@ class ScreensTest {
         assertEquals(1, workstation.count("POST /api/sessions/$SESSION/terminal"))
     }
 
+    private val isRewindSheetDrawn = CountDownLatch(1)
+
+    /** Not before the sheet is there: a state that changes while it is drawn for the first time can get lost in a test. */
+    private fun replyToPreview(preview: String) = workstation.handle("GET /api/sessions/$SESSION/rewind-preview") {
+        isRewindSheetDrawn.await(30, TimeUnit.SECONDS)
+        workstation.json(200, preview)
+    }
+
+    private fun openRewindSheet() {
+        compose.onNodeWithText(EnglishStrings.rewindHere).performClick()
+        compose.onNodeWithContentDescription(EnglishStrings.loading).assertExists()
+        isRewindSheetDrawn.countDown()
+    }
+
     private val rewindable = """"actions":{"fork":true,"rename":"agy","rewind":"terminal"},"""
 
     /** What a long press on this message offers besides copying it. */
@@ -702,18 +781,16 @@ class ScreensTest {
             compose.mainClock.advanceTimeByFrame()
             repo.activeChat.value?.isRunning == true
         }
-        compose.mainClock.advanceTimeByFrame()
-        compose.mainClock.advanceTimeByFrame()
-        assertOffers("message 1", rewind = false)
+        eventuallyTrue("no rewind during a turn") {
+            compose.mainClock.advanceTimeByFrame()
+            runCatching { assertOffers("message 1", rewind = false) }.isSuccess
+        }
     }
 
     @Test
     fun `a rewind takes the chat only, and puts the message into the box`() {
         session(SESSION, "Main", (1..3).joinToString(",", transform = ::message), rewindable)
-        workstation.reply(
-            "GET /api/sessions/$SESSION/rewind-preview",
-            """{"removedMessages":0,"files":["/w/src/a.txt"],"startsNewSession":false,"canRestoreFiles":true}""",
-        )
+        replyToPreview("""{"removedMessages":0,"files":["/w/src/a.txt"],"startsNewSession":false,"canRestoreFiles":true}""")
         workstation.handle("POST /api/sessions/$SESSION/rewind") {
             session(SESSION, "Main", message(1) + "," + message(2), rewindable)
             workstation.json(200, """{"ok":true,"text":"message 3, as it was","startsNewSession":false,"isBoxClear":false}""")
@@ -721,7 +798,7 @@ class ScreensTest {
         openChat()
         waitForText("message 3")
         longPress("message 3")
-        compose.onNodeWithText(EnglishStrings.rewindHere).performClick()
+        openRewindSheet()
         awaitLoaded("src/a.txt")
         val asked = workstation.requests.last { "rewind-preview" in it.path.orEmpty() }.path
         assertEquals("/api/sessions/$SESSION/rewind-preview?messageId=3", asked)
@@ -738,9 +815,52 @@ class ScreensTest {
     }
 
     @Test
+    fun `after a rewind the last message that is left can be seen above the message box`() {
+        val text = (1..7).joinToString("\\n") { "line $it" }
+        session(SESSION, "Main", (1..60).joinToString(",", transform = ::message), rewindable)
+        replyToPreview("""{"removedMessages":29,"startsNewSession":false}""")
+        workstation.handle("POST /api/sessions/$SESSION/rewind") {
+            session(SESSION, "Main", (1..30).joinToString(",", transform = ::message), rewindable)
+            workstation.json(200, """{"ok":true,"text":"$text","startsNewSession":false,"isBoxClear":true}""")
+        }
+        openChat()
+        waitForText("message 60")
+        compose.onNode(hasScrollToIndexAction()).performScrollToIndex(28)
+        longPress("message 31")
+        openRewindSheet()
+        awaitLoaded(EnglishStrings.rewindRemoves(29))
+        compose.onNodeWithText(EnglishStrings.rewindConfirm).performClick()
+        awaitGone(EnglishStrings.rewindTitle)
+        awaitGone("message 31")
+        compose.waitForIdle()
+        /** How far the last message is above the edge of the chat; negative if it goes on behind the message box. */
+        fun gapBelow(): Float {
+            val last = compose.onNodeWithText("message 30").assertIsDisplayed().fetchSemanticsNode()
+            val list = compose.onNode(hasScrollToIndexAction()).fetchSemanticsNode()
+            return list.positionInRoot.y + list.size.height - last.positionInRoot.y - last.size.height
+        }
+        val gap = gapBelow()
+        assertTrue("$gap", gap > 0)
+
+        // It stays there while the box grows, but not against the user
+        compose.onNode(hasSetTextAction()).performTextReplacement("short")
+        compose.waitForIdle()
+        compose.onNode(hasSetTextAction()).performTextReplacement(text.replace("\\n", "\n"))
+        compose.waitForIdle()
+        assertEquals(gap, gapBelow(), 1f)
+        compose.onNode(hasSetTextAction()).performTextReplacement("short")
+        compose.onNode(hasScrollToIndexAction()).performTouchInput { swipeDown() }
+        compose.waitForIdle()
+        compose.onNodeWithText("message 30").assertDoesNotExist()
+        compose.onNode(hasSetTextAction()).performTextReplacement(text.replace("\\n", "\n"))
+        compose.waitForIdle()
+        compose.onNodeWithText("message 30").assertDoesNotExist()
+    }
+
+    @Test
     fun `a rewind that is refused says why and changes nothing`() {
         session(SESSION, "Main", message(1), rewindable)
-        workstation.reply("GET /api/sessions/$SESSION/rewind-preview", """{"removedMessages":2,"files":[]}""")
+        replyToPreview("""{"removedMessages":2,"files":[]}""")
         val asked = mutableListOf<String>()
         val answers = ArrayDeque(
             listOf(
@@ -757,7 +877,7 @@ class ScreensTest {
         openChat()
         waitForText("message 1")
         longPress("message 1")
-        compose.onNodeWithText(EnglishStrings.rewindHere).performClick()
+        openRewindSheet()
         awaitLoaded(EnglishStrings.rewindRemoves(2))
         compose.onNodeWithText(EnglishStrings.rewindFilesCaveat, substring = true).assertDoesNotExist()
         compose.onNodeWithText(EnglishStrings.rewindNoFiles, substring = true).assertExists()
@@ -801,16 +921,18 @@ class ScreensTest {
     fun `after a rewind to the first message the phone goes along with its next one`() {
         session(SESSION, "Main", message(1), rewindable)
         session(fork, "Next", message(2), rewindable)
-        workstation.reply("GET /api/sessions/$SESSION/rewind-preview", """{"removedMessages":0,"startsNewSession":true}""")
+        replyToPreview("""{"removedMessages":14,"startsNewSession":true}""")
         workstation.reply("POST /api/sessions/$SESSION/rewind", """{"ok":true,"text":"message 1","startsNewSession":true,"isBoxClear":true}""")
         val opened = mutableListOf<String>()
         openChat(opened)
         waitForText("message 1")
         longPress("message 1")
-        compose.onNodeWithText(EnglishStrings.rewindHere).performClick()
+        openRewindSheet()
         awaitLoaded(EnglishStrings.rewindStartsNewSession)
+        compose.onNodeWithText(EnglishStrings.rewindRemoves(14)).assertDoesNotExist() // They all stay
         compose.onNodeWithText(EnglishStrings.rewindConfirm).performClick()
         awaitGone(EnglishStrings.rewindTitle)
+        assertEquals("the chat looks the same as before", EnglishStrings.rewoundToStart, ShadowToast.getTextOfLatestToast())
         compose.onNode(hasSetTextAction()).assertTextEquals("message 1")
         moveTerminal(fork)
         awaitLoaded("message 2")
@@ -823,6 +945,23 @@ class ScreensTest {
         moveTerminal(fork)
         awaitLoaded(EnglishStrings.terminalMoved)
         assertEquals("only once", SESSION, repo.activeChat.value?.sessionId)
+    }
+
+    @Test
+    fun `a rewind to the first message says in one note what to do on the PC`() {
+        session(SESSION, "Main", message(1), rewindable)
+        replyToPreview("""{"removedMessages":0,"startsNewSession":true}""")
+        workstation.reply("POST /api/sessions/$SESSION/rewind", """{"ok":true,"text":"message 1","startsNewSession":true,"isBoxClear":false}""")
+        openChat()
+        waitForText("message 1")
+        longPress("message 1")
+        openRewindSheet()
+        awaitLoaded(EnglishStrings.rewindStartsNewSession)
+        val before = ShadowToast.shownToastCount()
+        compose.onNodeWithText(EnglishStrings.rewindConfirm).performClick()
+        awaitGone(EnglishStrings.rewindTitle)
+        assertEquals(before + 1, ShadowToast.shownToastCount())
+        assertEquals(EnglishStrings.rewoundToStartBoxNotClear, ShadowToast.getTextOfLatestToast())
     }
 
     private fun work(stopTasks: String, status: String = "running") = """"actions":{"stopTasks":"$stopTasks"},"backgroundTasks":[""" +
@@ -891,6 +1030,43 @@ class ScreensTest {
         awaitLoaded(EnglishStrings.noActiveSubagents)
         assertEquals(listOf("""{"kind":"agent","id":"a-1"}"""), stopBodies())
         compose.onNodeWithContentDescription("Stop Runner").assertDoesNotExist()
+    }
+
+    @Test
+    fun `a subagent that waits for its own command is at work, and stopped afterwards instead of done`() {
+        fun agents(first: String) = """"actions":{"stopTasks":"each"},"subagents":[{"id":"a-1","title":"Runner","agentName":"self","status":"$first"},""" +
+            """{"id":"a-2","title":"Finisher","agentName":"self","status":"idle"}],"""
+        session(SESSION, "Main", message(1), agents("active"))
+        workstation.handle("POST /api/sessions/$SESSION/tasks-stop") {
+            session(SESSION, "Main", message(1), agents("stopped"))
+            workstation.json(200, """{"ok":true,"via":"terminal"}""")
+        }
+        openChat()
+        awaitLoaded("message 1")
+        compose.onNodeWithText(EnglishStrings.statusPillAgents(1)).assertExists()
+        openSheet("/agents")
+        awaitLoaded("Runner")
+        compose.onNodeWithText("Finisher").assertDoesNotExist()
+        compose.onNodeWithText(EnglishStrings.running, substring = true).assertExists()
+        compose.onNodeWithText(EnglishStrings.pastSubagentsCount(1)).assertExists()
+        compose.onNodeWithContentDescription("Stop Runner").performClick()
+        awaitLoaded("Stop \"Runner\"?")
+        compose.onNodeWithText(EnglishStrings.stop).performClick()
+        awaitLoaded(EnglishStrings.noActiveSubagents)
+        compose.onNodeWithText(EnglishStrings.pastSubagentsCount(2)).performClick()
+        fun label(status: String) = "self · ${EnglishStrings.stepsCount(0)} · $status"
+        awaitLoaded(label(EnglishStrings.stopped))
+        compose.onNode(hasText("Runner") and hasText(label(EnglishStrings.stopped))).assertExists()
+        compose.onNode(hasText("Finisher") and hasText(label(EnglishStrings.done))).assertExists()
+    }
+
+    @Test
+    fun `everything can be stopped as long as a subagent waits for its own command`() {
+        session(SESSION, "Main", message(1), """"actions":{"stopTasks":"all"},"subagents":[{"id":"a-1","title":"Runner","status":"active"}],""")
+        openChat()
+        awaitLoaded("message 1")
+        openSheet("/agents")
+        awaitLoaded(EnglishStrings.stopAll)
     }
 
     @Test
@@ -1056,6 +1232,38 @@ class ScreensTest {
     private var isHomeVisible by mutableStateOf(true)
     private lateinit var backDispatcher: OnBackPressedDispatcher
 
+    private var now: Instant = Instant.parse("2026-12-26T12:00:00Z")
+
+    @Test
+    fun `the ages in the list go on while it can be seen`() {
+        showList("", """{"sessions":[{"id":"$SESSION","title":"Main","workspaceName":"grawd","updatedAt":"2026-12-26 11:59:30+00:00","isActive":true}]}""")
+        waitForText("grawd · now")
+        fun passMinutes(minutes: Long) {
+            now += Duration.ofMinutes(minutes)
+            compose.mainClock.advanceTimeBy(minutes * 60_000)
+            compose.waitForIdle()
+        }
+        passMinutes(1)
+        compose.onNodeWithText("grawd · 1m").assertExists()
+        passMinutes(3)
+        compose.onNodeWithText("grawd · 4m").assertExists()
+        isHomeVisible = false
+        compose.waitForIdle()
+        passMinutes(5)
+        compose.onNodeWithText("grawd · 4m").assertExists()
+        isHomeVisible = true
+        waitForText("grawd · 9m")
+    }
+
+    @Test
+    fun `a session in which nothing has happened has no age`() {
+        val never = """"updatedAt":"0001-01-01 00:00:00+00:00","isActive":true"""
+        showList("", """{"sessions":[{"id":"$SESSION","title":"Main","workspaceName":"grawd",$never},{"id":"2","title":"Bare",$never}]}""")
+        compose.onNodeWithText("grawd").assertExists()
+        compose.onNodeWithText("grawd · ", substring = true).assertDoesNotExist()
+        compose.onNode(hasText("Bare")).assert(SemanticsMatcher("has no second line") { it.config[SemanticsProperties.Text].size == 1 })
+    }
+
     private fun showList(capabilities: String, sessions: String = """{"sessions":[{"id":"$SESSION","title":"Main","isActive":true}]}"""): MutableList<String> {
         workstation.reply("GET /api/status", """{"ok":true,"machineName":"test pc","endpoints":{"ordered":[]}$capabilities}""")
         workstation.reply("GET /api/sessions", sessions)
@@ -1066,7 +1274,7 @@ class ScreensTest {
         compose.setContent {
             GrawdTheme(themeMode = ThemeMode.DARK, language = AppLanguage.ENGLISH) {
                 backDispatcher = LocalOnBackPressedDispatcherOwner.current!!.onBackPressedDispatcher
-                SessionsScreen(repo, isVisible = isHomeVisible, onOpenSession = { opened += it.id }, onOpenCreatedSession = {}, onOpenSettings = {})
+                SessionsScreen(repo, isVisible = isHomeVisible, onOpenSession = { opened += it.id }, onOpenCreatedSession = {}, onOpenSettings = {}, clock = { now })
             }
         }
         waitForText("Main")

@@ -397,9 +397,21 @@ data class AppStrings(
     val rewindConfirm: String get() = if (isTurkish) "Geri sar" else "Rewind"
     val rewindStartsNewSession: String
         get() = if (isTurkish) {
-            "Bu ilk mesaj: sonraki mesajın yeni bir oturum başlatır. Bu oturum listede kalır."
+            "Bu ilk mesaj: sonraki mesajın yeni bir oturum başlatır. Bu sohbet tüm mesajlarıyla listende kalır."
         } else {
-            "This is the first message: the next one you send starts a fresh session. This one stays in your list."
+            "This is the first message, so your next one starts a fresh session. This chat stays in your list with all its messages."
+        }
+    val rewoundToStart: String
+        get() = if (isTurkish) {
+            "Sonraki mesajın yeni bir oturum başlatır. Bu sohbet olduğu gibi kalır."
+        } else {
+            "Your next message starts a fresh session. This chat stays as it is."
+        }
+    val rewoundToStartBoxNotClear: String
+        get() = if (isTurkish) {
+            "Sonraki mesajın yeni bir oturum başlatır. Göndermeden önce PC'deki yazı kutusunu temizle."
+        } else {
+            "Your next message starts a fresh session. Clear the input box on the PC before you send."
         }
     val rewindChatOnly: String get() = if (isTurkish) "Yalnız sohbet" else "Chat only"
     val rewindChatOnlyHint: String get() = if (isTurkish) "Dosyaların olduğu gibi kalır" else "Your files stay as they are"

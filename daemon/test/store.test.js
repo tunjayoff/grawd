@@ -11,6 +11,7 @@ import {
   addConversation, appendSteps, createDatabase, letSettle, setRunning, stepsDbPath, transcriptPath, waitFor, writeStepsDb,
 } from './helpers/harness.js';
 
+const { AGY_DB_PATH } = await import('../src/config.js');
 const store = await import('../src/store.js');
 const { JsonlFollower, isLineStart, readLinesBefore } = await import('../src/jsonl-reader.js');
 const { getGitDiff, getGitSummary, parseGitStatus } = await import('../src/system.js');
@@ -24,6 +25,21 @@ const userStep = (i, text = `message ${i}`) => ({
 const replyStep = (i, extra = {}) => ({ step_index: i, type: 'PLANNER_RESPONSE', content: `reply ${i}`, ...extra });
 
 describe('session list', () => {
+  test('a session without a message has no time instead of the year 1', () => {
+    const id = addConversation({ title: 'Opened and closed' });
+    const db = new DatabaseSync(AGY_DB_PATH);
+    const set = db.prepare('UPDATE conversation_summaries SET last_modified_time = ?, last_user_input_time = ? WHERE conversation_id = ?');
+    const never = '0001-01-01 00:00:00+00:00';
+    const timeOf = (modified, input) => {
+      set.run(modified, input, id);
+      return store.getConversationMeta(id).updatedAt;
+    };
+    assert.equal(timeOf(never, never), '');
+    assert.equal(timeOf(never, '2026-12-26 03:33:36.065+00:00'), '2026-12-26 03:33:36.065+00:00');
+    assert.equal(timeOf('2026-12-25 03:33:36+00:00', never), '2026-12-25 03:33:36+00:00');
+    db.close();
+  });
+
   test('filters by workspace before applying the page size', () => {
     const wanted = path.join(home, 'wanted çalışma');
     const ids = Array.from({ length: 3 }, () => addConversation({ cwd: wanted }));

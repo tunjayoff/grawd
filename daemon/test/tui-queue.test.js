@@ -112,18 +112,25 @@ test('a mention at the end of a prompt is closed with a space', () => {
   for (const text of ['see @a.txt please', 'me@example.com', '', 'a @b\nc']) assert.equal(closeMention(text), text);
 });
 
+const CURSOR = {
+  'a full line wraps only when more follows': [['x'.repeat(COLS), '\r\ny'], ['x'.repeat(COLS), 'y']],
+  'wide characters take two cells': [['日本\x1b[3Gx'], ['日x']],
+  'erase, delete and insert': [['abcdef\x1b[3G\x1b[2X\x1b[1P\x1b[1@'], ['ab  ef'.trimEnd()]],
+  'a full-screen program leaves the screen as it was': [['main\x1b[?1049h\x1b[2J\x1b[Heditor', '\x1b[?1049l!'], ['main!']],
+  'tabs back and forth': [['a\tb\x1b[2Zc'], ['c       b']],
+  'only a part of the screen scrolls': [['1\r\n2\r\n3\r\n4\r\n5\x1b[2;4r\x1b[4;1H\x1b[1S\x1b[;r\x1b[4;1Hx'], ['1', '3', '4', 'x', '5']],
+  'a line feed at the end of that part': [['1\r\n2\r\n3\r\n4\x1b[1;3r\x1b[3;1H\ny\x1b[1;1H\x1bM'], ['', '2', '3', '4']],
+  'a character is repeated': [['=\x1b[11b a\x1b[11b'], [`${'='.repeat(12)} ${'a'.repeat(12)}`]],
+  'once without a number, and with a zero': [['x\x1b[b.\x1b[0b'], ['xx..']],
+  'in another colour, and in the next output': [['▀\x1b[m \x1b[3b\x1b[1mA', '\x1b[2', 'b'], ['▀    AAA']],
+  'only up to the end of the row, however often': [['ab\x1b[99999999999999999999b', '\x1b[5b\r\nc'], [`a${'b'.repeat(COLS - 1)}`, 'c']],
+  'wide characters and accents': [['日\x1b[2bx', '\r\n', 'e\u0301\x1b[2b'], ['日日日x', 'eee']],
+  'nothing to repeat': [['\x1b[5bx\x1bc\x1b[5b'], ['']],
+  'a smaller window keeps the cursor row': [['1\r\n2\r\n3', [2, COLS]], ['2', '3']],
+};
+
 test('the screen follows the cursor', () => {
-  const cases = {
-    'a full line wraps only when more follows': [['x'.repeat(COLS), '\r\ny'], ['x'.repeat(COLS), 'y']],
-    'wide characters take two cells': [['日本\x1b[3Gx'], ['日x']],
-    'erase, delete and insert': [['abcdef\x1b[3G\x1b[2X\x1b[1P\x1b[1@'], ['ab  ef'.trimEnd()]],
-    'a full-screen program leaves the screen as it was': [['main\x1b[?1049h\x1b[2J\x1b[Heditor', '\x1b[?1049l!'], ['main!']],
-    'tabs back and forth': [['a\tb\x1b[2Zc'], ['c       b']],
-    'only a part of the screen scrolls': [['1\r\n2\r\n3\r\n4\r\n5\x1b[2;4r\x1b[4;1H\x1b[1S\x1b[;r\x1b[4;1Hx'], ['1', '3', '4', 'x', '5']],
-    'a line feed at the end of that part': [['1\r\n2\r\n3\r\n4\x1b[1;3r\x1b[3;1H\ny\x1b[1;1H\x1bM'], ['', '2', '3', '4']],
-    'a smaller window keeps the cursor row': [['1\r\n2\r\n3', [2, COLS]], ['2', '3']],
-  };
-  for (const [name, [chunks, expected]] of Object.entries(cases)) {
+  for (const [name, [chunks, expected]] of Object.entries(CURSOR)) {
     assert.deepEqual(show(chunks).slice(0, expected.length), expected, name);
   }
 });
@@ -137,7 +144,7 @@ function randomOutput(seed) {
   return Array.from({ length: 60 }, () => {
     if (random(20) === 0) return [1 + random(12), 1 + random(30)];
     return Array.from({ length: 5 }, () => (random(2) ? pieces[random(pieces.length)]
-      : `\x1b[${random(15)}${random(3) ? '' : `;${random(26)}`}${'ABCDEFGHJKLMPSTXZ@dfsu`aerr'[random(27)]}`)).join('');
+      : `\x1b[${random(15)}${random(3) ? '' : `;${random(26)}`}${'ABCDEFGHJKLMPSTXZ@dfsu`aerrbb'[random(29)]}`)).join('');
   });
 }
 
@@ -183,7 +190,8 @@ given = json.load(sys.stdin)
 found = [[bridge.shows_lines(lines, wanted), bridge.shows_lines(lines, wanted, True)] for lines, wanted, *_ in given["expected"]]
 print(json.dumps([bridge.PROTOCOL_VERSION, found, [show(chunks) for chunks in given["outputs"]]]))`;
   const bridge = fileURLToPath(new URL('../../scripts/grawd-bridge.py', import.meta.url));
-  const outputs = [...Object.values(SCREENS).map(([output]) => [output]), ...Object.values(EDITORS).map(([chunks]) => chunks), ...Array.from({ length: 200 }, (_, i) => randomOutput(i + 1))];
+  const outputs = [...Object.values(SCREENS).map(([output]) => [output]), ...Object.values(EDITORS).map(([chunks]) => chunks),
+    ...Object.values(CURSOR).map(([chunks]) => chunks), ...Array.from({ length: 200 }, (_, i) => randomOutput(i + 1))];
   const input = JSON.stringify({ outputs, expected: Object.values(EXPECTED) });
   const [protocol, found, fromPython] = JSON.parse(execFileSync('python3', ['-c', script, bridge], { input, maxBuffer: 64 * 1024 * 1024 }));
   const onWindows = fs.readFileSync(new URL('../../windows/grawd-bridge.js', import.meta.url), 'utf8');

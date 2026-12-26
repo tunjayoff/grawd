@@ -10,7 +10,8 @@ const clock = (date) => date.toTimeString().slice(0, 8);
 
 export class AgyPanels {
   /**
-   * `tasks`: { command, startedAt: Date, status }, newest first. `agents`: { id, role, status }, newest first.
+   * `tasks`: { command, startedAt: Date, status }, newest first. `agents`: { id, role, status, waitsFor }, newest first;
+   * `waitsFor` is the summary of its own command that a running one waits for.
    * `onStop(kind, item)` is told what was stopped. `ticksEvery` is how many milliseconds a second of its clocks takes.
    */
   constructor({ tasks = [], agents = [], onStop = () => {}, cols = 100, window = 10, isRunning = false, draft = '', ticksEvery = 1000 } = {}) {
@@ -44,7 +45,7 @@ export class AgyPanels {
       return `${mark}● [${clock(task.startedAt)}] ${shown}  ${task.status.padStart(this.cols - shown.length - 17)}`;
     }
     if (!agent) return mark + text;
-    const state = { running: `Generating · ${this.seconds}s`, done: 'Done · worked 3s', killed: 'Killed · worked 3s' }[agent.status];
+    const state = { running: `${agent.waitsFor ?? 'Generating'} · ${this.seconds}s`, done: 'Done · worked 3s', killed: 'Killed · worked 3s' }[agent.status];
     return `${mark}  |_ * ${cut(`Agent(self: ${agent.role}`, this.cols - 40)}) · Gemini Neon  ${state}`;
   }
 

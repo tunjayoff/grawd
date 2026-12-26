@@ -360,13 +360,17 @@ function readOpen(lines) {
   const [first = ''] = shown;
   const block = trimBlank(lines.slice(start, end + 1));
   // The entry of a list, such as the completions of the input box, is no title
-  const title = first.startsWith('>') ? '' : collapse(first).replace(/^└ /, '');
+  const heading = first.startsWith('>') ? '' : collapse(first).replace(/^└ /, '');
+  const title = HELP_TABS.test(heading) ? 'Help' : heading;
   if (PANEL_KEYS.test(keys)) return { kind: 'panel', title, footer, block };
   const question = shown.findLast((line) => QUESTION_TITLE.test(line));
   if (question || QUESTION_KEYS.test(keys)) return { kind: 'question', title: question?.trim() ?? title, footer, block };
   const isApproval = CONFIRM_KEYS.test(keys) || asksYesOrNo(shown);
   return { kind: isApproval ? 'approval' : 'panel', title, footer, block };
 }
+
+/** The panel of /help begins with the names of its tabs, where others have a title. In a narrow terminal, only those are there. */
+const HELP_TABS = /^(?:Antigravity CLI )?general commands shortcuts\b/;
 
 const isAgentsView = (lines) => lines.slice(-2).some((line) => AGENTS_VIEW.test(line));
 

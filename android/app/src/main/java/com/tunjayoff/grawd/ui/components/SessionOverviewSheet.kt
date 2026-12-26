@@ -1,5 +1,6 @@
 package com.tunjayoff.grawd.ui.components
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -39,6 +40,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.ModalBottomSheetProperties
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -48,6 +50,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -71,6 +74,7 @@ import com.tunjayoff.grawd.ui.theme.LocalGrawdPalette
 import com.tunjayoff.grawd.ui.theme.LocalStrings
 import java.io.IOException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 enum class OverviewTab(val label: String) {
     TASKS("Tasks"),
@@ -100,6 +104,7 @@ fun SessionOverviewSheet(
     val palette = LocalGrawdPalette.current
     val s = LocalStrings.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val scope = rememberCoroutineScope()
 
     fun tabLabel(tab: OverviewTab): String = when (tab) {
         OverviewTab.TASKS -> s.tasks
@@ -135,13 +140,19 @@ fun SessionOverviewSheet(
     var selectedTab by remember(defaultTab) { mutableStateOf(defaultTab) }
     var inspectedTask by remember { mutableStateOf<BackgroundTaskInfo?>(null) }
     var stopRequest by remember { mutableStateOf<StopRequest?>(null) }
-    val isAnythingAtWork = isRunning || backgroundTasks.any { it.isRunning } || subagents.any { it.status == "running" }
+    val isAnythingAtWork = isRunning || backgroundTasks.any { it.isRunning } || subagents.any { it.isAtWork }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
         containerColor = palette.canvas,
+        // The sheet would take Back for itself and close from the details as well
+        properties = ModalBottomSheetProperties(shouldDismissOnBackPress = false),
     ) {
+        BackHandler {
+            if (inspectedTask != null) inspectedTask = null
+            else scope.launch { sheetState.hide() }.invokeOnCompletion { onDismiss() }
+        }
         val currentTask = inspectedTask
         if (currentTask != null) {
             // Live task detail drill-down (Command + Live stdout log + Refresh)
@@ -183,7 +194,7 @@ fun SessionOverviewSheet(
                                     "$d/${plan.size}"
                                 }
                                 OverviewTab.AGENTS -> {
-                                    val r = subagents.count { it.status == "running" }
+                                    val r = subagents.count { it.isAtWork }
                                     if (r > 0) "$r" else "${subagents.size}"
                                 }
                                 OverviewTab.FILES -> "${artifacts.size}"
@@ -628,8 +639,8 @@ private fun AgentsTabContent(
 ) {
     val palette = LocalGrawdPalette.current
     val s = LocalStrings.current
-    val activeSubs = remember(subagents) { subagents.filter { it.status == "running" } }
-    val pastSubs = remember(subagents) { subagents.filter { it.status != "running" } }
+    val activeSubs = remember(subagents) { subagents.filter { it.isAtWork } }
+    val pastSubs = remember(subagents) { subagents.filterNot { it.isAtWork } }
     var pastExpanded by remember { mutableStateOf(false) }
 
     LazyColumn(
@@ -707,7 +718,7 @@ private fun OverviewAgentRow(
 ) {
     val palette = LocalGrawdPalette.current
     val s = LocalStrings.current
-    val running = sub.status == "running"
+    val running = sub.isAtWork
     val topR = if (isFirst) 18.dp else 4.dp
     val botR = if (isLast) 18.dp else 4.dp
 
@@ -735,7 +746,11 @@ private fun OverviewAgentRow(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            val statusLabel = if (running) s.running else s.done
+            val statusLabel = when {
+                running -> s.running
+                sub.isStopped -> s.stopped
+                else -> s.done
+            }
             Text(
                 text = "${sub.agentName} · ${s.stepsCount(sub.stepCount)} · $statusLabel",
                 fontSize = 12.5.sp,

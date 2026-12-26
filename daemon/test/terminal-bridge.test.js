@@ -66,6 +66,16 @@ describe('grawd-bridge.py', () => {
     await waitFor(() => typed().endsWith('x'), 'the one key that was expected');
   });
 
+  test('shows a character as often as a program repeats it', async () => {
+    fs.truncateSync(recordPath);
+    await send({ action: 'send_keys', keys: '\x1b[2J\x1b[H=\x1b[11b a\x1b[11b\x1b[999999999C.\x1b[999999999b' });
+    const { screen } = await waitFor(async () => {
+      const info = await send({ action: 'info' });
+      return info.screen[0]?.startsWith('=') && info;
+    }, 'the echo');
+    assert.match(screen[0], /^={12} a{12} +\.$/);
+  });
+
   test('types no key once somebody at the PC has pressed one since the screen was read, if that is asked for', async () => {
     fs.truncateSync(recordPath);
     const { lastReadAt } = await send({ action: 'info' });

@@ -38,7 +38,6 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -62,12 +61,8 @@ import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.compose.LocalLifecycleOwner
-import androidx.lifecycle.repeatOnLifecycle
 import com.tunjayoff.grawd.R
 import com.tunjayoff.grawd.ui.theme.LocalGrawdPalette
-import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -106,17 +101,7 @@ fun GrawdPlayground(
     val scope = rememberCoroutineScope()
 
     // Nobody can see the mascot while the app is in the background, but its clocks would keep the phone awake
-    val lifecycleOwner = LocalLifecycleOwner.current
-    val isStarted by produceState(initialValue = false, lifecycleOwner) {
-        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            value = true
-            try {
-                awaitCancellation()
-            } finally {
-                value = false
-            }
-        }
-    }
+    val isStarted by rememberIsStarted()
     val isActive = isVisible && isStarted
 
     // Crisp 16:10 sprite matching "Code" headline visual weight

@@ -78,6 +78,7 @@ class Screen:
         self.cells = [self._blank() for _ in range(self.rows)]
         self.row = self.col = 0
         self.saved = (0, 0)
+        self.last_char = ""  # What CSI b repeats
         self.top, self.bottom = 0, self.rows  # The rows that scroll, without the last of these two
         self.main_cells = None  # The normal screen while a full-screen program covers it
         self.pending = ""
@@ -147,6 +148,13 @@ class Screen:
                 self._line_feed()
             self.cells[self.row][self.col : self.col + width] = [char, ""][:width]
             self.col += width
+            self.last_char = char
+
+    def _repeat(self, count: int) -> None:
+        """Prints the last character again, like tmux only up to the end of the row. agy uses this for TERM=tmux-256color."""
+        if self.last_char:
+            width = 2 if unicodedata.east_asian_width(self.last_char) in "WF" else 1
+            self._print(self.last_char * min(count, (self.cols - self.col) // width))
 
     def _control(self, char: str) -> None:
         if char == "\n":
@@ -225,6 +233,8 @@ class Screen:
                 self.cells[:row] = [self._blank() for _ in range(row)]
             elif first == 2:
                 self.cells = [self._blank() for _ in range(self.rows)]
+        elif final == "b":
+            self._repeat(count)
         elif final == "K":
             start, end = (0, col + 1) if first == 1 else (0 if first == 2 else col, self.cols)
             line[start:end] = [" "] * (end - start)

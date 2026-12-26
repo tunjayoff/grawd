@@ -78,6 +78,7 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -116,6 +117,7 @@ import com.tunjayoff.grawd.ui.components.ErrorBanner
 import com.tunjayoff.grawd.ui.components.GrawdPlayground
 import com.tunjayoff.grawd.ui.components.MAX_SAVED_DRAFT_CHARS
 import com.tunjayoff.grawd.ui.components.modeIcon
+import com.tunjayoff.grawd.ui.components.rememberMinuteClock
 import com.tunjayoff.grawd.ui.components.speechIntent
 import com.tunjayoff.grawd.ui.components.FolderPickerSheet
 import com.tunjayoff.grawd.ui.components.ModePickerSheet
@@ -129,6 +131,7 @@ import com.tunjayoff.grawd.ui.theme.LocalStrings
 import com.tunjayoff.grawd.util.parseInstant
 import com.tunjayoff.grawd.util.pathName
 import java.time.Instant
+import java.time.LocalDate
 import java.time.ZoneId
 import java.time.temporal.ChronoUnit
 import kotlinx.coroutines.CancellationException
@@ -147,9 +150,12 @@ fun SessionsScreen(
     onOpenSession: (SessionSummary) -> Unit,
     onOpenCreatedSession: (String) -> Unit,
     onOpenSettings: () -> Unit,
+    clock: () -> Instant = Instant::now,
 ) {
     val palette = LocalGrawdPalette.current
     val s = LocalStrings.current
+    val now = rememberMinuteClock(isVisible, clock)
+    val today by remember(now) { derivedStateOf { now.value.atZone(ZoneId.systemDefault()).toLocalDate() } }
     val scope = rememberCoroutineScope()
     val focusManager = LocalFocusManager.current
     val connection by repo.connectionState.collectAsState()
@@ -556,8 +562,8 @@ fun SessionsScreen(
                             else -> sessions
                         }
                     }
-                    val groupedSessions = remember(visiblePrimary, groupBy, s) {
-                        groupSessions(visiblePrimary, groupBy, s)
+                    val groupedSessions = remember(visiblePrimary, groupBy, today, s) {
+                        groupSessions(visiblePrimary, groupBy, today, s)
                     }
 
                     LazyColumn(
@@ -634,6 +640,7 @@ fun SessionsScreen(
                             items(visiblePrimary, key = { it.id }) { session ->
                                 CleanSessionRow(
                                     session = session,
+                                    now = now,
                                     isUnread = session.id in unreadSessionIds,
                                     onClick = { onOpenSession(session) },
                                     onRename = askForName,
@@ -653,6 +660,7 @@ fun SessionsScreen(
                                 items(groupItems, key = { "${groupLabel}-${it.id}" }) { session ->
                                     CleanSessionRow(
                                         session = session,
+                                        now = now,
                                         isUnread = session.id in unreadSessionIds,
                                         onClick = { onOpenSession(session) },
                                         onRename = askForName,
@@ -709,6 +717,7 @@ fun SessionsScreen(
                                 items(archivedSessions, key = { "arch-${it.id}" }) { session ->
                                     CleanSessionRow(
                                         session = session,
+                                        now = now,
                                         isUnread = session.id in unreadSessionIds,
                                         onClick = { onOpenSession(session) },
                                         onRename = askForName,
@@ -1269,6 +1278,7 @@ private fun ComposerContextPill(
 private fun groupSessions(
     list: List<SessionSummary>,
     groupBy: SessionGroupBy,
+    today: LocalDate,
     s: AppStrings,
 ): List<Pair<String, List<SessionSummary>>> {
     if (groupBy == SessionGroupBy.NONE) return listOf("" to list)
@@ -1295,7 +1305,6 @@ private fun groupSessions(
         SessionGroupBy.DATE -> {
             val order = listOf(s.today, s.yesterday, s.thisWeek, s.older)
             val zone = ZoneId.systemDefault()
-            val today = Instant.now().atZone(zone).toLocalDate()
             val grouped = list.groupBy { item ->
                 val d = parseInstant(item.updatedAt)?.atZone(zone)?.toLocalDate()
                 when {
@@ -1359,6 +1368,8 @@ private fun DeviceRow(
 @Composable
 private fun CleanSessionRow(
     session: SessionSummary,
+    /** Read by the row itself, so that nothing else is composed again every minute. */
+    now: State<Instant>,
     isUnread: Boolean = false,
     onClick: () -> Unit,
     onRename: ((SessionSummary) -> Unit)?,
@@ -1366,7 +1377,7 @@ private fun CleanSessionRow(
 ) {
     var isMenuOpen by remember { mutableStateOf(false) }
     Box {
-        SessionRowContent(session, isUnread, onClick = onClick, onLongClick = { isMenuOpen = true })
+        SessionRowContent(session, now, isUnread, onClick = onClick, onLongClick = { isMenuOpen = true })
         // Below the row and not over its title, which tells what the menu is about
         Box(modifier = Modifier.align(Alignment.BottomStart).padding(start = 20.dp)) {
             SessionMenu(
@@ -1409,6 +1420,7 @@ private fun SessionMenu(isOpen: Boolean, onRename: (() -> Unit)?, onDelete: () -
 @Composable
 private fun SessionRowContent(
     session: SessionSummary,
+    now: State<Instant>,
     isUnread: Boolean,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
@@ -1428,7 +1440,7 @@ private fun SessionRowContent(
             session.terminalState == "synced" -> add(s.terminalLive)
             session.terminalState == "unbridged" -> add(s.reopenTab)
         }
-        val rel = formatRelativeTime(session.updatedAt, s)
+        val rel = formatRelativeTime(session.updatedAt, now.value, s)
         if (rel.isNotBlank()) add(rel)
     }
 
@@ -1449,17 +1461,19 @@ private fun SessionRowContent(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            Text(
-                text = subtitleParts.joinToString(" · "),
-                fontSize = 13.5.sp,
-                color = when {
-                    needsAttention -> palette.amber
-                    session.hasError -> palette.rose
-                    else -> palette.textSecondary
-                },
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            if (subtitleParts.isNotEmpty()) {
+                Text(
+                    text = subtitleParts.joinToString(" · "),
+                    fontSize = 13.5.sp,
+                    color = when {
+                        needsAttention -> palette.amber
+                        session.hasError -> palette.rose
+                        else -> palette.textSecondary
+                    },
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
 
         // Single unified right-side status dot (static, no pulse):
@@ -1503,8 +1517,9 @@ private fun SessionRowContent(
     }
 }
 
-private fun formatRelativeTime(raw: String, s: AppStrings): String {
-    val instant = parseInstant(raw) ?: return raw.take(10)
-    val mins = ChronoUnit.MINUTES.between(instant, Instant.now()).coerceAtLeast(0)
+/** Nothing for a session in which nothing has happened yet. */
+internal fun formatRelativeTime(raw: String, now: Instant, s: AppStrings): String {
+    val instant = parseInstant(raw) ?: return raw.take(10).takeUnless { it < "2000" }.orEmpty()
+    val mins = ChronoUnit.MINUTES.between(instant, now).coerceAtLeast(0)
     return s.relativeTime(mins)
 }
