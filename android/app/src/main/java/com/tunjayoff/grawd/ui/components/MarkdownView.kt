@@ -74,15 +74,12 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
+/** Matches explicit file URIs and rooted/home paths, never bare or project-relative names like `shell/sidebar.rs`. */
 internal val FILE_PATH_REGEX = Regex(
-    """(?:file://[^\s)\]>]+|(?:(?:~|/|[A-Za-z]:/)?(?:[A-Za-z0-9._-]+/)+|(?:[A-Za-z]:|~)?\\?(?:[A-Za-z0-9._-]+\\)+)[A-Za-z0-9._-]+\.(?:wav|mp3|ogg|flac|m4a|mp4|webm|mov|mkv|png|jpg|jpeg|webp|gif|md|json|txt|py|rs|kt|kts|js|ts|sh|toml|yaml|yml|pdf)(?:#L\d+(?:-L\d+)?)?)"""
+    """(?:file://[^\s)\]>]+|(?<![A-Za-z0-9._:/\\~-])(?:(?:~/|[A-Za-z]:/)(?:[A-Za-z0-9._-]+/)*|/(?:[A-Za-z0-9._-]+/)+|(?:[A-Za-z]:\\|~\\)(?:[A-Za-z0-9._-]+\\)*)[A-Za-z0-9._-]+\.(?:wav|mp3|ogg|flac|m4a|mp4|webm|mov|mkv|png|jpg|jpeg|webp|gif|md|json|txt|py|rs|kt|kts|js|ts|sh|toml|yaml|yml|pdf)(?:#L\d+(?:-L\d+)?)?)"""
 )
 
 private val WEB_URL_REGEX = Regex("""https?://[^\s)\]>]+""")
-
-private val SHORT_FILE_NAME_REGEX = Regex(
-    """^[A-Za-z0-9._-]+\.(?:wav|mp3|ogg|flac|m4a|mp4|webm|mov|mkv|png|jpg|jpeg|webp|md|json|py|rs|kt)$"""
-)
 
 internal enum class TableAlign { LEFT, CENTER, RIGHT }
 
@@ -292,11 +289,7 @@ internal fun parseMarkdownBlocks(raw: String): List<MdBlock> {
     return blocks
 }
 
-private fun looksLikeFilePath(s: String): Boolean {
-    val trimmed = s.trim()
-    return FILE_PATH_REGEX.matches(trimmed) ||
-        SHORT_FILE_NAME_REGEX.matches(trimmed)
-}
+private fun looksLikeFilePath(s: String): Boolean = FILE_PATH_REGEX.matches(s.trim())
 
 private fun AnnotatedString.Builder.appendPlainWithAutoLinks(
     text: String,

@@ -50,9 +50,11 @@ class RemotePathTest {
     @Test
     fun `file links in chat text`() {
         fun links(text: String) = FILE_PATH_REGEX.findAll(text).map { it.value }.toList()
-        assertEquals(listOf("/home/me/a.md", "src/b.kt#L10-L20"), links("see /home/me/a.md and src/b.kt#L10-L20."))
+        assertEquals(listOf("/home/me/a.md", "~/src/b.kt#L10-L20"), links("see /home/me/a.md and ~/src/b.kt#L10-L20."))
         assertEquals(listOf("C:\\Users\\me\\a.md"), links("see C:\\Users\\me\\a.md."))
-        assertEquals(listOf("C:/Users/me/a.md", "src\\b.kt"), links("see C:/Users/me/a.md or src\\b.kt"))
+        assertEquals(listOf("C:/Users/me/a.md"), links("see C:/Users/me/a.md or src\\b.kt"))
         assertEquals(listOf("file:///C:/Users/me/a.md"), links("[a](file:///C:/Users/me/a.md)"))
+        // Relative paths and bare file names are not real links
+        assertEquals(emptyList<String>(), links("see shell/sidebar.rs, state/update/sidebar.rs, src/b.kt#L10-L20 and sidebar.rs"))
     }
 }

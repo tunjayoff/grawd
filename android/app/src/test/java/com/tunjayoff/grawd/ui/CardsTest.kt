@@ -134,7 +134,7 @@ class CardsTest {
 
     @Test
     fun `file paths in a message are links on every platform`() {
-        val paths = listOf("/home/me/a.md", "C:\\Users\\me\\a.md")
+        val paths = listOf("/home/me/a.md", "~/notes/b.md", "C:\\Users\\me\\a.md")
         show { Column { paths.forEach { MarkdownView("see $it now") } } }
         for (path in paths) {
             val text = compose.onNodeWithText("see $path now").fetchSemanticsNode().config
@@ -142,6 +142,17 @@ class CardsTest {
             val link = text.getLinkAnnotations(0, text.length).single()
             assertEquals(path, text.substring(link.start, link.end))
         }
+    }
+
+    @Test
+    fun `relative code paths are plain code while explicit links stay clickable`() {
+        val md = "yeni `widgets/accordion.rs`, `shell/sidebar.rs`, `sidebar.rs` ve [gerçek](file:///home/me/sidebar.rs)"
+        show { MarkdownView(md) }
+        val text = compose.onNodeWithText("widgets/accordion.rs", substring = true).fetchSemanticsNode().config
+            .getOrNull(SemanticsProperties.Text)!!.single()
+        val links = text.getLinkAnnotations(0, text.length)
+        assertEquals(1, links.size)
+        assertEquals("gerçek", text.substring(links.single().start, links.single().end))
     }
 
     @Test
