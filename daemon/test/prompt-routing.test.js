@@ -110,6 +110,45 @@ test('a prompt the live terminal does not take is reported, never handed to agy 
   assert.deepEqual(agyLog('start'), []);
 });
 
+test('images without text are sent with their names, because agy ignores Enter in an empty input box', async () => {
+  terminal = await openFakeTerminal(id);
+  const client = await daemon.connect();
+  assert.equal((await prompt({ text: ' ', images: [{ ...IMAGE, name: 'Kedi 1.jpg' }, { ...IMAGE, name: '/etc/@b.png' }] })).status, 202);
+  assert.deepEqual(terminal.prompts, ['Kedi 1.jpg, b.png']);
+  assert.equal(terminal.keys.length, 2, 'one paste for each image, and no Enter of its own');
+  for (const [i, keys] of terminal.keys.entries()) assert.match(keys, new RegExp(`^\\x1b\\[200~/.*/mobile_\\d+_${i}\\.png\\x1b\\[201~$`));
+  const started = await client.next('turn_started');
+  assert.deepEqual([started.userText, started.imageCount], ['Kedi 1.jpg, b.png', 2]);
+
+  // Older apps do not tell the name
+  terminal.prompts.length = 0;
+  await prompt({ text: '', images: [IMAGE] });
+  assert.match(terminal.prompts[0], /^mobile_\d+_0\.png$/);
+  // What somebody has written stays as it is
+  await prompt({ text: 'look', images: [{ ...IMAGE, name: 'a.png' }] });
+  assert.equal(terminal.prompts[1], 'look');
+  assert.deepEqual(agyLog('start'), []);
+});
+
+test('images without text can be taken off the queue of the terminal like any other message', async () => {
+  setRunning(id, true);
+  terminal = await openFakeTerminal(id);
+  await prompt({ text: '', images: [{ ...IMAGE, name: 'a.png' }] });
+  await prompt({ text: 'drop' });
+  terminal.queuedMessages = ['a.png', 'drop'];
+  assert.deepEqual(await queueTexts(), ['a.png', 'drop']);
+  terminal.prompts.length = 0;
+  assert.equal((await post('queue-remove', { text: 'drop' })).status, 200);
+  assert.deepEqual(terminal.prompts, ['a.png']);
+});
+
+test('images without text reach agy acp without any', async () => {
+  assert.equal((await prompt({ text: '', images: [{ ...IMAGE, name: 'a.png' }] })).status, 202);
+  await waitFor(() => promptCount() === 1, 'the prompt');
+  const sent = agyLog('rpc').find((e) => e.method === 'session/prompt');
+  assert.ok(!JSON.stringify(sent).includes('a.png'));
+});
+
 test('removing a queued message reports the ones that could not be queued again', async () => {
   setRunning(id, true); // Only a busy terminal queues
   terminal = await openFakeTerminal(id);

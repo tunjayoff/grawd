@@ -10,6 +10,7 @@ import { CredentialStore } from './credentials.js';
 import { HttpError, isDatabaseBusy, toHttpError } from './errors.js';
 import { sendFile } from './file-response.js';
 import { isConversationId } from './ids.js';
+import { imagePromptText } from './image-names.js';
 import { sendJson } from './json-response.js';
 import { SessionModes } from './session-modes.js';
 import { SessionRevisions } from './session-revisions.js';
@@ -53,6 +54,7 @@ import {
   browseDirectories,
   createDirectory,
   deleteConversation,
+  describeSafeUserPath,
   findTerminalOnlyCommand,
   getAgyModels,
   getAgyUsage,
@@ -640,7 +642,7 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
     if (images.length === 0) return [];
     const uploadDir = path.join(AGY_BRAIN_DIR, sessionId, '.user_uploaded');
     await fs.promises.mkdir(uploadDir, { recursive: true });
-    return Promise.all(images.filter((img) => img?.data).map(async (img, idx) => {
+    return Promise.all(images.map(async (img, idx) => {
       const ext = img.mimeType === 'image/png' ? 'png' : 'jpg';
       const filePath = path.join(uploadDir, `mobile_${Date.now()}_${idx}.${ext}`);
       await fs.promises.writeFile(filePath, Buffer.from(img.data, 'base64'));
@@ -648,13 +650,15 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
     }));
   }
 
-  async function sendPromptToTerminal(sessionId, term, text, images) {
+  async function sendPromptToTerminal(sessionId, term, typed, attached) {
     // An idle ACP agent from an earlier phone turn would be a second process on this conversation
     await acp.release(sessionId);
     // First, because the list of commands at the input box would pass for a panel. It is no draft that a dialog covers
     await requireNoDialog(sessionId, await requireNoDraft(term));
     const queued = getConversationMeta(sessionId)?.status === 'running';
+    const images = attached.filter((img) => img?.data);
     const files = await saveUploadedImages(sessionId, images);
+    const text = typed || imagePromptText(images, files);
     if (!queued) promptTypedAt.set(sessionId, Date.now());
     const injected = await terminalBridge.injectPrompt(sessionId, text, files);
     if (!injected.ok) {
@@ -1481,7 +1485,7 @@ export function createBridgeServer(config, { terminalBridge = new TerminalBridge
     if (method === 'GET' && pathname === '/api/file-meta') {
       const filePath = url.searchParams.get('path') || '';
       const cwd = url.searchParams.get('cwd') || '';
-      const info = resolveSafeUserFile(filePath, cwd, sessionFolders);
+      const info = describeSafeUserPath(filePath, cwd, sessionFolders);
       if (!info) return sendJson(res, 404, { error: 'File not found' });
       return sendJson(res, 200, info);
     }

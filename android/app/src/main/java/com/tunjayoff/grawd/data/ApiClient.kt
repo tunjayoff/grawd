@@ -316,6 +316,7 @@ class ApiClient {
                         add(buildJsonObject {
                             put("data", img.data)
                             put("mimeType", img.mimeType)
+                            if (img.name.isNotEmpty()) put("name", img.name)
                         })
                     }
                 })

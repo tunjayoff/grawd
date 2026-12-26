@@ -272,7 +272,8 @@ export class TerminalBridge {
     }
     const cleanText = String(text || '').trim();
     const files = Array.isArray(attachments) ? attachments.filter(Boolean) : [];
-    if (!cleanText && files.length === 0) {
+    // agy ignores Enter while the input box is empty, also with media attached: that would stay there unsent
+    if (!cleanText) {
       return { ok: false, state: 'synced', reason: 'empty' };
     }
     if (showsDialog(term)) return { ok: false, state: 'synced', reason: 'approval_open', screen: term.screen };
@@ -291,16 +292,11 @@ export class TerminalBridge {
       if (!pasted?.ok) return { ok: false, state: 'synced', reason: 'rejected' };
       await new Promise((r) => setTimeout(r, 180));
     }
-    if (cleanText) {
-      const res = await querySocket(term.sockPath, promptRequest, 2000);
-      if (res?.ok) return { ok: true, state: 'synced', pid: term.pid };
-      // The bridge looks again right before typing
-      if (res?.error !== 'approval_open') return { ok: false, state: 'synced', reason: 'rejected' };
-      return { ok: false, state: 'synced', reason: 'approval_open', screen: Array.isArray(res.screen) ? res.screen.map(String) : null };
-    }
-    await new Promise((r) => setTimeout(r, 120));
-    const res = await querySocket(term.sockPath, { action: 'send_keys', keys: '\r' }, 2000);
-    return { ok: Boolean(res?.ok), state: 'synced', pid: term.pid, reason: res?.ok ? undefined : 'rejected' };
+    const res = await querySocket(term.sockPath, promptRequest, 2000);
+    if (res?.ok) return { ok: true, state: 'synced', pid: term.pid };
+    // The bridge looks again right before typing
+    if (res?.error !== 'approval_open') return { ok: false, state: 'synced', reason: 'rejected' };
+    return { ok: false, state: 'synced', reason: 'approval_open', screen: Array.isArray(res.screen) ? res.screen.map(String) : null };
   }
 
   async cancelTurn(conversationId) {

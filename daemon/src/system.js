@@ -570,13 +570,14 @@ export function isSecretPath(resolvedPath, locations = secretLocations()) {
   return locations.some((secret) => target.startsWith(secret) && (target.length === secret.length || target[secret.length] === path.sep));
 }
 
-/** The existing file a link points to, or ''. */
+/** The existing file or folder a link points to, or ''. */
 function findLinkedFile(rawPath, cwd) {
   const link = rawPath.trim();
   // `#` may be part of a name ("C#") or start an anchor such as #L10-L20
   const withoutAnchor = link.includes('#') ? [link.slice(0, link.lastIndexOf('#'))] : [];
   const home = os.homedir();
-  for (const variant of [link, ...withoutAnchor]) {
+  // As it is first: a name may end in a space
+  for (const variant of [rawPath, link, ...withoutAnchor]) {
     let cleaned = fileUriToPath(variant);
     if (cleaned.startsWith('~/') || (isWindows && cleaned.startsWith('~\\'))) cleaned = path.join(home, cleaned.slice(2));
     const candidate = path.isAbsolute(cleaned)
@@ -587,7 +588,8 @@ function findLinkedFile(rawPath, cwd) {
   return '';
 }
 
-export function resolveSafeUserFile(rawPath, cwd = '', sessionFolders = () => []) {
+/** What a link leads to, if the phone may see it. Null when there is nothing. */
+function locateUserPath(rawPath, cwd, sessionFolders) {
   if (!rawPath || typeof rawPath !== 'string') return null;
   const candidate = findLinkedFile(rawPath, cwd);
   if (!candidate) return null;
@@ -595,28 +597,89 @@ export function resolveSafeUserFile(rawPath, cwd = '', sessionFolders = () => []
   if (isSecretPath(resolvedPath)) {
     throw new HttpError(403, 'This file holds credentials and cannot be previewed.', { code: 'file_is_secret' });
   }
-  const stat = fs.statSync(resolvedPath);
-  if (!stat.isFile()) return null;
+  return { candidate, resolvedPath, stat: fs.statSync(resolvedPath) };
+}
 
-  const ext = path.extname(candidate).toLowerCase();
+function describeType(name) {
+  const ext = path.extname(name).toLowerCase();
   const mimeType = MIME_BY_EXT[ext] || 'application/octet-stream';
-  const kind = mimeType.startsWith('audio/')
-    ? 'audio'
-    : mimeType.startsWith('video/')
-      ? 'video'
-      : mimeType.startsWith('image/')
-        ? 'image'
-        : mimeType.startsWith('text/') || mimeType.startsWith('application/json')
-          ? 'text'
-          : 'other';
+  const isText = mimeType.startsWith('text/') || mimeType.startsWith('application/json');
+  const kind = mimeType.match(/^(audio|video|image)\//)?.[1] ?? (isText ? 'text' : 'other');
+  return { ext, mimeType, kind };
+}
 
+const describeFile = ({ candidate, resolvedPath, stat }) => ({
+  resolvedPath, name: path.basename(candidate), size: stat.size, ...describeType(candidate),
+});
+
+/** Null for anything but a regular file, folders included. */
+export function resolveSafeUserFile(rawPath, cwd = '', sessionFolders = () => []) {
+  const located = locateUserPath(rawPath, cwd, sessionFolders);
+  return located?.stat.isFile() ? describeFile(located) : null;
+}
+
+const MAX_FOLDER_ENTRIES = 250;
+const byName = new Intl.Collator('en', { numeric: true, sensitivity: 'base' });
+
+/** What is in a folder that the phone may see, folders first. Whatever it may not see is left out without a word. */
+function listFolder(folder, sessionFolders) {
+  const secrets = secretLocations();
+  let knownFolders;
+  const foldersOnce = () => (knownFolders ??= sessionFolders());
+
+  const describe = (dirent) => {
+    const fullPath = path.join(folder, dirent.name);
+    try {
+      // Only a link can lead out of a folder that is accessible itself
+      const real = dirent.isSymbolicLink() ? resolveAccessible(fullPath, foldersOnce).real : fullPath;
+      if (isSecretPath(real, secrets)) return null;
+      const stat = fs.statSync(real);
+      if (stat.isDirectory()) return { name: dirent.name, path: fullPath, isDirectory: true, size: 0, ext: '', kind: 'directory' };
+      if (!stat.isFile()) return null;
+      const { ext, kind } = describeType(dirent.name);
+      return { name: dirent.name, path: fullPath, isDirectory: false, size: stat.size, ext, kind };
+    } catch {
+      return null; // A broken link, one that leads out, or deleted meanwhile
+    }
+  };
+  const leadsToFolder = (dirent) => {
+    if (!dirent.isSymbolicLink()) return dirent.isDirectory();
+    try {
+      return fs.statSync(path.join(folder, dirent.name)).isDirectory();
+    } catch {
+      return false;
+    }
+  };
+
+  // Sorted before anything else is read, so that a folder with 100,000 files does not have to be read in full
+  const sorted = fs.readdirSync(folder, { withFileTypes: true })
+    .map((dirent) => ({ dirent, isDirectory: leadsToFolder(dirent) }))
+    .sort((a, b) => Number(b.isDirectory) - Number(a.isDirectory)
+      || byName.compare(a.dirent.name, b.dirent.name) || (a.dirent.name < b.dirent.name ? -1 : 1));
+  const entries = [];
+  for (const { dirent } of sorted) {
+    const entry = describe(dirent);
+    if (!entry) continue;
+    if (entries.length === MAX_FOLDER_ENTRIES) return { entries, truncated: true };
+    entries.push(entry);
+  }
+  return { entries, truncated: false };
+}
+
+/** Like `resolveSafeUserFile`, but a folder is described by what is in it. */
+export function describeSafeUserPath(rawPath, cwd = '', sessionFolders = () => []) {
+  const located = locateUserPath(rawPath, cwd, sessionFolders);
+  if (located?.stat.isFile()) return describeFile(located);
+  if (!located?.stat.isDirectory()) return null;
+  const { candidate, resolvedPath } = located;
   return {
     resolvedPath,
-    name: path.basename(candidate),
-    ext,
-    size: stat.size,
-    mimeType,
-    kind,
+    name: path.basename(candidate) || resolvedPath,
+    ext: '',
+    size: 0,
+    mimeType: 'inode/directory',
+    kind: 'directory',
+    ...listFolder(resolvedPath, sessionFolders),
   };
 }
 

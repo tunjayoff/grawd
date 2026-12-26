@@ -554,6 +554,8 @@ data class CreateDirectoryResponse(
 data class ImageAttachmentPayload(
     val data: String,
     val mimeType: String,
+    /** What the file is called on the phone, or "" when that is not known. */
+    val name: String = "",
 )
 
 @Serializable
@@ -563,6 +565,20 @@ data class FileMetaResponse(
     val ext: String = "",
     val size: Long = 0,
     val mimeType: String = "",
+    val kind: String = "other",
+    /** What is in a folder: only for the [kind] "directory". */
+    val entries: List<DirectoryEntryInfo> = emptyList(),
+    /** Whether the folder contains more than [entries]. */
+    val truncated: Boolean = false,
+)
+
+@Serializable
+data class DirectoryEntryInfo(
+    val name: String = "",
+    val path: String = "",
+    val isDirectory: Boolean = false,
+    val size: Long = 0,
+    val ext: String = "",
     val kind: String = "other",
 )
 

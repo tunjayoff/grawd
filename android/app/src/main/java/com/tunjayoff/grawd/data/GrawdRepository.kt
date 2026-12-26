@@ -5,6 +5,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import com.tunjayoff.grawd.util.WeightedLruCache
+import com.tunjayoff.grawd.util.imagePromptText
 import com.tunjayoff.grawd.util.parseInstant
 import com.tunjayoff.grawd.util.pathName
 import com.tunjayoff.grawd.ui.theme.AppStrings
@@ -1213,6 +1214,8 @@ class GrawdRepository(
         val chat = _activeChat.value ?: return
         val cleanText = text.trim()
         if (cleanText.isEmpty() && images.isEmpty()) return
+        // What the terminal is going to record, so that the message shown until then is recognised as the same one
+        val sentText = if (cleanText.isEmpty() && chat.terminalState == "synced") imagePromptText(images.map { it.name }) else cleanText
 
         val sessionId = chat.sessionId
         val promptId = clientId ?: UUID.randomUUID().toString()
@@ -1224,10 +1227,10 @@ class GrawdRepository(
             updateChat(sessionId) {
                 if (it.isRunning) {
                     // Queue without replacing the turn that is still streaming
-                    val queued = QueuedMessageItem(id = localId, text = cleanText, imageCount = images.size)
+                    val queued = QueuedMessageItem(id = localId, text = sentText, imageCount = images.size)
                     it.copy(queuedMessages = it.queuedMessages + queued, error = null)
                 } else {
-                    val message = ChatMessage(id = localId, role = "user", text = cleanText, imageCount = images.size)
+                    val message = ChatMessage(id = localId, role = "user", text = sentText, imageCount = images.size)
                     it.copy(
                         messages = it.messages + message,
                         isRunning = true,
@@ -1253,7 +1256,7 @@ class GrawdRepository(
                 val receipt = api.sendPrompt(
                     sessionId = sessionId,
                     cwd = chat.cwd,
-                    text = cleanText,
+                    text = sentText,
                     clientId = promptId,
                     images = images,
                     modelId = chat.currentModelId.ifBlank { null },
@@ -1261,7 +1264,7 @@ class GrawdRepository(
                 )
                 if (receipt.cancelled) return@launch giveBack(error = null)
                 if (receipt.queued) {
-                    val item = QueuedMessageItem(id = receipt.id, text = cleanText, imageCount = images.size)
+                    val item = QueuedMessageItem(id = receipt.id, text = sentText, imageCount = images.size)
                     updateChat(sessionId) { it.withoutLocal(localId).withQueued(item) }
                 }
                 promptsInFlight -= localId

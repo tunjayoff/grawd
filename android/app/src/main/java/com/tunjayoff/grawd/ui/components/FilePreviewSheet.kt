@@ -3,6 +3,7 @@ package com.tunjayoff.grawd.ui.components
 import android.graphics.ImageDecoder
 import android.media.AudioAttributes
 import android.media.MediaPlayer
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -19,16 +20,19 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.AudioFile
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Forward10
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Pause
@@ -41,6 +45,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.ModalBottomSheetProperties
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
@@ -53,6 +58,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -62,6 +68,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -71,6 +78,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.tunjayoff.grawd.data.ApiClient
+import com.tunjayoff.grawd.data.DirectoryEntryInfo
 import com.tunjayoff.grawd.data.FileMetaResponse
 import com.tunjayoff.grawd.data.GrawdRepository
 import com.tunjayoff.grawd.data.RemoteMediaSource
@@ -82,6 +90,7 @@ import com.tunjayoff.grawd.util.pathName
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.nio.ByteBuffer
 
@@ -96,22 +105,28 @@ fun FilePreviewSheet(
     val palette = LocalGrawdPalette.current
     val s = LocalStrings.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val scope = rememberCoroutineScope()
 
-    var meta by remember(filePath) { mutableStateOf<FileMetaResponse?>(null) }
-    var preview by remember(filePath) { mutableStateOf<FilePreview?>(null) }
-    var loading by remember(filePath) { mutableStateOf(true) }
-    var error by remember(filePath) { mutableStateOf<String?>(null) }
+    // From what was opened first to what is shown now
+    var pathStack by remember(filePath) { mutableStateOf(listOf(filePath)) }
+    val currentPath = pathStack.last()
+    val listStates = remember(filePath) { HashMap<String, LazyListState>() }
 
-    LaunchedEffect(filePath, cwd, palette) {
+    var meta by remember(currentPath) { mutableStateOf<FileMetaResponse?>(null) }
+    var preview by remember(currentPath) { mutableStateOf<FilePreview?>(null) }
+    var loading by remember(currentPath) { mutableStateOf(true) }
+    var error by remember(currentPath) { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(currentPath, cwd, palette) {
         loading = true
         error = null
         runCatching {
-            val info = repo.api.getFileMeta(filePath, cwd)
+            val info = repo.api.getFileMeta(currentPath, cwd)
             meta = info
             preview = when {
-                info.kind == "text" -> loadText(repo.api, filePath, cwd, palette.takeIf { info.ext == ".md" })
+                info.kind == "text" -> loadText(repo.api, currentPath, cwd, palette.takeIf { info.ext == ".md" })
                 // A part of an image cannot be decoded, so there is no point in loading a larger one
-                info.kind == "image" && info.size <= MAX_IMAGE_BYTES -> loadImage(repo.api, filePath, cwd)
+                info.kind == "image" && info.size <= MAX_IMAGE_BYTES -> loadImage(repo.api, currentPath, cwd)
                 else -> null
             }
         }.onFailure { e ->
@@ -126,7 +141,14 @@ fun FilePreviewSheet(
         sheetState = sheetState,
         containerColor = palette.canvas,
         dragHandle = null,
+        // The sheet would take Back for itself and close from inside a folder as well
+        properties = ModalBottomSheetProperties(shouldDismissOnBackPress = false),
     ) {
+        val goBack = { if (pathStack.size > 1) pathStack = pathStack.dropLast(1) }
+        BackHandler {
+            if (pathStack.size > 1) goBack()
+            else scope.launch { sheetState.hide() }.invokeOnCompletion { onDismiss() }
+        }
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -140,16 +162,15 @@ fun FilePreviewSheet(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                val icon = when (meta?.kind) {
-                    "audio" -> Icons.Rounded.AudioFile
-                    "video" -> Icons.Rounded.VideoFile
-                    "image" -> Icons.Rounded.Image
-                    else -> Icons.Rounded.Description
+                if (pathStack.size > 1) {
+                    IconButton(onClick = goBack) {
+                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = s.back, tint = palette.textSecondary, modifier = Modifier.size(20.dp))
+                    }
                 }
-                Icon(icon, contentDescription = null, tint = palette.accent, modifier = Modifier.size(22.dp))
+                Icon(kindIcon(meta?.kind), contentDescription = null, tint = palette.accent, modifier = Modifier.size(22.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = meta?.name ?: filePath.substringBefore('#').pathName(),
+                        text = meta?.name ?: currentPath.substringBefore('#').pathName(),
                         style = MaterialTheme.typography.titleMedium,
                         color = palette.textPrimary,
                         maxLines = 1,
@@ -157,7 +178,7 @@ fun FilePreviewSheet(
                     )
                     meta?.let { m ->
                         Text(
-                            text = "${formatFileSize(m.size)} · ${m.ext.removePrefix(".").uppercase().ifBlank { m.kind }}",
+                            text = if (m.kind == KIND_DIRECTORY) s.itemCount(m.entries.size, isCut = m.truncated) else describeFile(m.size, m.ext, m.kind),
                             fontSize = 12.sp,
                             color = palette.textSecondary,
                         )
@@ -190,12 +211,20 @@ fun FilePreviewSheet(
                     }
                 }
 
+                meta?.kind == KIND_DIRECTORY -> FolderListing(
+                    entries = meta?.entries.orEmpty(),
+                    isCut = meta?.truncated == true,
+                    listState = listStates.getOrPut(currentPath) { LazyListState() },
+                    // The second tap of two arrives when the first has already led on
+                    onOpen = { path -> if (pathStack.last() == currentPath) pathStack = pathStack + path },
+                )
+
                 meta?.kind == "audio" -> {
-                    AudioPlayerCard(rememberRemoteMediaSource(repo.api, filePath, cwd, meta?.size ?: 0))
+                    AudioPlayerCard(rememberRemoteMediaSource(repo.api, currentPath, cwd, meta?.size ?: 0))
                 }
 
                 meta?.kind == "video" -> {
-                    VideoPlayerCard(rememberRemoteMediaSource(repo.api, filePath, cwd, meta?.size ?: 0))
+                    VideoPlayerCard(rememberRemoteMediaSource(repo.api, currentPath, cwd, meta?.size ?: 0))
                 }
 
                 else -> when (val content = preview) {
@@ -211,6 +240,72 @@ fun FilePreviewSheet(
         }
     }
 }
+
+@Composable
+private fun FolderListing(entries: List<DirectoryEntryInfo>, isCut: Boolean, listState: LazyListState, onOpen: (path: String) -> Unit) {
+    val palette = LocalGrawdPalette.current
+    val s = LocalStrings.current
+    if (entries.isEmpty()) {
+        Box(modifier = Modifier.fillMaxWidth().height(120.dp), contentAlignment = Alignment.Center) {
+            Text(s.emptyFolder, color = palette.textSecondary, fontSize = 14.sp)
+        }
+        return
+    }
+    LazyColumn(state = listState, modifier = Modifier.fillMaxWidth().heightIn(max = 460.dp)) {
+        items(entries) { entry -> FolderEntryRow(entry, onClick = { onOpen(entry.path) }) }
+        if (isCut) {
+            item {
+                Text(
+                    text = s.folderIsCut(entries.size),
+                    fontSize = 12.5.sp,
+                    color = palette.textMuted,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 12.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun FolderEntryRow(entry: DirectoryEntryInfo, onClick: () -> Unit) {
+    val palette = LocalGrawdPalette.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick)
+            .heightIn(min = 48.dp)
+            .padding(horizontal = 8.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Icon(
+            imageVector = kindIcon(if (entry.isDirectory) KIND_DIRECTORY else entry.kind),
+            contentDescription = if (entry.isDirectory) LocalStrings.current.folder else null,
+            tint = if (entry.isDirectory) palette.accent else palette.textSecondary,
+            modifier = Modifier.size(20.dp),
+        )
+        Column(modifier = Modifier.weight(1f)) {
+            Text(entry.name, fontSize = 14.5.sp, color = palette.textPrimary, maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
+            if (!entry.isDirectory) {
+                Text(describeFile(entry.size, entry.ext, entry.kind), fontSize = 12.sp, color = palette.textSecondary)
+            }
+        }
+    }
+}
+
+private const val KIND_DIRECTORY = "directory"
+
+private fun kindIcon(kind: String?): ImageVector = when (kind) {
+    KIND_DIRECTORY -> Icons.Rounded.Folder
+    "audio" -> Icons.Rounded.AudioFile
+    "video" -> Icons.Rounded.VideoFile
+    "image" -> Icons.Rounded.Image
+    else -> Icons.Rounded.Description
+}
+
+private fun describeFile(size: Long, ext: String, kind: String): String =
+    "${formatFileSize(size)} · ${ext.removePrefix(".").uppercase().ifBlank { kind }}"
 
 private const val MAX_TEXT_BYTES = 512 * 1024
 private const val MAX_IMAGE_BYTES = 12 * 1024 * 1024

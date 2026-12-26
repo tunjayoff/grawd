@@ -281,6 +281,94 @@ describe('file preview', () => {
     assert.equal(fs.existsSync(path.join(path.dirname(project), 'new')), false);
   });
 
+  const meta = (p, cwd = '') => daemon.get(`/api/file-meta?path=${encodeURIComponent(p)}&cwd=${encodeURIComponent(cwd)}`);
+  const listed = ({ body }) => body.entries.map((entry) => entry.name);
+
+  test('a folder is described by what is in it', async () => {
+    const dir = path.join(home, 'çıktı 4');
+    fs.mkdirSync(path.join(dir, 'Zeta'), { recursive: true });
+    fs.mkdirSync(path.join(dir, 'alt'));
+    for (const name of ['ses10.WAV', 'Ses2.mp3', 'a.rs', 'b.png', 'c.mp4', 'd.bin', 'e#1 ']) fs.writeFileSync(path.join(dir, name), 'four');
+    const { status, body } = await meta(`file://${encodeURI(dir)}`);
+    assert.equal(status, 200);
+    const { entries, ...folder } = body;
+    assert.deepEqual(folder, {
+      resolvedPath: dir, name: 'çıktı 4', ext: '', size: 0, mimeType: 'inode/directory', kind: 'directory', truncated: false,
+    });
+    const at = (name) => path.join(dir, name);
+    const asFile = (name, ext, kind) => ({ name, path: at(name), isDirectory: false, size: 4, ext, kind });
+    assert.deepEqual(entries, [
+      { name: 'alt', path: at('alt'), isDirectory: true, size: 0, ext: '', kind: 'directory' },
+      { name: 'Zeta', path: at('Zeta'), isDirectory: true, size: 0, ext: '', kind: 'directory' },
+      asFile('a.rs', '.rs', 'text'), asFile('b.png', '.png', 'image'), asFile('c.mp4', '.mp4', 'video'), asFile('d.bin', '.bin', 'other'),
+      asFile('e#1 ', '', 'other'), asFile('Ses2.mp3', '.mp3', 'audio'), asFile('ses10.WAV', '.wav', 'audio'),
+    ]);
+    for (const entry of entries) assert.equal((await meta(entry.path)).body.kind, entry.kind, entry.name);
+    assert.deepEqual((await meta(at('alt'))).body.entries, []);
+    assert.deepEqual((await meta('çıktı 4/alt/', home)).body.resolvedPath, at('alt'));
+  });
+
+  test('a folder is never sent as a file', async () => {
+    fs.mkdirSync(path.join(home, 'folder.txt'));
+    const refused = await file('~/folder.txt');
+    assert.deepEqual([refused.status, refused.body.error], [404, 'File not found']);
+    assert.equal((await daemon.get('/healthz')).status, 200);
+  });
+
+  test('a large folder is cut, but only when something is left that may be seen', async () => {
+    const dir = path.join(home, 'many');
+    fs.mkdirSync(dir);
+    for (let i = 1; i <= 250; i++) fs.writeFileSync(path.join(dir, `${i}.txt`), '');
+    fs.symlinkSync('/etc/hosts', path.join(dir, 'z-escape.txt'));
+    const full = await meta(dir);
+    assert.deepEqual([full.body.truncated, full.body.entries.length, listed(full).at(-1)], [false, 250, '250.txt']);
+    fs.writeFileSync(path.join(dir, '251.txt'), '');
+    const cut = await meta(dir);
+    assert.deepEqual([cut.body.truncated, cut.body.entries.length, listed(cut).at(-1)], [true, 250, '250.txt']);
+  });
+
+  test('a folder lists no credentials and nothing that leads out', async (t) => {
+    const outside = fs.realpathSync.native(fs.mkdtempSync(path.join(path.dirname(home), 'grawd-outside-')));
+    t.after(() => fs.rmSync(outside, { recursive: true, force: true }));
+    const dir = path.join(home, 'links');
+    fs.mkdirSync(path.join(dir, 'real'), { recursive: true });
+    fs.mkdirSync(path.join(home, '.config', 'gh'), { recursive: true });
+    fs.mkdirSync(path.join(home, '.kube'));
+    fs.writeFileSync(path.join(home, '.kube', 'config'), 'secret');
+    fs.writeFileSync(path.join(home, '.netrc'), 'secret');
+    fs.writeFileSync(path.join(outside, 'x.txt'), 'x');
+    const links = {
+      'to-file': path.join(home, 'log.txt'), 'to-folder': path.join(dir, 'real'), broken: '/nowhere', loop: path.join(dir, 'loop'),
+      etc: '/etc', 'hosts.txt': '/etc/hosts', outside, 'kube.txt': path.join(home, '.kube', 'config'), kube: path.join(home, '.kube'),
+    };
+    for (const [name, target] of Object.entries(links)) fs.symlinkSync(target, path.join(dir, name));
+    const res = await meta(dir);
+    assert.deepEqual([listed(res), res.body.truncated], [['real', 'to-folder', 'to-file'], false]);
+    assert.equal((await meta(path.join(dir, 'to-folder'))).body.kind, 'directory');
+
+    const atHome = listed(await meta('~/'));
+    assert.ok(atHome.includes('links') && atHome.includes('.config'), atHome.join());
+    for (const secret of ['.kube', '.netrc']) assert.ok(!atHome.includes(secret), secret);
+    const config = listed(await meta('~/.config'));
+    for (const secret of ['gh', 'grawd']) assert.ok(!config.includes(secret), secret);
+    for (const p of ['~/.kube', path.join(dir, 'kube'), outside, path.join(dir, 'outside'), '/etc']) {
+      const refused = await meta(p);
+      assert.deepEqual([refused.status, refused.body.entries], [403, undefined], p);
+    }
+
+    // The folder of a session counts, also through a link
+    addConversation({ cwd: outside });
+    assert.deepEqual(listed(await meta(outside)), ['x.txt']);
+    assert.ok(listed(await meta(dir)).includes('outside'));
+  });
+
+  test('an unreadable folder is an error response', { skip: process.getuid() === 0 }, async (t) => {
+    const locked = path.join(home, 'locked');
+    fs.mkdirSync(locked, { mode: 0o000 });
+    t.after(() => fs.chmodSync(locked, 0o700));
+    assert.equal((await meta(locked)).status, 403);
+  });
+
   test('does not follow symlinks out of the home directory or into credentials', async () => {
     fs.symlinkSync('/etc/hosts', path.join(home, 'escape.txt'));
     fs.mkdirSync(path.join(home, '.ssh'));

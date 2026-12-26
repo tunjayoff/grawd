@@ -219,6 +219,73 @@ class GrawdRepositoryTest {
         assertNotEquals("another prompt", ids[0], ids[2])
     }
 
+    private fun openTerminalSession(live: String = "") {
+        openSession()
+        workstation.reply("GET /api/sessions/$SESSION", sessionDetail(live).replace(""""title":"t"""", """"title":"t","terminalState":"synced""""))
+        repo.reloadActiveSession(SESSION)
+        eventuallyTrue("terminal") { chat.terminalState == "synced" }
+    }
+
+    private fun sentPrompts() = workstation.requests.filter { it.method == "POST" && it.path!!.endsWith("/prompt") }
+
+    @Test
+    fun `an image without text goes to a terminal under its name, and is shown once`() {
+        openTerminalSession()
+        workstation.reply("POST /api/sessions/$SESSION/prompt", """{"ok":true,"via":"terminal"}""", status = 202)
+        val images = listOf(ImageAttachmentPayload("AAAA", "image/jpeg", "/x/@Kedi 1.jpg"), ImageAttachmentPayload("BBBB", "image/jpeg"))
+        repo.sendPrompt("  ", images)
+        val message = chat.messages.single()
+        assertEquals("Kedi 1.jpg, image.jpg" to 2, message.text to message.imageCount)
+        eventuallyTrue("prompt") { sentPrompts().size == 1 }
+        val body = sentPrompts().single().body.readUtf8()
+        assertTrue(body, """"text":"Kedi 1.jpg, image.jpg"""" in body)
+        assertTrue(body, """{"data":"AAAA","mimeType":"image/jpeg","name":"/x/@Kedi 1.jpg"},{"data":"BBBB","mimeType":"image/jpeg"}""" in body)
+
+        workstation.reply(
+            "GET /api/sessions/$SESSION",
+            """{"meta":{"id":"$SESSION","title":"t","terminalState":"synced"},"live":{"running":true},
+                "messages":[{"id":"1","role":"user","text":"Kedi 1.jpg, image.jpg","imageCount":2}]}""",
+        )
+        repo.reloadActiveSession(SESSION)
+        eventuallyTrue("recorded message, shown once") { chat.messages.map { it.id } == listOf("1") }
+    }
+
+    @Test
+    fun `an image without text comes back without any when it could not be sent`() {
+        openTerminalSession()
+        workstation.reply("POST /api/sessions/$SESSION/prompt", """{"error":"no"}""", status = 502)
+        val images = listOf(ImageAttachmentPayload("AAAA", "image/jpeg", "a.jpg"))
+        repo.sendPrompt("", images)
+        eventuallyTrue("draft") { repo.unsentDrafts.value.isNotEmpty() }
+        val draft = repo.takeUnsentDrafts(SESSION).single()
+        assertEquals("" to images, draft.text to draft.images)
+        eventuallyTrue("no message") { chat.messages.isEmpty() }
+    }
+
+    @Test
+    fun `an image without text waits in the queue of a terminal under its name`() {
+        openTerminalSession(""","running":true""")
+        eventuallyTrue("turn") { chat.isRunning }
+        workstation.reply("POST /api/sessions/$SESSION/prompt", """{"ok":true,"queued":true,"id":"q1"}""", status = 202)
+        repo.sendPrompt("", listOf(ImageAttachmentPayload("AAAA", "image/jpeg", "a.jpg")))
+        eventuallyTrue("queue") { chat.queuedMessages == listOf(QueuedMessageItem("q1", "a.jpg", 1)) }
+    }
+
+    @Test
+    fun `without a terminal an image needs no text, and what was typed always stays`() {
+        openSession()
+        workstation.reply("POST /api/sessions/$SESSION/prompt", """{"ok":true}""", status = 202)
+        val images = listOf(ImageAttachmentPayload("AAAA", "image/jpeg", "a.jpg"))
+        repo.sendPrompt("", images)
+        assertEquals("", chat.messages.single().text)
+        repo.closeActiveSession()
+        openTerminalSession()
+        repo.sendPrompt("look", images)
+        eventuallyTrue("prompts") { sentPrompts().size == 2 }
+        val texts = sentPrompts().map { Regex(""""text":"([^"]*)"""").find(it.body.readUtf8())!!.groupValues[1] }
+        assertEquals(listOf("", "look"), texts)
+    }
+
     @Test
     fun `a prompt that was stopped before it began returns to the composer without an error`() {
         openSession()

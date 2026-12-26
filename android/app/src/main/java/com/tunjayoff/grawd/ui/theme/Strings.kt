@@ -455,6 +455,7 @@ data class AppStrings(
         get() = if (isTurkish) "Terminalde başka bir program açık. PC'de kapat." else "Another program is open in the terminal. Close it on the PC."
     val showTerminal: String get() = if (isTurkish) "Göster" else "Show"
     val closePanel: String get() = if (isTurkish) "Paneli kapat (Esc)" else "Close panel (Esc)"
+    val emptyFolder: String get() = if (isTurkish) "Boş klasör" else "Empty folder"
     val terminalIsEmpty: String get() = if (isTurkish) "Terminal şu anda boş." else "The terminal is empty right now."
     val stopAll: String get() = if (isTurkish) "Tümünü durdur" else "Stop all"
     val stopAllTitle: String get() = if (isTurkish) "Tümü durdurulsun mu?" else "Stop everything?"
@@ -652,6 +653,15 @@ data class AppStrings(
 
     fun statusPillFiles(count: Int): String =
         if (isTurkish) "$count dosya" else if (count == 1) "1 file" else "$count files"
+
+    /** With [isCut], there is more than [count]. */
+    fun itemCount(count: Int, isCut: Boolean): String {
+        val shown = if (isCut) "$count+" else "$count"
+        return if (isTurkish) "$shown öğe" else if (count == 1 && !isCut) "1 item" else "$shown items"
+    }
+
+    fun folderIsCut(count: Int): String =
+        if (isTurkish) "Yalnızca ilk $count öğe gösteriliyor" else "Only the first $count items are shown"
 
     fun imagesAttachedCount(count: Int): String =
         if (isTurkish) "$count görsel eklendi" else if (count == 1) "1 image attached" else "$count images attached"

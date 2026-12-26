@@ -99,6 +99,7 @@ import com.tunjayoff.grawd.data.WorkspaceFile
 import com.tunjayoff.grawd.ui.theme.LocalGrawdPalette
 import com.tunjayoff.grawd.ui.theme.LocalStrings
 import com.tunjayoff.grawd.util.decodeScaled
+import com.tunjayoff.grawd.util.displayName
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.nio.ByteBuffer
@@ -204,7 +205,8 @@ internal fun rememberPhotoAttacher(draft: ChatDraft): () -> Unit {
     val scope = rememberCoroutineScope()
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         if (uri != null) scope.launch {
-            encodeForUpload(ImageDecoder.createSource(resolver, uri))?.let { draft.images += it }
+            val name = withContext(Dispatchers.IO) { resolver.displayName(uri) }
+            encodeForUpload(ImageDecoder.createSource(resolver, uri), name)?.let { draft.images += it }
         }
     }
     return remember(picker) {
@@ -250,16 +252,18 @@ private fun rememberImageReceiver(draft: ChatDraft): ReceiveContentListener {
         ReceiveContentListener { content ->
             if (!content.hasMediaType(MediaType.Image)) return@ReceiveContentListener content
             // The keyboard's permission ends with this call. A stream that is open by then can still be read
-            val streams = mutableListOf<InputStream>()
+            val streams = mutableListOf<Pair<InputStream, String>>()
             val remaining = content.consume { item ->
-                item.uri?.let { uri -> runCatching { resolver.openInputStream(uri) }.getOrNull()?.let(streams::add) }
+                item.uri?.let { uri ->
+                    runCatching { resolver.openInputStream(uri) }.getOrNull()?.let { streams += it to resolver.displayName(uri) }
+                }
                 item.uri != null
             }
             scope.launch {
-                for (stream in streams) {
+                for ((stream, name) in streams) {
                     val bytes = withContext(Dispatchers.IO) { runCatching { stream.use { it.readBytes() } }.getOrNull() }
                     if (bytes == null || bytes.isEmpty()) continue
-                    encodeForUpload(ImageDecoder.createSource(ByteBuffer.wrap(bytes)))?.let { draft.images += it }
+                    encodeForUpload(ImageDecoder.createSource(ByteBuffer.wrap(bytes)), name)?.let { draft.images += it }
                 }
             }
             remaining
@@ -267,11 +271,11 @@ private fun rememberImageReceiver(draft: ChatDraft): ReceiveContentListener {
     }
 }
 
-private suspend fun encodeForUpload(source: ImageDecoder.Source): ImageAttachmentPayload? {
+private suspend fun encodeForUpload(source: ImageDecoder.Source, name: String): ImageAttachmentPayload? {
     val bitmap = decodeScaled(source, MAX_UPLOAD_DIM) ?: return null
     return withContext(Dispatchers.Default) {
         val jpeg = ByteArrayOutputStream().also { bitmap.compress(Bitmap.CompressFormat.JPEG, 85, it) }.toByteArray()
-        ImageAttachmentPayload(data = Base64.encodeToString(jpeg, Base64.NO_WRAP), mimeType = "image/jpeg")
+        ImageAttachmentPayload(data = Base64.encodeToString(jpeg, Base64.NO_WRAP), mimeType = "image/jpeg", name = name)
     }
 }
 
